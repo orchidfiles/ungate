@@ -213,7 +213,7 @@ export class UsageLimitClassifier {
 	}
 
 	/** Unix seconds (or ms when already ms-sized) or an HTTP/ISO date → unix ms. */
-	private static parseResetTimestamp(value: unknown): number | undefined {
+	static parseResetTimestamp(value: unknown): number | undefined {
 		const numeric = this.finiteNumber(value);
 
 		if (numeric !== undefined) {

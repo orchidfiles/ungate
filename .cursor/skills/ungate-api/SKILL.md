@@ -41,6 +41,14 @@ Fastify v5, spawned by the extension as a child Node.js process. Bundled with `t
 - Account switches compare the policy revision, so a manual selection made during a request wins over the automatic one.
 - `telemetryDeferred` on the request context means the stream records its own analytics row; the route must not record a second one.
 
+## Subscription usage
+
+`src/usage/` keeps each account's usage windows in memory for the dashboard. It is display-only and never drives cooldowns or account switching.
+
+- Two sources feed `AccountUsageStore`: rate-limit headers of every upstream attempt, recorded in `AccountFallback.run`, and the providers' usage endpoints, fetched by `UsageFetcher` through `POST /auth/:provider/usage/refresh`.
+- Claude reports utilization as 0–100 in the endpoint body but as a 0–1 fraction in the headers.
+- Updates merge by window id, so headers never drop windows only the endpoint reports, such as `7d_opus`.
+
 ## Claude
 
 - **Request fingerprint.** Anthropic OAuth requires requests that look like Claude Code: `?beta=true`, the `claude-cli/<version> (external, claude-vscode)` User-Agent, `x-stainless-*` headers and the `anthropic-beta` list. The captured packet is in `src/proxy/claude-code-packet.ts`, headers are built in `RequestBuilder.getClaudeOAuthHeaders()`.

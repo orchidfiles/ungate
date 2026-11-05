@@ -127,4 +127,31 @@ export class AccountFormat {
 
 		return account.email;
 	}
+
+	/** e.g. "resets 14:05 (in 2 h)"; null when unknown or already past. */
+	static usageReset(resetsAt: number | null, now: number): string | null {
+		if (resetsAt === null || resetsAt <= now) {
+			return null;
+		}
+
+		return `resets ${this.clock(resetsAt, now)} (in ${this.remaining(resetsAt - now)})`;
+	}
+
+	/** e.g. "just now", "3 min ago", "2 h ago". */
+	static age(timestamp: number, now: number): string {
+		const ms = now - timestamp;
+
+		if (ms < 60_000) {
+			return 'just now';
+		}
+
+		return `${this.remaining(ms)} ago`;
+	}
+
+	/** "plus" → "Plus", "chatgpt_pro" → "Chatgpt pro". */
+	static planType(planType: string): string {
+		const text = this.humanize(planType);
+
+		return text.charAt(0).toUpperCase() + text.slice(1);
+	}
 }
