@@ -39,6 +39,12 @@ export interface StreamState {
 	usage?: Record<string, number>;
 	/** Set when `terminal === 'failed'`. */
 	failure?: StreamFailure;
+	/** Wall-clock time of the first assistant chunk (text or tool call), for time-to-first-token. */
+	firstTokenAt?: number;
+	/** Tool names in call order (function_call and custom_tool_call). */
+	toolNames: string[];
+	/** `incomplete_details.reason` of a `response.incomplete` terminal. */
+	incompleteReason?: string;
 }
 
 export interface StreamFailurePayload {
@@ -68,7 +74,8 @@ export class StreamStateFactory {
 			sseKindCounts: new Map(),
 			outputItemTypeAdded: new Map(),
 			outputItemTypeDone: new Map(),
-			terminal: null
+			terminal: null,
+			toolNames: []
 		};
 
 		return state;

@@ -17,7 +17,8 @@ import {
 	type Period,
 	type RequestRecord,
 	type SubscriptionProvider,
-	type TokenSeriesPoint
+	type TokenSeriesPoint,
+	type UsageInsights
 } from '@ungate/shared/frontend';
 
 import { ApiError, type ApiErrorInit } from './api-error';
@@ -162,6 +163,10 @@ export class Api {
 
 	static fetchTokenSeries(period: Period): Promise<{ period: Period; series: TokenSeriesPoint[] }> {
 		return this.get(`/analytics/tokens?period=${period}`);
+	}
+
+	static fetchInsights(period: Period): Promise<UsageInsights> {
+		return this.get(`/analytics/insights?period=${period}`);
 	}
 
 	static resetAnalytics(): Promise<{ success: boolean; deletedCount: number }> {

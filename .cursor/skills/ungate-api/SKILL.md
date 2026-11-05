@@ -51,6 +51,15 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 - Claude reports utilization as 0–100 in the endpoint body but as a 0–1 fraction in the headers.
 - Updates merge by window id, so headers never drop windows only the endpoint reports, such as `7d_opus`. A window the endpoint reports as `null` is dropped.
 
+## Usage insights
+
+`GET /analytics/insights?period=` reads per-request telemetry from `requests` through `UsageInsightsQuery` in `src/database/insights.ts`. It is analysis-only and never influences routing or account selection.
+
+- `RequestHeuristics` runs once in `src/routes/openai.ts`; its result travels on `RequestContext.telemetry` to every `Requests.record` call. Merge into `context.telemetry`, do not replace it.
+- Sessions and continuations are estimates. `sessionKey` hashes the whole first user message, because Cursor's shared preamble makes a prefix collide across chats. The model is left out so switching models keeps the session.
+- Telemetry columns added in `_0013` are null for older rows; the dashboard shows them as not tracked, not as 0. `cacheReported` marks rows whose provider reported a cache split, and only those count toward the cache hit rate.
+- `inputTokens` is the total input including cache reads and writes. `reasoningChars` is the thinking text length, because Anthropic reports no thinking-token count.
+
 ## Claude
 
 - **Request fingerprint.** Anthropic OAuth requires requests that look like Claude Code: `?beta=true`, the `claude-cli/<version> (external, claude-vscode)` User-Agent, `x-stainless-*` headers and the `anthropic-beta` list. The captured packet is in `src/proxy/claude-code-packet.ts`, headers are built in `RequestBuilder.getClaudeOAuthHeaders()`.
