@@ -35,6 +35,9 @@ interface CodexWindow {
 	at?: number;
 }
 
+/** Longest `RetryInfo.retryDelay` still treated as request throttling (gemini-cli's `MAX_RETRYABLE_DELAY_SECONDS`). */
+const GEMINI_MAX_THROTTLE_MS = 5 * 60_000;
+
 /** Codex in-stream error codes that may describe an exhausted plan window (anything else never rotates). */
 const CODEX_STREAM_LIMIT_CODES = new Set(['usage_limit_reached', 'rate_limit_exceeded']);
 
@@ -42,6 +45,10 @@ export class UsageLimitClassifier {
 	static classify(provider: SubscriptionProvider, input: UpstreamErrorInput, now = Date.now()): UsageLimitClassification {
 		if (provider === 'openai') {
 			return this.classifyCodex(input, now);
+		}
+
+		if (provider === 'gemini') {
+			return this.classifyGemini(input, now);
 		}
 
 		return this.classifyAnthropic(input, now);
@@ -62,6 +69,15 @@ export class UsageLimitClassifier {
 		error: Record<string, unknown> | undefined,
 		now = Date.now()
 	): UsageLimitClassification {
+		if (provider === 'gemini') {
+			// A Code Assist stream error is a google.rpc status; only RESOURCE_EXHAUSTED can be a quota.
+			if (error?.code !== 429 && error?.status !== 'RESOURCE_EXHAUSTED') {
+				return this.other('gemini_stream_error');
+			}
+
+			return this.classifyGemini({ status: 429, headers, body: { error } }, now);
+		}
+
 		if (provider === 'openai') {
 			if (![error?.type, error?.code].some((value) => typeof value === 'string' && CODEX_STREAM_LIMIT_CODES.has(value))) {
 				return this.other('codex_stream_error');
@@ -184,6 +200,110 @@ export class UsageLimitClassifier {
 		const reason = ['anthropic_usage_limit', ...rejectedWindows].join('_');
 
 		return this.limited(reason, now, unifiedReset, this.latest(windowResets), retryReset);
+	}
+
+	/**
+	 * Gemini Code Assist (`cloudcode-pa.googleapis.com/v1internal`).
+	 *
+	 * Source: gemini-cli `packages/core/src/utils/googleQuotaErrors.ts`. Errors are google.rpc statuses
+	 * `{ error: { code, message, status, details: [ErrorInfo, RetryInfo, QuotaFailure] } }`:
+	 * - 429 `ErrorInfo.reason == QUOTA_EXHAUSTED`, a `PerDay`/`Daily` `QuotaFailure` violation, a
+	 *   `limit: 0` message, or `RATE_LIMIT_EXCEEDED` with no / a > 5 min `RetryInfo.retryDelay` → the
+	 *   account's quota is spent (gemini-cli's `TerminalQuotaError`); reset from `retryDelay`.
+	 * - 403 `ErrorInfo.reason == SUBSCRIPTION_REQUIRED` → this account cannot serve the model: rotate.
+	 * - Short `RATE_LIMIT_EXCEEDED` / per-minute limits are throttling, and `MODEL_CAPACITY_EXHAUSTED`
+	 *   is Google-side capacity (another account would hit the same wall): neither rotates.
+	 */
+	private static classifyGemini(input: UpstreamErrorInput, now: number): UsageLimitClassification {
+		const error = this.googleError(input.body);
+		const reason = this.googleDetail(error?.details, 'google.rpc.ErrorInfo')?.reason;
+
+		if (input.status === 403) {
+			if (reason === 'SUBSCRIPTION_REQUIRED') {
+				return this.limited('gemini_subscription_required', now);
+			}
+
+			return this.other('gemini_forbidden');
+		}
+
+		if (input.status !== 429) {
+			return this.other('gemini_not_429');
+		}
+
+		if (reason === 'MODEL_CAPACITY_EXHAUSTED' || reason === 'MODEL_CAPACITY_EXCEEDED') {
+			return this.other('gemini_model_capacity');
+		}
+
+		const delay = this.parseGoogleDuration(this.googleDetail(error?.details, 'google.rpc.RetryInfo')?.retryDelay);
+		const zeroLimit = typeof error?.message === 'string' && /limit:\s*0(?!\d|\.\d)/i.test(error.message);
+		const longRateLimit = reason === 'RATE_LIMIT_EXCEEDED' && (delay === undefined || delay > GEMINI_MAX_THROTTLE_MS);
+
+		if (reason === 'QUOTA_EXHAUSTED' || this.hasDailyViolation(error?.details) || zeroLimit || longRateLimit) {
+			let delayReset: number | undefined;
+
+			if (delay !== undefined) {
+				delayReset = now + delay;
+			}
+
+			return this.limited('gemini_quota_exhausted', now, delayReset, this.parseRetryAfter(input.headers, now));
+		}
+
+		return this.other('gemini_rate_limited');
+	}
+
+	private static hasDailyViolation(details: unknown): boolean {
+		const violations = this.googleDetail(details, 'google.rpc.QuotaFailure')?.violations;
+
+		if (!Array.isArray(violations)) {
+			return false;
+		}
+
+		return violations.some((violation) => {
+			const quotaId = this.record(violation)?.quotaId;
+
+			return typeof quotaId === 'string' && /PerDay|Daily/.test(quotaId);
+		});
+	}
+
+	/** `"34.07s"` / `"900ms"` (google.rpc.RetryInfo duration) → ms. */
+	private static parseGoogleDuration(value: unknown): number | undefined {
+		if (typeof value !== 'string') {
+			return undefined;
+		}
+
+		const match = /^([0-9.]+)(ms|s)$/.exec(value.trim());
+		const amount = Number(match?.[1]);
+
+		if (!match || !Number.isFinite(amount)) {
+			return undefined;
+		}
+
+		if (match[2] === 'ms') {
+			return amount;
+		}
+
+		return amount * 1000;
+	}
+
+	/** Google API errors arrive as `{ error }` or, on the SSE endpoint, as `[{ error }]`. */
+	private static googleError(body: unknown): Record<string, unknown> | undefined {
+		let root = body;
+
+		if (Array.isArray(body)) {
+			root = body[0];
+		}
+
+		return this.record(this.record(root)?.error) ?? this.record(root);
+	}
+
+	private static googleDetail(details: unknown, type: string): Record<string, unknown> | undefined {
+		if (!Array.isArray(details)) {
+			return undefined;
+		}
+
+		return details
+			.map((detail) => this.record(detail))
+			.find((detail) => typeof detail?.['@type'] === 'string' && detail['@type'].endsWith(type));
 	}
 
 	private static secondsFromNow(seconds: number | undefined, now: number): number | undefined {
