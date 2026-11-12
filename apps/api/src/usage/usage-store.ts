@@ -34,6 +34,11 @@ export class AccountUsageStore {
 
 	/** Records rate-limit headers from a proxied response; ignored when the response carries none. */
 	static recordHeaders(provider: SubscriptionProvider, accountId: string, headers: Headers, now = Date.now()): void {
+		// Code Assist reports quota only through `retrieveUserQuota`, never on responses.
+		if (provider === 'gemini') {
+			return;
+		}
+
 		let windows: UsageWindow[];
 		let planType: string | null = null;
 

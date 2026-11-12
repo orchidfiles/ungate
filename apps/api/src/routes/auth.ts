@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { logger } from 'src/utils/logger';
 
 import { AccountAuthError } from '../auth/account-auth-error';
+import { GeminiOAuthService } from '../auth/gemini/gemini-oauth-service';
+import { GeminiOAuthUtils } from '../auth/gemini/gemini-oauth-utils';
 import { OAuth } from '../auth/oauth';
 import { OpenAIOAuthService } from '../auth/openai/openai-oauth-service';
 import { OpenAIOAuthUtils } from '../auth/openai/openai-oauth-utils';
@@ -29,7 +31,7 @@ interface SessionParams {
 	Params: { sessionId: string };
 }
 
-const services = { claude: OAuth, openai: OpenAIOAuthService } as const;
+const services = { claude: OAuth, openai: OpenAIOAuthService, gemini: GeminiOAuthService } as const;
 
 class AccountRoutes {
 	static fail(
@@ -64,6 +66,10 @@ class AccountRoutes {
 				return this.fail(reply, 409, 'login_pending', error.message, { pendingSessionId: error.pendingSessionId });
 			}
 
+			if (error instanceof AccountAuthError && error.code === 'login_not_configured') {
+				return this.fail(reply, 503, 'login_not_configured', error.message);
+			}
+
 			logger.error(`Failed to start ${provider} login:`, error);
 
 			return this.fail(reply, 503, 'login_start_failed', 'Cannot start login; the OAuth callback port may be in use');
@@ -72,7 +78,7 @@ class AccountRoutes {
 }
 
 const plugin: FastifyPluginCallback = (app) => {
-	for (const provider of ['claude', 'openai'] as const) {
+	for (const provider of ['claude', 'openai', 'gemini'] as const) {
 		const service = services[provider];
 		const base = `/auth/${provider}`;
 
@@ -287,6 +293,30 @@ const plugin: FastifyPluginCallback = (app) => {
 
 	app.post('/auth/openai/logout', (_request, reply) => {
 		OpenAIOAuthService.logout();
+
+		return reply.send({ ok: true });
+	});
+
+	// Normal Gemini logins finish on the loopback listener; this completes a callback forwarded to the API.
+	app.get('/auth/gemini/callback', async (request, reply) => {
+		const { code, state: sessionId } = request.query as { code?: string; state?: string };
+		if (!code || !sessionId) {
+			return reply
+				.type('text/html')
+				.send('<html><body><h1>Missing code or session</h1><p>Please close this window and try again.</p></body></html>');
+		}
+		const result = await GeminiOAuthService.completeLogin(code, sessionId);
+		if (result.ok) return reply.redirect(GeminiOAuthUtils.successRedirect());
+
+		return reply.code(400).type('text/html').send(GeminiOAuthUtils.callbackPage(false, result.error));
+	});
+
+	app.get('/auth/gemini/status', (_request, reply) => {
+		return reply.send(GeminiOAuthService.getAuthStatus());
+	});
+
+	app.post('/auth/gemini/logout', (_request, reply) => {
+		GeminiOAuthService.logout();
 
 		return reply.send({ ok: true });
 	});

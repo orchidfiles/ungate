@@ -164,7 +164,8 @@ const PROVIDER_OPTIONS: ProviderOption[] = [
 	{ value: 'claude', label: getProviderLabel('claude') },
 	{ value: 'openai', label: getProviderLabel('openai') },
 	{ value: 'minimax', label: getProviderLabel('minimax') },
-	{ value: 'cursor', label: getProviderLabel('cursor') }
+	{ value: 'cursor', label: getProviderLabel('cursor') },
+	{ value: 'gemini', label: getProviderLabel('gemini') }
 ];
 
 function availableModels(): ModelOption[] {

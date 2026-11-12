@@ -546,9 +546,14 @@ export class AccountStore {
 		}
 	}
 
-	/** OpenAI completes via its callback listener, and resumed sessions have no local completion path. */
+	/** Providers whose login completes through a local callback listener, not a pasted code. */
+	get callbackLogin(): boolean {
+		return this.provider !== 'claude';
+	}
+
+	/** Callback logins (ChatGPT, Gemini) complete server-side, and resumed sessions have no local completion path. */
 	private needsSessionPolling(): boolean {
-		return this.login.phase === 'awaiting' && !!this.login.sessionId && (this.provider === 'openai' || this.login.resumed);
+		return this.login.phase === 'awaiting' && !!this.login.sessionId && (this.callbackLogin || this.login.resumed);
 	}
 
 	private ensureSessionPolling(delay = SESSION_POLL_MS): void {
@@ -640,5 +645,6 @@ export class AccountStore {
 /** Module-level store per provider so login state survives provider tab switches. */
 export const accountStores: Record<SubscriptionProvider, AccountStore> = {
 	claude: new AccountStore('claude'),
-	openai: new AccountStore('openai')
+	openai: new AccountStore('openai'),
+	gemini: new AccountStore('gemini')
 };
