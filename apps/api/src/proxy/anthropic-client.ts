@@ -6,6 +6,7 @@ import { RequestHeuristics } from '../metrics/request-heuristics';
 import { ToolArgumentCoercer } from '../tools/argument-coercer';
 
 import { AccountFallback } from './account-fallback';
+import { type AnthropicCaller, TRANSLATED_CALLER } from './anthropic-caller';
 import { RequestBuilder } from './request-builder';
 import { SsePrecommitGate } from './sse-precommit-gate';
 import { ToolMapper } from './tool-mapper';
@@ -43,6 +44,13 @@ interface UpstreamErrorDetail {
 interface PinnedAttempt {
 	response: Response;
 	credentials: AccountTokenInfo;
+}
+
+interface PreparedRequest {
+	body: AnthropicRequest;
+	reverseToolMapping: Record<string, string>;
+	toolSchemas: Record<string, Record<string, unknown>>;
+	headersFor: (accessToken: string) => Record<string, string>;
 }
 
 interface NonStreamUsage {
@@ -185,12 +193,13 @@ class AnthropicClient {
 		url: string,
 		payload: string,
 		token: AccountTokenInfo,
+		headersFor: PreparedRequest['headersFor'],
 		signal?: AbortSignal
 	): Promise<PinnedAttempt> {
 		const response = await fetch(url, {
 			signal,
 			method: 'POST',
-			headers: RequestBuilder.getClaudeOAuthHeaders(token.accessToken),
+			headers: headersFor(token.accessToken),
 			body: payload
 		});
 
@@ -216,7 +225,7 @@ class AnthropicClient {
 		attempt.response = await fetch(url, {
 			signal,
 			method: 'POST',
-			headers: RequestBuilder.getClaudeOAuthHeaders(refreshed.accessToken),
+			headers: headersFor(refreshed.accessToken),
 			body: payload
 		});
 		logger.log(`Retry after refresh: ${attempt.response.status}`);
@@ -224,18 +233,47 @@ class AnthropicClient {
 		return attempt;
 	}
 
-	static async request(endpoint: string, body: AnthropicRequest, signal?: AbortSignal): Promise<ClaudeSuccess | ClaudeFailure> {
+	/**
+	 * Translated callers get the Claude Code packet built for them. Claude Code callers already send
+	 * it, so body and headers go upstream unchanged with the pool's credential in place of theirs.
+	 */
+	private static prepare(body: AnthropicRequest, caller: AnthropicCaller): PreparedRequest {
+		if (caller.kind === 'claude-code') {
+			const passthrough: PreparedRequest = {
+				body,
+				reverseToolMapping: {},
+				toolSchemas: {},
+				headersFor: (accessToken) => RequestBuilder.claudeCodeCallerHeaders(caller.headers, accessToken)
+			};
+
+			return passthrough;
+		}
+
+		const preparedBody = RequestBuilder.prepareClaudeCodeBody(body);
+		const translated: PreparedRequest = {
+			body: preparedBody,
+			reverseToolMapping: {},
+			toolSchemas: ToolArgumentCoercer.collectSchemas(preparedBody.tools),
+			headersFor: (accessToken) => RequestBuilder.getClaudeOAuthHeaders(accessToken)
+		};
+
+		if (preparedBody.tools && preparedBody.tools.length > 0) {
+			const mapped = ToolMapper.map(preparedBody.tools);
+			preparedBody.tools = mapped.tools;
+			translated.reverseToolMapping = mapped.reverseMapping;
+		}
+
+		return translated;
+	}
+
+	static async request(
+		endpoint: string,
+		body: AnthropicRequest,
+		caller: AnthropicCaller,
+		signal?: AbortSignal
+	): Promise<ClaudeSuccess | ClaudeFailure> {
 		try {
-			const preparedBody = RequestBuilder.prepareClaudeCodeBody(body);
-
-			const toolSchemas = ToolArgumentCoercer.collectSchemas(preparedBody.tools);
-			let reverseToolMapping: Record<string, string> = {};
-
-			if (preparedBody.tools && preparedBody.tools.length > 0) {
-				const mapped = ToolMapper.map(preparedBody.tools);
-				preparedBody.tools = mapped.tools;
-				reverseToolMapping = mapped.reverseMapping;
-			}
+			const { body: preparedBody, reverseToolMapping, toolSchemas, headersFor } = this.prepare(body, caller);
 
 			const url = `${config.anthropic.apiUrl}${endpoint}?beta=true`;
 			const payload = JSON.stringify(preparedBody);
@@ -243,7 +281,7 @@ class AnthropicClient {
 			const outcome = await AccountFallback.run<AccountTokenInfo>({
 				provider: 'claude',
 				getCredentials: (accountId) => OAuth.getValidToken(accountId),
-				send: (token) => this.sendPinned(url, payload, token, signal),
+				send: (token) => this.sendPinned(url, payload, token, headersFor, signal),
 				// Streams: explicit early SSE usage-limit errors rotate before anything is committed.
 				inspect: SsePrecommitGate.inspector('claude', { signal }),
 				signal
@@ -385,14 +423,14 @@ class AnthropicClient {
 export async function proxyRequest(
 	endpoint: string,
 	body: AnthropicRequest,
-	_headers: Record<string, string>,
+	caller: AnthropicCaller = TRANSLATED_CALLER,
 	signal?: AbortSignal
 ): Promise<ProxyResult> {
 	const startTime = Date.now();
 	const model = body.model;
 	const stream = body.stream ?? false;
 
-	const claudeResult = await AnthropicClient.request(endpoint, body, signal);
+	const claudeResult = await AnthropicClient.request(endpoint, body, caller, signal);
 
 	if (claudeResult.success) {
 		logger.log('✓ Request served via Claude Code');
