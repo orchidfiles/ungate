@@ -9,6 +9,8 @@ import { getConfig } from './config';
 import { getDb } from './database/index';
 import { Settings } from './database/settings';
 import { MultiHostListener } from './multi-host-listener';
+import { bridgeTransport } from './proxy/cursor-bridge-client';
+import { cursorBridgeSocketPath, SocketBridgeTransport } from './proxy/cursor-bridge-transport';
 import { ApiRoutes } from './routes/api-routes';
 
 /** Addresses that accept connections from `127.0.0.1`, where the dashboard and the extension connect. */
@@ -55,6 +57,14 @@ export async function startServer(): Promise<void> {
 
 	globalThis.console.log(`[startup] listen ${config.hosts.join(',')}:${config.port}...`);
 	await new MultiHostListener(app, config.hosts, config.port).listen();
+
+	// After the port is ours, so a second run that fails on the port never replaces a live socket.
+	// The leader window retries the socket on every runtime sync.
+	if (bridgeTransport instanceof SocketBridgeTransport) {
+		const socketPath = cursorBridgeSocketPath(config.port);
+		await bridgeTransport.listen(socketPath);
+		globalThis.console.log(`[startup] cursor bridge socket ${socketPath}`);
+	}
 
 	// Always print port to stdout — extension parses this to detect the running port.
 	// Uses globalThis.console to bypass quiet mode.
