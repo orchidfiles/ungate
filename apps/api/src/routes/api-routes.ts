@@ -9,14 +9,15 @@ import cursorPlugin from './cursor';
 import healthPlugin from './health';
 import modelsPlugin from './models';
 import openaiPlugin from './openai';
+import responsesPlugin from './responses';
 import settingsPlugin from './settings';
 
 import type { FastifyInstance } from 'fastify';
 
 /**
  * `/health`, `/v1/models`, and the model routes serve on every configured `UNGATE_HOST` address.
- * Model routes (`/v1/messages`, `/v1/chat/completions`) take a client key and record the client;
- * `/v1/client` names the key's client.
+ * Model routes (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`) take a client key and record
+ * the client; `/v1/client` names the key's client.
  * Admin routes (`/auth/*`, `/analytics*`, `/settings*`, `/clients*`) accept only direct loopback
  * requests (no non-loopback peers and no reverse-proxy headers), whatever key is sent.
  */
@@ -29,6 +30,7 @@ export class ApiRoutes {
 		await app.register(healthPlugin);
 		await app.register(anthropicPlugin);
 		await app.register(openaiPlugin);
+		await app.register(responsesPlugin);
 		await app.register(clientPlugin);
 		await app.register(modelsPlugin);
 

@@ -15,7 +15,7 @@ export class OpenAiMappedChatHandler {
 	): Promise<FastifyReply> {
 		const upstreamBody = CompletionModelRouting.buildOpenAiUpstreamBody(openaiBody, resolvedModel);
 		const signal = CompletionStreamingGateway.clientAbortSignal(reply);
-		const { response, context } = await proxyOpenAIRequest(upstreamBody, 'openai', signal);
+		const { response, context } = await proxyOpenAIRequest(upstreamBody, 'openai', signal, requestTelemetry);
 		context.telemetry = { ...requestTelemetry, ...context.telemetry };
 
 		if (!response.ok) {
