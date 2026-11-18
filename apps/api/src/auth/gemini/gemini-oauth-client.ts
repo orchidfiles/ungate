@@ -4,7 +4,7 @@ import { logger } from 'src/utils/logger';
 import { AccountAuthError } from '../account-auth-error';
 
 const NOT_CONFIGURED_MESSAGE =
-	'Gemini sign-in is not configured: set UNGATE_GEMINI_OAUTH_CLIENT_ID and UNGATE_GEMINI_OAUTH_CLIENT_SECRET';
+	'Gemini sign-in is not configured: set UNGATE_GEMINI_OAUTH_CLIENT_ID (ending in .apps.googleusercontent.com) and UNGATE_GEMINI_OAUTH_CLIENT_SECRET';
 
 export interface GoogleUserInfo {
 	id: string | null;
