@@ -47,7 +47,7 @@ Fastify v5, spawned by the extension as a child Node.js process. Bundled with `t
 
 - Two sources feed `AccountUsageStore`: rate-limit headers of every upstream attempt, recorded in `AccountFallback.run`, and the providers' usage endpoints, fetched by `UsageFetcher` through `POST /auth/:provider/usage/refresh`.
 - Claude reports utilization as 0–100 in the endpoint body but as a 0–1 fraction in the headers.
-- Updates merge by window id, so headers never drop windows only the endpoint reports, such as `7d_opus`.
+- Updates merge by window id, so headers never drop windows only the endpoint reports, such as `7d_opus`. A window the endpoint reports as `null` is dropped.
 
 ## Claude
 
