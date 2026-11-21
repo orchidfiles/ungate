@@ -51,6 +51,7 @@ interface CodexError {
 	message: string;
 	type: string;
 	code?: string;
+	resets_at?: number;
 }
 
 interface BufferedResult {
@@ -214,7 +215,12 @@ export class OpenAiClient {
 				model,
 				startTime,
 				429,
-				{ message: outcome.message, type: 'usage_limit_reached' },
+				// Codex reads `resets_at` (epoch seconds) to tell the user when the limit lifts.
+				{
+					message: outcome.message,
+					type: 'usage_limit_reached',
+					...(outcome.retryAt ? { resets_at: Math.ceil(outcome.retryAt / 1000) } : {})
+				},
 				outcome.headers
 			);
 			limited.context.telemetry = {
