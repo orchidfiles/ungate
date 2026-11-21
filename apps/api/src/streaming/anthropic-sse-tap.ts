@@ -2,7 +2,14 @@ import { logger } from 'src/utils/logger';
 
 import { RequestHeuristics } from '../metrics/request-heuristics';
 
-import { SseTap, type SseTapEnd, type SseTapHooks, type SseTapReader } from './sse-tap';
+import {
+	SseTap,
+	UPSTREAM_IDLE_TIMEOUT_MS,
+	type SseTapEnd,
+	type SseTapHooks,
+	type SseTapReader,
+	type UpstreamIdle
+} from './sse-tap';
 
 import type { AnthropicStreamEvent } from '../types/anthropic-stream';
 import type { StopReason } from '@ungate/shared';
@@ -52,10 +59,17 @@ export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 	private rawStopReason: string | null = null;
 	private streamError: string | null = null;
 
-	constructor(private readonly hooks: AnthropicSseTapHooks) {}
+	/** An upstream silent for `idleTimeoutMs` is cut and the stream ends with an `event: error`. */
+	constructor(
+		private readonly hooks: AnthropicSseTapHooks,
+		private readonly idleTimeoutMs = UPSTREAM_IDLE_TIMEOUT_MS
+	) {}
 
 	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-		return new SseTap(this, this.hooks).observe(body);
+		return new SseTap(this, this.hooks, {
+			idleTimeoutMs: this.idleTimeoutMs,
+			terminalEvent: (idle) => this.idleErrorEvent(idle)
+		}).observe(body);
 	}
 
 	read(text: string): void {
@@ -102,6 +116,13 @@ export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 		}
 
 		return this.summary;
+	}
+
+	/** Anthropic's own stream failure frame, which Claude Code reports (and retries) as an API error. */
+	private idleErrorEvent(idle: UpstreamIdle): string {
+		const data = { type: 'error', error: { type: 'api_error', message: `Upstream stream stalled: ${idle.message}` } };
+
+		return `event: error\ndata: ${JSON.stringify(data)}\n\n`;
 	}
 
 	private handle(event: AnthropicStreamEvent): void {

@@ -6,6 +6,7 @@ import { Analytics } from 'src/database/analytics';
 import { ClientKeys } from 'src/database/client-keys';
 import { OAuthAccounts } from 'src/database/oauth-accounts';
 import { Requests } from 'src/database/requests';
+import { UPSTREAM_RETRY } from 'src/proxy/account-fallback';
 import anthropicPlugin from 'src/routes/anthropic';
 
 import { withPlugin } from '../test-harness';
@@ -47,7 +48,11 @@ async function send(upstream: Response, stream: boolean) {
 const eventStreamOf = (body: BodyInit) => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 
 describe('/v1/messages usage recording', () => {
+	const savedRetry = { ...UPSTREAM_RETRY };
+
 	beforeEach(() => {
+		// Failures are recorded as answered; retries have their own suite (proxy-upstream-retry.test.ts).
+		UPSTREAM_RETRY.maxRetries = 0;
 		OAuthAccounts.saveLogin(
 			'claude',
 			{ accessToken: 'token', refreshToken: 'refresh', expiresAt: Date.now() + 3_600_000 },
@@ -57,6 +62,7 @@ describe('/v1/messages usage recording', () => {
 	});
 
 	afterEach(() => {
+		Object.assign(UPSTREAM_RETRY, savedRetry);
 		vi.unstubAllGlobals();
 		vi.restoreAllMocks();
 	});

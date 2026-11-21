@@ -18,8 +18,9 @@ import type { SubscriptionProvider } from '@ungate/shared';
  * bound, then "commits": it returns a replacement response that replays the exact bytes it read
  * followed by the rest of the upstream body. After commit the request is never replayed.
  *
- * Only recognized usage-limit errors rotate. Any other early error is committed unchanged so the
- * downstream stream handler reports it.
+ * Recognized usage-limit errors rotate. Early transient errors (overloaded / server error) are
+ * reported as `transient` so the coordinator can retry before commit. Any other early error is
+ * committed unchanged so the downstream stream handler reports it.
  */
 export interface SseGateOptions {
 	/** Stop inspecting after this many bytes (default 64 KiB). */
@@ -45,6 +46,9 @@ const ANTHROPIC_PREAMBLE = new Set(['message_start', 'ping']);
 /** Codex `/responses` events that are not yet user-visible output. */
 const CODEX_PREAMBLE = new Set(['response.created', 'response.in_progress', 'response.queued', 'response.content_part.added']);
 const CODEX_TOOL_ITEMS = new Set(['function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call']);
+
+/** Early stream errors that mean "the upstream is struggling, try again": Anthropic `overloaded_error` / `api_error`, Codex `server_error`. */
+const TRANSIENT_STREAM_ERRORS = new Set(['overloaded_error', 'api_error', 'server_error']);
 
 export class SsePrecommitGate {
 	/** `inspect` hook for `AccountFallback.run`: HTTP-level classification first, then the SSE gate. */
@@ -151,6 +155,21 @@ export class SsePrecommitGate {
 						return limited;
 					}
 
+					const transient = this.transientStreamError(decision.error);
+
+					if (transient) {
+						logger.log(`[accounts] ${provider} early SSE transient error before output (${transient})`);
+						await reader.cancel().catch(() => undefined);
+
+						// If no retry is left, the client still sees the upstream's error event.
+						const retryable: InspectedAttempt = {
+							response: this.replay(response, reader, buffered, undefined, true),
+							transient: `sse_${transient}`
+						};
+
+						return retryable;
+					}
+
 					// Unknown early error: never rotates; the downstream handler reports it.
 					why = `error:${limit.reason}`;
 					break inspect;
@@ -207,6 +226,12 @@ export class SsePrecommitGate {
 				`[accounts] ${provider} account ${accountId} usage limit after stream commit (${limit.reason}); no retry, cooldown until ${new Date(until).toISOString()}`
 			);
 		};
+	}
+
+	private static transientStreamError(error: Record<string, unknown> | undefined): string | undefined {
+		return [error?.type, error?.code].find(
+			(value): value is string => typeof value === 'string' && TRANSIENT_STREAM_ERRORS.has(value)
+		);
 	}
 
 	/** Response that replays `buffered` byte-for-byte, then the rest of the upstream stream. */

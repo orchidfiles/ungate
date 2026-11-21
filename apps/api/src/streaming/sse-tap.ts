@@ -18,8 +18,53 @@ export interface SseTapHooks<S> {
 }
 
 /**
+ * Longest an upstream stream may stay silent (no bytes at all) before it is cut. Anthropic pings
+ * and Codex progress events keep a working stream well inside it; a dead connection does not.
+ */
+export const UPSTREAM_IDLE_TIMEOUT_MS = 180_000;
+
+/** The upstream sent nothing for `idleMs`. */
+export class UpstreamIdle extends Error {
+	constructor(readonly idleMs: number) {
+		super(`upstream idle for ${Math.round(idleMs / 1000)}s`);
+		this.name = 'UpstreamIdle';
+	}
+}
+
+/**
+ * The next chunk from `reader`, or a rejection with `UpstreamIdle` when none arrives within `ms`
+ * (0 waits forever). On idle the read stays pending; the caller cancels the reader, which settles it.
+ */
+export async function readWithin<T>(reader: ReadableStreamDefaultReader<T>, ms: number): Promise<ReadableStreamReadResult<T>> {
+	if (ms <= 0) {
+		return reader.read();
+	}
+
+	let timer: NodeJS.Timeout | undefined;
+	const idle = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new UpstreamIdle(ms)), ms);
+	});
+
+	try {
+		return await Promise.race([reader.read(), idle]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Cuts a silent upstream and tells the client, in the provider's own terms, that the stream failed. */
+export interface SseIdleWatchdog {
+	/** Longest wait for the next upstream chunk; 0 disables the watchdog. */
+	idleTimeoutMs: number;
+	/** One complete SSE frame the client reads as a terminal failure. */
+	terminalEvent: (idle: UpstreamIdle) => string;
+}
+
+/**
  * Byte-for-byte passthrough of one SSE body that lets `reader` see each chunk. A downstream cancel
  * cancels the upstream body. A reader or hook that throws is logged and never breaks the stream.
+ * With a `watchdog`, an upstream silent for its timeout is cancelled and the stream ends with the
+ * watchdog's terminal event instead of hanging.
  */
 export class SseTap<S> {
 	private readonly decoder = new TextDecoder();
@@ -27,7 +72,8 @@ export class SseTap<S> {
 
 	constructor(
 		private readonly reader: SseTapReader<S>,
-		private readonly hooks: SseTapHooks<S>
+		private readonly hooks: SseTapHooks<S>,
+		private readonly watchdog?: SseIdleWatchdog
 	) {}
 
 	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
@@ -36,7 +82,7 @@ export class SseTap<S> {
 		return new ReadableStream<Uint8Array>({
 			pull: async (controller) => {
 				try {
-					const { done, value } = await upstream.read();
+					const { done, value } = await readWithin(upstream, this.watchdog?.idleTimeoutMs ?? 0);
 
 					if (done) {
 						// The blank line completes a last event the upstream left unterminated.
@@ -50,6 +96,17 @@ export class SseTap<S> {
 					controller.enqueue(value);
 					this.read(this.decoder.decode(value, { stream: true }));
 				} catch (error) {
+					if (error instanceof UpstreamIdle && this.watchdog) {
+						logger.error(`Cutting SSE stream: ${error.message}`);
+						void upstream.cancel(error).catch(() => undefined);
+						// A leading blank line closes any event the upstream left half-sent.
+						controller.enqueue(new TextEncoder().encode(`\n\n${this.watchdog.terminalEvent(error)}`));
+						this.end({ kind: 'failed', error });
+						controller.close();
+
+						return;
+					}
+
 					this.end({ kind: 'failed', error });
 					controller.error(error);
 				}
