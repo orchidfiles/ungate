@@ -9,6 +9,7 @@ import cursorPlugin from './cursor';
 import healthPlugin from './health';
 import modelsPlugin from './models';
 import openaiPlugin from './openai';
+import poolPlugin from './pool';
 import responsesPlugin from './responses';
 import settingsPlugin from './settings';
 
@@ -17,7 +18,8 @@ import type { FastifyInstance } from 'fastify';
 /**
  * `/health`, `/v1/models`, and the model routes serve on every configured `UNGATE_HOST` address.
  * Model routes (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`) take a client key and record
- * the client; `/v1/client` names the key's client.
+ * the client; `/v1/client` names the key's client and `/v1/pool` reports account counts, both behind
+ * the same key.
  * Admin routes (`/auth/*`, `/analytics*`, `/settings*`, `/clients*`) accept only direct loopback
  * requests (no non-loopback peers and no reverse-proxy headers), whatever key is sent.
  */
@@ -32,6 +34,7 @@ export class ApiRoutes {
 		await app.register(openaiPlugin);
 		await app.register(responsesPlugin);
 		await app.register(clientPlugin);
+		await app.register(poolPlugin);
 		await app.register(modelsPlugin);
 
 		await app.register(async (admin) => {

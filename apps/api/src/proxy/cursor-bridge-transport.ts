@@ -40,8 +40,8 @@ export class SocketBridgeTransport extends EventEmitter implements BridgeTranspo
 
 	/**
 	 * Serves the bridge for an API on `port`, at the path the extension computes too, and removes the
-	 * socket file when the process stops. A signal is re-raised after cleanup so whoever stopped the
-	 * API still sees it exit by that signal. Returns the path, or null when the socket is unavailable.
+	 * socket file when the process exits. Signals belong to `ServerShutdown`: a handler here would end
+	 * the process before the server has drained. Returns the path, or null when the socket is unavailable.
 	 */
 	async serve(port: number): Promise<string | null> {
 		const path = join(homedir(), '.ungate', CursorBridgeProtocol.getSocketName(port));
@@ -53,12 +53,6 @@ export class SocketBridgeTransport extends EventEmitter implements BridgeTranspo
 		}
 
 		process.once('exit', () => this.removeSocketFile());
-
-		for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
-			process.once(signal, () => {
-				void this.close().finally(() => process.kill(process.pid, signal));
-			});
-		}
 
 		return path;
 	}
