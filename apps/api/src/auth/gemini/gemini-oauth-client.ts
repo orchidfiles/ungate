@@ -13,7 +13,7 @@ export interface GoogleUserInfo {
 
 /** Google OAuth token endpoint and userinfo. The installed-app flow needs the client secret on every call. */
 export class GeminiOAuthClient {
-	/** Gemini sign-in needs an OAuth client from the environment; see `geminiOAuthClient()`. */
+	/** OAuth credentials must be supplied as a complete valid pair in the environment. */
 	public static requireCredentials(): GeminiOAuthClientCredentials {
 		const credentials = geminiOAuthClient();
 
