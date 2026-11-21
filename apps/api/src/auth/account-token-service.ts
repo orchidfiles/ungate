@@ -13,6 +13,12 @@ export interface RefreshResult {
 
 type RefreshExchange = (token: string) => Promise<RefreshResult | null>;
 
+/**
+ * Upper bound on one token-refresh round trip. A hung token endpoint otherwise holds the request
+ * (and every request deduplicated onto the same refresh) for as long as the socket stays open.
+ */
+export const REFRESH_TIMEOUT_MS = 15_000;
+
 /** Refresh deduplication and credential-generation CAS shared by both OAuth providers. */
 export class AccountTokenService {
 	private static inFlight = new Map<string, Promise<OAuthCredentials | null>>();
@@ -112,7 +118,7 @@ export class AccountTokenService {
 
 	private static async performRefresh(row: OAuthAccountRow, refresh: RefreshExchange): Promise<OAuthCredentials | null> {
 		if (!row.refreshToken) {
-			OAuthAccounts.markNeedsLogin(row.id, row.credentialVersion);
+			OAuthAccounts.markNeedsLogin(row.id, row.credentialVersion, 'no_refresh_token');
 
 			return null;
 		}
@@ -138,7 +144,7 @@ export class AccountTokenService {
 			return this.credentials(current);
 		} catch (error) {
 			if (error instanceof AccountAuthError && error.code === 'refresh_rejected') {
-				OAuthAccounts.markNeedsLogin(row.id, row.credentialVersion);
+				OAuthAccounts.markNeedsLogin(row.id, row.credentialVersion, 'refresh_rejected');
 			}
 
 			return null;

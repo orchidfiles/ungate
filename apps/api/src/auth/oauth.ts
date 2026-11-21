@@ -7,7 +7,7 @@ import { OAuthAccounts } from '../database/oauth-accounts';
 
 import { AccountAuthError } from './account-auth-error';
 import { AccountLoginSessions } from './account-login-sessions';
-import { AccountTokenService, type RefreshResult } from './account-token-service';
+import { AccountTokenService, REFRESH_TIMEOUT_MS, type RefreshResult } from './account-token-service';
 
 import type { OAuthCredentials } from './base-provider';
 import type { AuthStatus, LoginStart, TokenInfo, TokenRefreshResponse } from '../types/index';
@@ -132,7 +132,8 @@ export class OAuth {
 		const response = await fetch(config.claude.oauth.tokenUrl, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: config.claude.clientId })
+			body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: config.claude.clientId }),
+			signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS)
 		});
 
 		if (!response.ok) {

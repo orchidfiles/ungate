@@ -41,8 +41,8 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 
 `AccountFallback.run` in `src/proxy/account-fallback.ts` sends a request through the saved Claude or ChatGPT accounts; `UsageLimitClassifier` decides what counts as a limit.
 
-- Only an exhausted subscription limit, or an active account still in cooldown from one, starts rotation, and only with auto-switch on. Ordinary 429 throttling, `overloaded_error`, `server_error` and a rejected `overage` window alone do not rotate or set a cooldown.
-- An active account that needs login returns 401 and does not rotate.
+- Only an exhausted subscription limit, an active account still in cooldown from one, or an account whose credentials cannot be used starts rotation, and only with auto-switch on. Ordinary 429 throttling, `overloaded_error`, `server_error` and a rejected `overage` window alone do not rotate or set a cooldown.
+- An account that needs login, was removed, has no valid token, or still gets a 401 after the refresh retry rotates with reason `auth`. The client gets a 401 only when no account could serve the request. A 401 with freshly refreshed credentials marks the account needs-login; a failed refresh does not.
 - `SsePrecommitGate` can retry on another account only before output starts. Once text or a tool call has started, a limit sets the cooldown but the request is not replayed.
 - Account switches compare the policy revision, so a manual selection made during a request wins over the automatic one.
 - `telemetryDeferred` on the request context means the stream records its own analytics row; the route must not record a second one.
