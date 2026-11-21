@@ -258,6 +258,7 @@ export class UsageFetcher {
 			headers['User-Agent'] = RequestBuilder.getClaudeOAuthUserAgent();
 		} else if (provider === 'gemini') {
 			headers['Content-Type'] = 'application/json';
+			headers['User-Agent'] = config.gemini.userAgent;
 		} else {
 			headers['chatgpt-account-id'] = token.workspaceId ?? '';
 			headers.originator = 'codex_cli_rs';
