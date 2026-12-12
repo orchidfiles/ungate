@@ -625,6 +625,33 @@ export class ExtensionController {
 		await this.syncFromRuntimeState();
 	}
 
+	/**
+	 * A detached cloudflared outlives a crashed extension host. When its URL survived
+	 * reconciliation, the window that now handles tunnel commands takes it over, so Stop and
+	 * Restart reach the process instead of leaving it serving the API with no owner.
+	 */
+	private async adoptOrphanedTunnel(runtimeState: RuntimeState): Promise<void> {
+		if (runtimeState.tunnelProvider !== 'quick' || !runtimeState.tunnel.url) {
+			return;
+		}
+
+		if (!RuntimeStateStore.isOrphanedTunnel(runtimeState) || !this.shouldHandleTunnel(runtimeState)) {
+			return;
+		}
+
+		const port = runtimeState.api.port ?? this.currentPort;
+
+		if (port == null) {
+			return;
+		}
+
+		const adopted = await this.tunnelManager.adoptOrphanedTunnel(port);
+
+		if (adopted) {
+			this.log(`[tunnel] adopted the running quick tunnel left by a closed window (port ${port})`);
+		}
+	}
+
 	private async syncFromRuntimeState(): Promise<void> {
 		let runtimeState = RuntimeStateStore.read();
 		const liveClientIds = RuntimeStateStore.getLiveClientIds(runtimeState);
@@ -634,6 +661,7 @@ export class ExtensionController {
 		}
 
 		runtimeState = await RuntimeStateStore.reconcileOrphanedTunnel(runtimeState);
+		await this.adoptOrphanedTunnel(runtimeState);
 		runtimeState = await this.recoverDeadApi(runtimeState);
 
 		await this.keyFix.applySharedState(runtimeState.keyFix.enabled);

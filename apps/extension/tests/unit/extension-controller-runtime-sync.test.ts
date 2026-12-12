@@ -19,6 +19,7 @@ interface MockTunnelManager {
 	start: ReturnType<typeof vi.fn>;
 	stop: ReturnType<typeof vi.fn>;
 	restart: ReturnType<typeof vi.fn>;
+	adoptOrphanedTunnel: ReturnType<typeof vi.fn>;
 }
 
 interface MockDashboard {
@@ -134,6 +135,7 @@ vi.mock('src/runtime-state', async () => {
 			getLeaderWindowId: runtimeGetLeaderWindowIdMock,
 			peekCommand: runtimePeekCommandMock,
 			reconcileOrphanedTunnel: runtimeReconcileOrphanedTunnelMock,
+			isOrphanedTunnel: (state: RuntimeState) => actual.RuntimeStateStore.isOrphanedTunnel(state),
 			removeCommand: runtimeRemoveCommandMock,
 			isApiStartSuppressed: (state?: RuntimeState) => {
 				const runtimeState = state ?? runtimeReadMock();
@@ -186,6 +188,7 @@ vi.mock('src/tunnel-manager', () => {
 			start = vi.fn();
 			stop = vi.fn();
 			restart = vi.fn();
+			adoptOrphanedTunnel = vi.fn(() => Promise.resolve(false));
 		}
 	};
 });
@@ -246,7 +249,8 @@ function createController(windowId: string): {
 	const tunnelManager: MockTunnelManager = {
 		start: vi.fn().mockResolvedValue(undefined),
 		stop: vi.fn(),
-		restart: vi.fn().mockResolvedValue(undefined)
+		restart: vi.fn().mockResolvedValue(undefined),
+		adoptOrphanedTunnel: vi.fn().mockResolvedValue(false)
 	};
 	const dashboard: MockDashboard = {
 		setPort: vi.fn(),
@@ -385,6 +389,86 @@ describe('ExtensionController', () => {
 
 		expect(resetApiForRestartMock).toHaveBeenCalledTimes(1);
 		expect(apiServer.start).toHaveBeenCalledTimes(1);
+	});
+
+	describe('orphaned quick tunnel adoption', () => {
+		function orphanedState(): RuntimeState {
+			const runtimeState = createRuntimeState(['window-a', 'window-b'], 47821);
+			runtimeState.tunnel.status = 'running';
+			runtimeState.tunnel.url = 'https://kept.trycloudflare.com';
+			runtimeState.tunnel.ownerWindowId = 'dead-window';
+			runtimeState.tunnel.pid = 42;
+			runtimeState.tunnel.metricsPort = 45000;
+
+			return runtimeState;
+		}
+
+		function arrange(runtimeState: RuntimeState, leader = 'window-a'): void {
+			runtimeReadMock.mockReturnValue(runtimeState);
+			runtimeGetLiveClientIdsMock.mockReturnValue(['window-a', 'window-b']);
+			runtimeTouchClientMock.mockResolvedValue(runtimeState);
+			runtimeGetLeaderWindowIdMock.mockReturnValue(leader);
+		}
+
+		it('the leader adopts an orphaned quick tunnel on the api port', async () => {
+			const { controller, tunnelManager } = createController('window-a');
+			arrange(orphanedState());
+
+			await getInternals(controller).syncFromRuntimeState();
+
+			expect(tunnelManager.adoptOrphanedTunnel).toHaveBeenCalledTimes(1);
+			expect(tunnelManager.adoptOrphanedTunnel).toHaveBeenCalledWith(47821);
+		});
+
+		it.each([
+			{
+				name: 'the ngrok provider',
+				mutate: (state: RuntimeState) => {
+					state.tunnelProvider = 'ngrok';
+				}
+			},
+			{
+				name: 'a tunnel without a url',
+				mutate: (state: RuntimeState) => {
+					state.tunnel.url = null;
+				}
+			},
+			{
+				name: 'a tunnel whose owner is live',
+				mutate: (state: RuntimeState) => {
+					state.tunnel.ownerWindowId = 'window-b';
+				}
+			}
+		])('does not adopt for $name', async ({ mutate }) => {
+			const { controller, tunnelManager } = createController('window-a');
+			const runtimeState = orphanedState();
+			mutate(runtimeState);
+			arrange(runtimeState);
+
+			await getInternals(controller).syncFromRuntimeState();
+
+			expect(tunnelManager.adoptOrphanedTunnel).not.toHaveBeenCalled();
+		});
+
+		it('the leader does not adopt a tunnel it already owns', async () => {
+			const { controller, tunnelManager } = createController('window-a');
+			const runtimeState = orphanedState();
+			runtimeState.tunnel.ownerWindowId = 'window-a';
+			arrange(runtimeState, 'window-a');
+
+			await getInternals(controller).syncFromRuntimeState();
+
+			expect(tunnelManager.adoptOrphanedTunnel).not.toHaveBeenCalled();
+		});
+
+		it('does not adopt in a window that is not the leader', async () => {
+			const { controller, tunnelManager } = createController('window-b');
+			arrange(orphanedState(), 'window-a');
+
+			await getInternals(controller).syncFromRuntimeState();
+
+			expect(tunnelManager.adoptOrphanedTunnel).not.toHaveBeenCalled();
+		});
 	});
 
 	it('leaves a healthy api alone during leader sync', async () => {

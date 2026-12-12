@@ -1,4 +1,5 @@
 import { localApiHealthUrl } from '@ungate/shared';
+import { QuickTunnelMetrics } from 'src/quick-tunnel-metrics';
 import { TunnelHostnameScreen } from 'src/tunnel-hostname-screen';
 
 import { CloudflaredProcess } from './cloudflared-process';
@@ -84,7 +85,7 @@ export class RuntimeStateStore {
 		RuntimeStateFileStore.write(next);
 	}
 
-	public static mutate(mutator: (current: RuntimeState) => RuntimeState): Promise<RuntimeState> {
+	public static mutate(mutator: (current: RuntimeState) => RuntimeState | Promise<RuntimeState>): Promise<RuntimeState> {
 		return RuntimeStateFileStore.mutate(mutator);
 	}
 
@@ -141,16 +142,22 @@ export class RuntimeStateStore {
 
 		// The owner window is gone, but cloudflared may still be proxying the API.
 		// Dropping the URL here is what mints a new quick-tunnel name on the next start.
-		if (this.keepsOrphanedTunnelUrl(state)) {
+		// The metrics probe runs before the lock so other windows are not held up by it.
+		const keepsUrl = await this.keepsOrphanedTunnelUrl(state);
+
+		if (keepsUrl) {
 			return state;
 		}
+
+		const { url, pid } = state.tunnel;
 
 		return await this.mutate((current) => {
 			if (!this.isOrphanedTunnel(current)) {
 				return current;
 			}
 
-			if (this.keepsOrphanedTunnelUrl(current)) {
+			// Another window changed the tunnel while the probe ran; the next sync judges it again.
+			if (current.tunnel.url !== url || current.tunnel.pid !== pid) {
 				return current;
 			}
 
@@ -161,6 +168,8 @@ export class RuntimeStateStore {
 			current.tunnel.warning = null;
 			current.tunnel.lastError = null;
 			current.tunnel.ownerWindowId = null;
+			current.tunnel.pid = null;
+			current.tunnel.metricsPort = null;
 			current.tunnel.lastSeenAt = now;
 
 			return current;
@@ -273,41 +282,8 @@ export class RuntimeStateStore {
 		}
 	}
 
-	/**
-	 * An orphaned quick tunnel keeps its URL only while cloudflared still serves it and the
-	 * hostname passes the word filter. A rejected one is retired so it is never shown again.
-	 */
-	private static keepsOrphanedTunnelUrl(state: RuntimeState): boolean {
-		if (!state.tunnel.url) {
-			return false;
-		}
-
-		const serving = CloudflaredProcess.findServing(state.api.port);
-
-		if (!serving) {
-			return false;
-		}
-
-		if (TunnelHostnameScreen.isAcceptable(state.tunnel.url)) {
-			return true;
-		}
-
-		CloudflaredProcess.terminate(serving.pid);
-
-		return false;
-	}
-
-	private static isActiveTunnel(state: RuntimeState): boolean {
-		const status = state.tunnel.status;
-
-		if (status === 'running' || status === 'starting' || status === 'installing') {
-			return true;
-		}
-
-		return false;
-	}
-
-	private static isOrphanedTunnel(state: RuntimeState, now = Date.now()): boolean {
+	/** True when the tunnel is active in the state file but its owner window is gone. */
+	public static isOrphanedTunnel(state: RuntimeState, now = Date.now()): boolean {
 		if (!this.isActiveTunnel(state)) {
 			return false;
 		}
@@ -318,7 +294,49 @@ export class RuntimeStateStore {
 			return true;
 		}
 
-		if (!this.getLiveClientIds(state, now).includes(ownerId)) {
+		return !this.getLiveClientIds(state, now).includes(ownerId);
+	}
+
+	/**
+	 * An orphaned quick tunnel keeps its URL only when the recorded pid is still that cloudflared
+	 * and /quicktunnel on the recorded metrics port returns the same hostname. Otherwise the
+	 * process is retired: a silent, different or rejected hostname is never shown again.
+	 */
+	private static async keepsOrphanedTunnelUrl(state: RuntimeState): Promise<boolean> {
+		const url = state.tunnel.url;
+		const pid = state.tunnel.pid;
+		const metricsPort = state.tunnel.metricsPort;
+
+		if (!url || pid == null || metricsPort == null) {
+			return false;
+		}
+
+		if (!CloudflaredProcess.isRunningCommand(pid, null)) {
+			return false;
+		}
+
+		// Still cloudflared, but aimed at an API port that is no longer the current one.
+		if (state.api.port != null && !CloudflaredProcess.isRunningCommand(pid, state.api.port)) {
+			CloudflaredProcess.terminate(pid);
+
+			return false;
+		}
+
+		const reported = await QuickTunnelMetrics.readHostname(metricsPort, config.tunnelManager.quickTunnelAdoptAttempts);
+
+		if (reported && QuickTunnelMetrics.hostnameMatches(url, reported) && TunnelHostnameScreen.isAcceptable(url)) {
+			return true;
+		}
+
+		CloudflaredProcess.terminate(pid);
+
+		return false;
+	}
+
+	private static isActiveTunnel(state: RuntimeState): boolean {
+		const status = state.tunnel.status;
+
+		if (status === 'running' || status === 'starting' || status === 'installing') {
 			return true;
 		}
 
