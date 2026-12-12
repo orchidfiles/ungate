@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { CloudflaredProcess } from '../../src/runtime-state/cloudflared-process';
+import { CloudflaredProcess } from 'src/runtime-state/cloudflared-process';
 
 describe('CloudflaredProcess', () => {
 	it('matches cloudflared pointed at the IPv4 origin', () => {

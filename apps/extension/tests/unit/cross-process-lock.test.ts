@@ -40,7 +40,7 @@ vi.mock('@ungate/shared', () => {
 	};
 });
 
-import { CrossProcessLock } from '../../src/utils/cross-process-lock';
+import { CrossProcessLock } from 'src/utils/cross-process-lock';
 
 describe('CrossProcessLock', () => {
 	beforeEach(() => {

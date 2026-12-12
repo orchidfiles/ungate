@@ -1,5 +1,7 @@
 import * as path from 'node:path';
 
+import * as vscode from 'vscode';
+
 import {
 	DEFAULT_AUTO_TUNNEL_ENABLED,
 	DEFAULT_KEY_FIX_ENABLED,
@@ -11,7 +13,6 @@ import {
 	type RuntimeState,
 	type TunnelState
 } from '@ungate/shared/frontend';
-import * as vscode from 'vscode';
 
 import { ApiServer } from './api-server';
 import { AutoTunnel } from './auto-tunnel';

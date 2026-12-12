@@ -1,7 +1,7 @@
-import { NgrokAuthToken } from '@ungate/shared';
 import { describe, expect, it } from 'vitest';
 
-import { NgrokTokenStore, type NgrokSecretStorage } from '../../src/ngrok-token-store';
+import { NgrokAuthToken } from '@ungate/shared';
+import { NgrokTokenStore, type NgrokSecretStorage } from 'src/ngrok-token-store';
 
 class MemorySecrets implements NgrokSecretStorage {
 	value: string | undefined;

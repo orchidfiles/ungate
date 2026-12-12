@@ -27,9 +27,9 @@ vi.mock('node:fs', async (importOriginal) => {
 	};
 });
 
-import { Sqlite3CliResolver } from '../../src/utils/sqlite3-cli-resolver';
-import { InstallStamp, VerifiedArtifact, type PinnedArtifact } from '../../src/utils/verified-artifact';
-import { ZipExtractor } from '../../src/utils/zip-extractor';
+import { Sqlite3CliResolver } from 'src/utils/sqlite3-cli-resolver';
+import { InstallStamp, VerifiedArtifact, type PinnedArtifact } from 'src/utils/verified-artifact';
+import { ZipExtractor } from 'src/utils/zip-extractor';
 
 const LINUX_X64_SHA256 = '9043648ac1186308c212c82d32327f0f1351fdf9dfb56a2a58bcf9bc947e3f90';
 const LINUX_X64_URL = 'https://www.sqlite.org/2024/sqlite-tools-linux-x64-3470200.zip';
@@ -183,13 +183,14 @@ describe('Sqlite3CliResolver', () => {
 		mocks.existsSyncMock.mockReturnValue(false);
 		mockEmptyPath();
 		mocks.fetchMock.mockResolvedValue(new Response('tampered-sqlite-tools-zip'));
+		const extractSpy = vi.spyOn(ZipExtractor, 'extract');
 
 		const logs: string[] = [];
 		const resolved = await Sqlite3CliResolver.resolve((message) => logs.push(message));
 
 		expect(resolved).toBeNull();
 		expect(logs.join('\n')).toMatch(/Checksum mismatch/);
-		expect(mocks.execFileMock.mock.calls.some(([command]) => command === 'unzip')).toBe(false);
+		expect(extractSpy).not.toHaveBeenCalled();
 	});
 
 	it('fails closed with an actionable message where upstream publishes no archive', async () => {

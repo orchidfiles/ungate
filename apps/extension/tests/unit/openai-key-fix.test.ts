@@ -35,7 +35,7 @@ vi.mock('vscode', () => {
 	};
 });
 
-vi.mock('../../src/runtime-state', () => {
+vi.mock('src/runtime-state', () => {
 	return {
 		RuntimeStateStore: {
 			read: mocks.runtimeReadMock,
@@ -44,7 +44,7 @@ vi.mock('../../src/runtime-state', () => {
 	};
 });
 
-vi.mock('../../src/utils/cursor-state-db-reader', () => {
+vi.mock('src/utils/cursor-state-db-reader', () => {
 	return {
 		CursorStateDbReader: class {
 			init() {
@@ -70,8 +70,8 @@ vi.mock('node:child_process', () => {
 	};
 });
 
-import { OpenAiKeyFix } from '../../src/openai-key-fix';
-import { config as runtimeStateConfig } from '../../src/runtime-state/config';
+import { OpenAiKeyFix } from 'src/openai-key-fix';
+import { config as runtimeStateConfig } from 'src/runtime-state/config';
 
 import { TestHelper } from './helpers/test-helper';
 

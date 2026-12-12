@@ -5,7 +5,7 @@ import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { InstallStamp, VerifiedArtifact } from '../../src/utils/verified-artifact';
+import { InstallStamp, VerifiedArtifact } from 'src/utils/verified-artifact';
 
 const PAYLOAD = Buffer.from('ungate pinned artifact payload');
 const PAYLOAD_SHA256 = createHash('sha256').update(PAYLOAD).digest('hex');

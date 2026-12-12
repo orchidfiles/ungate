@@ -21,7 +21,7 @@ vi.mock('node:fs', () => {
 	};
 });
 
-import { NodeResolver } from '../../src/utils/node-resolver';
+import { NodeResolver } from 'src/utils/node-resolver';
 
 describe('NodeResolver', () => {
 	const originalPlatform = process.platform;

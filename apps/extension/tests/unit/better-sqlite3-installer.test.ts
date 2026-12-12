@@ -47,7 +47,7 @@ vi.mock('node:fs', () => {
 	};
 });
 
-vi.mock('../../src/utils/cross-process-lock', () => {
+vi.mock('src/utils/cross-process-lock', () => {
 	return {
 		CrossProcessLock: {
 			acquire: vi.fn(() => Promise.resolve(() => {}))
@@ -55,7 +55,7 @@ vi.mock('../../src/utils/cross-process-lock', () => {
 	};
 });
 
-vi.mock('../../src/utils/node-resolver', () => {
+vi.mock('src/utils/node-resolver', () => {
 	return {
 		NodeResolver: {
 			inspect: (...args: unknown[]) => inspectMock(...args)
@@ -66,7 +66,7 @@ vi.mock('../../src/utils/node-resolver', () => {
 const isApiStartSuppressedMock = vi.fn<() => boolean>(() => false);
 const suppressApiAutoStartMock = vi.fn<() => Promise<void>>(() => Promise.resolve());
 
-vi.mock('../../src/runtime-state', () => {
+vi.mock('src/runtime-state', () => {
 	return {
 		RuntimeStateStore: {
 			read: vi.fn(() => {
@@ -83,8 +83,8 @@ vi.mock('../../src/runtime-state', () => {
 	};
 });
 
-import { BetterSqlite3Installer } from '../../src/utils/better-sqlite3-installer';
-import { VerifiedArtifact, type PinnedArtifact } from '../../src/utils/verified-artifact';
+import { BetterSqlite3Installer } from 'src/utils/better-sqlite3-installer';
+import { VerifiedArtifact, type PinnedArtifact } from 'src/utils/verified-artifact';
 
 type ExecFileCallback = (error: Error | null, result: { stdout: string; stderr: string }) => void;
 

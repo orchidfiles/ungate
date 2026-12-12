@@ -15,6 +15,10 @@ Prefer OOP with classes over standalone pure functions.
 - Do not add module-level helper functions (`function foo`, `export function bar`). Exceptions: VS Code `activate` / `deactivate` entrypoints.
 - Prefer self-documenting names and structure over comments.
 
+## Commits and pull requests
+
+Write commit messages (subject and body) and pull request titles and descriptions in English.
+
 ## User settings
 
 All user-facing Ungate settings belong in the dashboard UI (`apps/web`), not in VS Code / Cursor Settings.

@@ -25,7 +25,7 @@ vi.mock('node:fs', () => {
 	};
 });
 
-vi.mock('../../src/runtime-state/shared-log-store', () => {
+vi.mock('src/runtime-state/shared-log-store', () => {
 	return {
 		SharedLogStore: {
 			append(source: 'api' | 'tunnel', entry: { timestamp: number; level: 'info' | 'warn' | 'error'; message: string }) {
@@ -82,7 +82,7 @@ vi.mock('vscode', () => {
 	};
 });
 
-let Dashboard: typeof import('../../src/dashboard').Dashboard;
+let Dashboard: typeof import('src/dashboard').Dashboard;
 
 function createPanel() {
 	return TestHelper.createDashboardPanel();
@@ -121,7 +121,7 @@ function createDashboard() {
 
 describe('Dashboard.setPort', () => {
 	beforeAll(async () => {
-		const module = await import('../../src/dashboard');
+		const module = await import('src/dashboard');
 		Dashboard = module.Dashboard;
 	});
 

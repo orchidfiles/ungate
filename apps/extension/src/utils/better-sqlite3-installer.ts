@@ -8,7 +8,7 @@ import { createGunzip } from 'node:zlib';
 
 import * as tar from 'tar';
 
-import { RuntimeStateStore } from '../runtime-state';
+import { RuntimeStateStore } from 'src/runtime-state';
 
 import { CrossProcessLock } from './cross-process-lock';
 import { NodeResolver } from './node-resolver';

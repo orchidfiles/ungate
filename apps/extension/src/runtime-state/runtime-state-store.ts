@@ -1,6 +1,5 @@
 import { localApiHealthUrl } from '@ungate/shared';
-
-import { TunnelHostnameScreen } from '../tunnel-hostname-screen';
+import { TunnelHostnameScreen } from 'src/tunnel-hostname-screen';
 
 import { CloudflaredProcess } from './cloudflared-process';
 import { config } from './config';

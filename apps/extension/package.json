@@ -104,6 +104,7 @@
 		"ovsx": "~0.10.11",
 		"tsup": "~8.5.1",
 		"typescript": "~5.7.0",
+		"vite-tsconfig-paths": "~5.1.4",
 		"vitest": "~4.0.18"
 	},
 	"packageManager": "pnpm@10.24.0"

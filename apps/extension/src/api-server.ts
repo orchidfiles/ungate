@@ -2,8 +2,9 @@ import * as cp from 'node:child_process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { localApiHealthUrl, sleep, type ApiStatus as ServerStatus, type LogEntry } from '@ungate/shared';
 import * as vscode from 'vscode';
+
+import { localApiHealthUrl, sleep, type ApiStatus as ServerStatus, type LogEntry } from '@ungate/shared';
 
 import { RuntimeStateStore } from './runtime-state';
 import { config } from './runtime-state/config';

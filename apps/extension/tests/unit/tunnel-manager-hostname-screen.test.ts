@@ -32,7 +32,7 @@ vi.mock('node:fs', async (importOriginal) => {
 	};
 });
 
-vi.mock('../../src/runtime-state', () => {
+vi.mock('src/runtime-state', () => {
 	return {
 		CloudflaredProcess: {
 			findServing: (port: number) => mocks.findServingCloudflaredMock(port)
@@ -51,8 +51,8 @@ vi.mock('../../src/runtime-state', () => {
 	};
 });
 
-import { config } from '../../src/runtime-state/config';
-import { TunnelManager } from '../../src/tunnel-manager';
+import { config } from 'src/runtime-state/config';
+import { TunnelManager } from 'src/tunnel-manager';
 
 import type { LogEntry, TunnelState } from '@ungate/shared/frontend';
 

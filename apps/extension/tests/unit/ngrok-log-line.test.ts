@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { NgrokLogLine } from '../../src/ngrok-log-line';
-import { NgrokOutputLines } from '../../src/ngrok-output-lines';
+import { NgrokLogLine } from 'src/ngrok-log-line';
+import { NgrokOutputLines } from 'src/ngrok-output-lines';
 
 /** Lines captured from ngrok 3.39.13 run as `ngrok http <port> --log stdout --log-format json`. */
 const REAL_LINES = {

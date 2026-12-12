@@ -1,5 +1,6 @@
-import { NgrokDomain } from '@ungate/shared';
 import { describe, expect, it } from 'vitest';
+
+import { NgrokDomain } from '@ungate/shared';
 
 describe('NgrokDomain.normalize', () => {
 	it.each([
