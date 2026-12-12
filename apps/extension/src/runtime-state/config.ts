@@ -50,6 +50,8 @@ export const config = {
 		quickTunnelPollIntervalMs: 250,
 		logFollowIntervalMs: 250,
 		livenessIntervalMs: 1000,
+		// Every Nth liveness tick also reads the command line to catch a reused pid; the rest use signal 0.
+		livenessCommandCheckEvery: 30,
 		quickTunnelReadyTimeoutMs: 30000,
 		quickTunnelProbeTimeoutMs: 1000,
 		quickTunnelAdoptAttempts: 5

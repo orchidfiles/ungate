@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
 
+import { QuickTunnelMetrics } from './quick-tunnel-metrics';
 import { CloudflaredProcess } from './runtime-state/cloudflared-process';
 import { config } from './runtime-state/config';
 
@@ -32,9 +33,7 @@ export interface DetachedCloudflaredAttach {
 	logPath: string;
 }
 
-interface QuickTunnelBody {
-	hostname: string;
-}
+const QUICK_TUNNEL_API_HOSTNAME = 'api.trycloudflare.com';
 
 export class DetachedCloudflared {
 	private currentPid: number | null = null;
@@ -48,6 +47,7 @@ export class DetachedCloudflared {
 	private urlTimer: NodeJS.Timeout | null = null;
 	private logTimer: NodeJS.Timeout | null = null;
 	private livenessTimer: NodeJS.Timeout | null = null;
+	private livenessTicks = 0;
 	private urlPollStartedAt = 0;
 
 	constructor(private readonly listener: DetachedCloudflaredListener) {}
@@ -85,6 +85,7 @@ export class DetachedCloudflared {
 		this.originPort = spec.originPort;
 		this.logPath = spec.logPath;
 		this.logOffset = this.fileSize(spec.logPath);
+		this.urlPublished = true;
 		this.followLog();
 		this.watchLiveness();
 	}
@@ -99,33 +100,6 @@ export class DetachedCloudflared {
 		this.closed = true;
 		this.clearTimers();
 		this.killPid();
-	}
-
-	public async readQuickTunnelHostname(metricsPort: number, attempts = 1): Promise<string | null> {
-		for (let attempt = 0; attempt < attempts; attempt++) {
-			const hostname = await this.readQuickTunnelHostnameOnce(metricsPort);
-
-			if (hostname) {
-				return hostname;
-			}
-
-			if (attempt + 1 < attempts) {
-				await this.delay(config.tunnelManager.quickTunnelPollIntervalMs);
-			}
-		}
-
-		return null;
-	}
-
-	public hostnameMatches(recordedUrl: string, reportedHostname: string): boolean {
-		const recorded = this.hostnameOf(recordedUrl);
-		const reported = this.hostnameOf(reportedHostname);
-
-		if (!recorded || !reported) {
-			return false;
-		}
-
-		return recorded === reported;
 	}
 
 	private spawnProcess(spec: DetachedCloudflaredSpawn, metricsPort: number): void {
@@ -147,7 +121,7 @@ export class DetachedCloudflared {
 					'--logfile',
 					spec.logPath
 				],
-				{ detached: true, stdio: 'ignore' }
+				{ detached: true, stdio: 'ignore', windowsHide: true }
 			);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -185,6 +159,7 @@ export class DetachedCloudflared {
 	}
 
 	private watchLiveness(): void {
+		this.livenessTicks = 0;
 		this.livenessTimer = setInterval(() => {
 			this.checkLiveness();
 		}, config.tunnelManager.livenessIntervalMs);
@@ -211,14 +186,14 @@ export class DetachedCloudflared {
 
 		const metricsPort = this.currentMetricsPort;
 
-		void this.readQuickTunnelHostnameOnce(metricsPort).then((hostname) => {
+		void QuickTunnelMetrics.readHostname(metricsPort).then((hostname) => {
 			if (this.closed || this.urlPublished || !hostname) {
 				return;
 			}
 
-			const url = this.urlForHostname(hostname);
+			const url = QuickTunnelMetrics.urlForHostname(hostname);
 
-			if (this.hostnameOf(url) === 'api.trycloudflare.com') {
+			if (QuickTunnelMetrics.hostnameOf(url) === QUICK_TUNNEL_API_HOSTNAME) {
 				return;
 			}
 
@@ -246,17 +221,23 @@ export class DetachedCloudflared {
 		this.fail(reason);
 	}
 
+	/**
+	 * Signal 0 every tick; the command line, which needs `ps` or PowerShell, only every
+	 * `livenessCommandCheckEvery` ticks to catch a pid that was reused by another process.
+	 */
 	private processIsAlive(): boolean {
 		if (this.currentPid == null || this.originPort == null) {
 			return false;
 		}
 
-		try {
-			process.kill(this.currentPid, 0);
-		} catch (error) {
-			if (!this.isEperm(error)) {
-				return false;
-			}
+		if (!CloudflaredProcess.isAlive(this.currentPid)) {
+			return false;
+		}
+
+		this.livenessTicks += 1;
+
+		if (this.livenessTicks % config.tunnelManager.livenessCommandCheckEvery !== 0) {
+			return true;
 		}
 
 		return CloudflaredProcess.isRunningCommand(this.currentPid, this.originPort);
@@ -316,66 +297,6 @@ export class DetachedCloudflared {
 		}
 	}
 
-	private async readQuickTunnelHostnameOnce(metricsPort: number): Promise<string | null> {
-		try {
-			const response = await fetch(`http://127.0.0.1:${metricsPort}/quicktunnel`, {
-				signal: AbortSignal.timeout(config.tunnelManager.quickTunnelProbeTimeoutMs)
-			});
-
-			if (!response.ok) {
-				return null;
-			}
-
-			const body: unknown = await response.json();
-
-			if (!this.isQuickTunnelBody(body)) {
-				return null;
-			}
-
-			const hostname = body.hostname.trim();
-
-			if (!hostname) {
-				return null;
-			}
-
-			return hostname;
-		} catch {
-			return null;
-		}
-	}
-
-	private isQuickTunnelBody(body: unknown): body is QuickTunnelBody {
-		if (typeof body !== 'object' || body === null || !('hostname' in body)) {
-			return false;
-		}
-
-		return typeof body.hostname === 'string';
-	}
-
-	private urlForHostname(hostname: string): string {
-		if (hostname.includes('://')) {
-			return hostname;
-		}
-
-		return `https://${hostname}`;
-	}
-
-	private hostnameOf(value: string): string | null {
-		const trimmed = value.trim();
-
-		if (!trimmed) {
-			return null;
-		}
-
-		try {
-			const hostname = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`).hostname;
-
-			return hostname.toLowerCase() || null;
-		} catch {
-			return null;
-		}
-	}
-
 	private fail(reason: string): void {
 		if (this.closed) {
 			return;
@@ -392,11 +313,7 @@ export class DetachedCloudflared {
 			return;
 		}
 
-		try {
-			process.kill(this.currentPid);
-		} catch {
-			// The process already exited.
-		}
+		CloudflaredProcess.terminate(this.currentPid);
 	}
 
 	private clearTimers(): void {
@@ -424,6 +341,10 @@ export class DetachedCloudflared {
 		}
 	}
 
+	/**
+	 * The port is released before cloudflared binds it, so another process can take it in
+	 * between. cloudflared then exits, and the retry in TunnelManager reserves a fresh port.
+	 */
 	private reserveLoopbackPort(): Promise<number> {
 		return new Promise((resolve, reject) => {
 			const server = net.createServer();
@@ -450,15 +371,5 @@ export class DetachedCloudflared {
 				});
 			});
 		});
-	}
-
-	private delay(ms: number): Promise<void> {
-		return new Promise((resolve) => {
-			setTimeout(resolve, ms);
-		});
-	}
-
-	private isEperm(error: unknown): boolean {
-		return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EPERM';
 	}
 }

@@ -57,6 +57,10 @@ export class CloudflaredProcess {
 
 	/** True when `pid` is still cloudflared aimed at `port` (any IPv4 origin when `port` is null). */
 	public static isRunningCommand(pid: number, port: number | null): boolean {
+		if (!this.isAlive(pid)) {
+			return false;
+		}
+
 		const command = this.commandOf(pid);
 
 		if (!command) {
@@ -64,6 +68,21 @@ export class CloudflaredProcess {
 		}
 
 		return this.servesApiPort(command, port);
+	}
+
+	/** Cheap liveness check by signal 0; works on every platform without spawning a process. */
+	public static isAlive(pid: number): boolean {
+		if (!Number.isInteger(pid) || pid <= 0) {
+			return false;
+		}
+
+		try {
+			process.kill(pid, 0);
+
+			return true;
+		} catch (error) {
+			return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EPERM';
+		}
 	}
 
 	private static listCommands(): ServingCloudflared[] {
@@ -125,6 +144,10 @@ export class CloudflaredProcess {
 	}
 
 	private static readCommand(pid: number): string | null {
+		if (process.platform === 'win32') {
+			return this.readWindowsCommand(pid);
+		}
+
 		if (process.platform === 'linux') {
 			try {
 				const command = fs.readFileSync(`/proc/${pid}/cmdline`).toString('utf8').replaceAll('\0', ' ').trim();
@@ -135,6 +158,27 @@ export class CloudflaredProcess {
 			}
 		}
 
-		return this.listPsCommands().find((entry) => entry.pid === pid)?.command ?? null;
+		const listed = cp.spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' });
+
+		if (listed.status !== 0 || !listed.stdout) {
+			return null;
+		}
+
+		return listed.stdout.trim() || null;
+	}
+
+	/** Windows has no `ps`; the command line comes from CIM through PowerShell. */
+	private static readWindowsCommand(pid: number): string | null {
+		const query = `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`;
+		const listed = cp.spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], {
+			encoding: 'utf8',
+			windowsHide: true
+		});
+
+		if (listed.status !== 0 || !listed.stdout) {
+			return null;
+		}
+
+		return listed.stdout.trim() || null;
 	}
 }

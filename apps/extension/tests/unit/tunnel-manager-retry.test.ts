@@ -27,6 +27,19 @@ vi.mock('../../src/detached-cloudflared', async () => {
 	return { DetachedCloudflared: FakeDetachedCloudflared };
 });
 
+vi.mock('../../src/quick-tunnel-metrics', async (importOriginal) => {
+	const original = await importOriginal<typeof import('../../src/quick-tunnel-metrics')>();
+	const { FakeDetachedCloudflared } = await import('./helpers/fake-detached-cloudflared');
+
+	class FakeQuickTunnelMetrics extends original.QuickTunnelMetrics {
+		public static override readHostname(): Promise<string | null> {
+			return Promise.resolve(FakeDetachedCloudflared.reportedHostname);
+		}
+	}
+
+	return { QuickTunnelMetrics: FakeQuickTunnelMetrics };
+});
+
 vi.mock('node:fs', async (importOriginal) => {
 	const original = await importOriginal<typeof import('node:fs')>();
 
@@ -39,7 +52,8 @@ vi.mock('node:fs', async (importOriginal) => {
 vi.mock('../../src/runtime-state', () => {
 	return {
 		CloudflaredProcess: {
-			isRunningCommand: (pid: number, port: number | null) => mocks.isRunningCommandMock(pid, port)
+			isRunningCommand: (pid: number, port: number | null) => mocks.isRunningCommandMock(pid, port),
+			terminate: (pid: number) => process.kill(pid)
 		},
 		RuntimeStateStore: {
 			mutate: vi.fn((mutator: (state: { tunnel: object }) => unknown) => Promise.resolve(mutator({ tunnel: {} }))),
@@ -129,6 +143,92 @@ describe('TunnelManager quick tunnel adoption and retry', () => {
 		expect(FakeDetachedCloudflared.starts[0]?.origin).toBe('http://127.0.0.1:47821');
 		expect(manager.getState().status).toBe('starting');
 		expect(manager.getState().url).toBeNull();
+	});
+
+	it('retires a recorded cloudflared whose metrics endpoint does not answer', async () => {
+		mocks.isRunningCommandMock.mockReturnValue(true);
+		FakeDetachedCloudflared.reportedHostname = null;
+		mocks.runtimeReadMock.mockReturnValue({
+			clients: {},
+			tunnelProvider: 'quick',
+			tunnel: { url: KEPT_URL, pid: 42, metricsPort: 45000 }
+		});
+		const manager = createManager();
+
+		await manager.start(47821);
+
+		expect(mocks.killMock).toHaveBeenCalledWith(42);
+		expect(FakeDetachedCloudflared.starts).toHaveLength(1);
+	});
+
+	it('stop kills the recorded cloudflared even when this window never adopted it', () => {
+		mocks.isRunningCommandMock.mockReturnValue(true);
+		mocks.runtimeReadMock.mockReturnValue({
+			clients: {},
+			tunnelProvider: 'quick',
+			tunnel: { url: KEPT_URL, pid: 42, metricsPort: 45000 }
+		});
+		const manager = createManager();
+
+		manager.stop();
+
+		expect(mocks.isRunningCommandMock).toHaveBeenCalledWith(42, null);
+		expect(mocks.killMock).toHaveBeenCalledWith(42);
+		expect(manager.getState()).toEqual({ status: 'stopped', url: null, error: null });
+	});
+
+	it('stop leaves a recorded pid alone when it is no longer cloudflared', () => {
+		mocks.isRunningCommandMock.mockReturnValue(false);
+		mocks.runtimeReadMock.mockReturnValue({
+			clients: {},
+			tunnelProvider: 'quick',
+			tunnel: { url: KEPT_URL, pid: 42, metricsPort: 45000 }
+		});
+
+		createManager().stop();
+
+		expect(mocks.killMock).not.toHaveBeenCalled();
+	});
+
+	it('restart does not re-adopt the tunnel it just stopped while the state file still records it', async () => {
+		mocks.isRunningCommandMock.mockReturnValue(true);
+		FakeDetachedCloudflared.reportedHostname = 'kept.trycloudflare.com';
+		mocks.runtimeReadMock.mockReturnValue({
+			clients: {},
+			tunnelProvider: 'quick',
+			tunnel: { url: KEPT_URL, pid: 42, metricsPort: 45000 }
+		});
+		const manager = createManager();
+
+		await manager.start(47821);
+		expect(FakeDetachedCloudflared.attachments).toHaveLength(1);
+
+		await manager.restart(47821);
+
+		expect(mocks.killMock).toHaveBeenCalledWith(42);
+		expect(FakeDetachedCloudflared.attachments).toHaveLength(1);
+		expect(FakeDetachedCloudflared.starts).toHaveLength(1);
+		expect(manager.getState().status).toBe('starting');
+	});
+
+	it('adopts an orphaned tunnel so a later stop reaches it', async () => {
+		mocks.isRunningCommandMock.mockReturnValue(true);
+		FakeDetachedCloudflared.reportedHostname = 'kept.trycloudflare.com';
+		mocks.runtimeReadMock.mockReturnValue({
+			clients: {},
+			tunnelProvider: 'quick',
+			tunnel: { url: KEPT_URL, pid: 42, metricsPort: 45000 }
+		});
+		const manager = createManager();
+
+		await expect(manager.adoptOrphanedTunnel(47821)).resolves.toBe(true);
+		expect(manager.getState()).toEqual({ status: 'running', url: KEPT_URL, error: null });
+		await expect(manager.adoptOrphanedTunnel(47821)).resolves.toBe(false);
+
+		manager.stop();
+
+		expect(FakeDetachedCloudflared.attachments).toHaveLength(1);
+		expect(mocks.killMock).toHaveBeenCalledWith(42);
 	});
 
 	it('retries a failed start with backoff and then the long delay', async () => {

@@ -7,10 +7,11 @@ import { bin, use } from 'cloudflared';
 
 import { localApiBaseUrl, NgrokDomain } from '@ungate/shared';
 
-import { DetachedCloudflared, type DetachedCloudflaredListener } from './detached-cloudflared';
+import { DetachedCloudflared } from './detached-cloudflared';
 import { NgrokLogLine, type NgrokFailure } from './ngrok-log-line';
 import { NgrokOutputLines } from './ngrok-output-lines';
 import { NgrokTokenStore, UnavailableNgrokSecrets } from './ngrok-token-store';
+import { QuickTunnelMetrics } from './quick-tunnel-metrics';
 import { CloudflaredProcess, RuntimeStateStore } from './runtime-state';
 import { config } from './runtime-state/config';
 import { TunnelHostnameScreen } from './tunnel-hostname-screen';
@@ -35,7 +36,9 @@ export class TunnelManager {
 	private cloudflaredBinaryPath: string | null = null;
 	private ngrok: NgrokProcess | null = null;
 	private ngrokFailure: NgrokFailure | null = null;
-	private adoptedPid: number | null = null;
+	/** Pids this manager has killed; one may still answer for a moment and must not be adopted. */
+	private readonly retiredPids = new Set<number>();
+	private adopting = false;
 	private state: TunnelState = { status: 'stopped', url: null, error: null };
 	private readonly windowId: string;
 	private autoStopTimer: NodeJS.Timeout | null = null;
@@ -73,7 +76,15 @@ export class TunnelManager {
 		this.quickTunnelPort = port;
 		this.clearRetryTimer();
 
-		const adopted = await this.adoptRunningTunnel(port, generation);
+		// Blocks adoptOrphanedTunnel from bumping the generation while this start is in flight.
+		this.adopting = true;
+		let adopted: boolean;
+
+		try {
+			adopted = await this.adoptRunningTunnel(port, generation);
+		} finally {
+			this.adopting = false;
+		}
 
 		if (adopted) {
 			return;
@@ -106,6 +117,10 @@ export class TunnelManager {
 		this.scheduleAutoStop();
 	}
 
+	/**
+	 * Stops whatever this manager runs and the detached cloudflared recorded in the runtime state,
+	 * which a crashed extension host may have left behind without any window adopting it.
+	 */
 	stop(): void {
 		this.generation++;
 
@@ -115,7 +130,30 @@ export class TunnelManager {
 		}
 
 		this.stopProcesses();
+		this.stopRecordedProcess();
 		this.setState({ status: 'stopped', url: null, error: null });
+	}
+
+	/**
+	 * Takes over a quick tunnel whose owner window is gone, so Stop and Restart in this window
+	 * reach it. Does nothing when this manager already runs or starts a tunnel.
+	 */
+	async adoptOrphanedTunnel(port: number): Promise<boolean> {
+		if (this.adopting || this.state.status !== 'stopped' || this.cloudflared || this.ngrok) {
+			return false;
+		}
+
+		this.adopting = true;
+
+		try {
+			const generation = ++this.generation;
+			this.retryAttempt = 0;
+			this.quickTunnelPort = port;
+
+			return await this.adoptRunningTunnel(port, generation);
+		} finally {
+			this.adopting = false;
+		}
 	}
 
 	private stopProcesses(): void {
@@ -127,6 +165,12 @@ export class TunnelManager {
 		this.clearRetryTimer();
 
 		if (this.cloudflared) {
+			const pid = this.cloudflared.getPid();
+
+			if (pid != null) {
+				this.retiredPids.add(pid);
+			}
+
 			this.cloudflared.stop();
 			this.cloudflared = null;
 		}
@@ -135,14 +179,29 @@ export class TunnelManager {
 			this.ngrok.kill();
 			this.ngrok = null;
 		}
+	}
 
-		this.stopAdoptedProcess();
+	/** Kills the cloudflared pid recorded in the runtime state when it is still cloudflared. */
+	private stopRecordedProcess(): void {
+		const pid = RuntimeStateStore.read().tunnel?.pid ?? null;
+
+		if (pid == null || !CloudflaredProcess.isRunningCommand(pid, null)) {
+			return;
+		}
+
+		this.retirePid(pid);
+	}
+
+	private retirePid(pid: number): void {
+		this.retiredPids.add(pid);
+		CloudflaredProcess.terminate(pid);
 	}
 
 	/**
 	 * A detached cloudflared is already proxying this port. Reuse it when its pid is still that
-	 * process and /quicktunnel on the recorded metrics port returns the same hostname. A mismatch
-	 * or a rejected hostname retires that pid so the caller can request a new tunnel.
+	 * process and /quicktunnel on the recorded metrics port returns the same hostname. A silent
+	 * metrics port, a different hostname or a rejected one retires that pid so the caller can
+	 * request a new tunnel without leaving the old one serving.
 	 */
 	private async adoptRunningTunnel(port: number, generation: number): Promise<boolean> {
 		const recorded = RuntimeStateStore.read().tunnel;
@@ -150,7 +209,7 @@ export class TunnelManager {
 		const pid = recorded?.pid ?? null;
 		const metricsPort = recorded?.metricsPort ?? null;
 
-		if (!recordedUrl || pid == null || metricsPort == null) {
+		if (!recordedUrl || pid == null || metricsPort == null || this.retiredPids.has(pid)) {
 			return false;
 		}
 
@@ -158,18 +217,14 @@ export class TunnelManager {
 			return false;
 		}
 
-		this.adoptedPid = pid;
-		const probe = new DetachedCloudflared(this.noopListener());
-		const reported = await probe.readQuickTunnelHostname(metricsPort, config.tunnelManager.quickTunnelAdoptAttempts);
+		const reported = await QuickTunnelMetrics.readHostname(metricsPort, config.tunnelManager.quickTunnelAdoptAttempts);
 
 		if (generation !== this.generation) {
 			return false;
 		}
 
-		if (!reported || !probe.hostnameMatches(recordedUrl, reported)) {
-			if (!reported) {
-				this.adoptedPid = null;
-			}
+		if (!reported || !QuickTunnelMetrics.hostnameMatches(recordedUrl, reported)) {
+			this.retirePid(pid);
 
 			return false;
 		}
@@ -180,11 +235,11 @@ export class TunnelManager {
 				level: 'warn',
 				message: 'Running tunnel hostname rejected by the word filter, replacing it with a new tunnel'
 			});
+			this.retirePid(pid);
 
 			return false;
 		}
 
-		this.adoptedPid = null;
 		const cloudflared = this.openCloudflared(port, generation, 1);
 		cloudflared.attach({
 			pid,
@@ -199,28 +254,6 @@ export class TunnelManager {
 		this.scheduleAutoStop();
 
 		return true;
-	}
-
-	private noopListener(): DetachedCloudflaredListener {
-		return {
-			onLog() {},
-			onUrl() {},
-			onExit() {}
-		};
-	}
-
-	private stopAdoptedProcess(): void {
-		if (this.adoptedPid == null) {
-			return;
-		}
-
-		try {
-			process.kill(this.adoptedPid);
-		} catch {
-			// The process already exited.
-		}
-
-		this.adoptedPid = null;
 	}
 
 	async restart(port: number): Promise<void> {
@@ -528,6 +561,13 @@ export class TunnelManager {
 			}
 
 			return;
+		}
+
+		// The OS may hand a retired pid to this new process; it is ours now.
+		const pid = cloudflared.getPid();
+
+		if (pid != null) {
+			this.retiredPids.delete(pid);
 		}
 
 		this.setState({ ...this.state });

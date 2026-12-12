@@ -48,21 +48,6 @@ export class FakeDetachedCloudflared {
 		this.stopped += 1;
 	}
 
-	public readQuickTunnelHostname(): Promise<string | null> {
-		return Promise.resolve(FakeDetachedCloudflared.reportedHostname);
-	}
-
-	public hostnameMatches(recordedUrl: string, reportedHostname: string): boolean {
-		const recorded = this.hostnameOf(recordedUrl);
-		const reported = this.hostnameOf(reportedHostname);
-
-		if (!recorded || !reported) {
-			return false;
-		}
-
-		return recorded === reported;
-	}
-
 	public emitUrl(url: string): void {
 		this.listener.onUrl(url);
 	}
@@ -81,21 +66,5 @@ export class FakeDetachedCloudflared {
 		this.starts = [];
 		this.attachments = [];
 		this.reportedHostname = null;
-	}
-
-	private hostnameOf(value: string): string | null {
-		const trimmed = value.trim();
-
-		if (!trimmed) {
-			return null;
-		}
-
-		try {
-			const hostname = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`).hostname;
-
-			return hostname.toLowerCase() || null;
-		} catch {
-			return null;
-		}
 	}
 }

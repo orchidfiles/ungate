@@ -29,6 +29,19 @@ vi.mock('../../src/detached-cloudflared', async () => {
 	return { DetachedCloudflared: FakeDetachedCloudflared };
 });
 
+vi.mock('../../src/quick-tunnel-metrics', async (importOriginal) => {
+	const original = await importOriginal<typeof import('../../src/quick-tunnel-metrics')>();
+	const { FakeDetachedCloudflared } = await import('./helpers/fake-detached-cloudflared');
+
+	class FakeQuickTunnelMetrics extends original.QuickTunnelMetrics {
+		public static override readHostname(): Promise<string | null> {
+			return Promise.resolve(FakeDetachedCloudflared.reportedHostname);
+		}
+	}
+
+	return { QuickTunnelMetrics: FakeQuickTunnelMetrics };
+});
+
 vi.mock('node:fs', async (importOriginal) => {
 	const original = await importOriginal<typeof import('node:fs')>();
 
@@ -41,7 +54,8 @@ vi.mock('node:fs', async (importOriginal) => {
 vi.mock('src/runtime-state', () => {
 	return {
 		CloudflaredProcess: {
-			isRunningCommand: (pid: number, port: number | null) => mocks.isRunningCommandMock(pid, port)
+			isRunningCommand: (pid: number, port: number | null) => mocks.isRunningCommandMock(pid, port),
+			terminate: (pid: number) => process.kill(pid)
 		},
 		RuntimeStateStore: {
 			mutate: vi.fn((mutator: (state: { tunnel: { url: string | null; warning: string | null } }) => unknown) => {
