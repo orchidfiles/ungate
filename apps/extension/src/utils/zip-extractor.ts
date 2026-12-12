@@ -2,9 +2,7 @@ import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { inflateRawSync } from 'node:zlib';
-
-import { Crc32 } from './crc32';
+import { crc32, inflateRawSync } from 'node:zlib';
 
 const LOCAL_FILE_HEADER = 0x04034b50;
 const CENTRAL_DIRECTORY = 0x02014b50;
@@ -32,7 +30,7 @@ interface ZipEntry {
  * Extracts a verified zip. Windows uses Expand-Archive; every other host reads the archive
  * in Node, so `unzip` is not required. The Node path supports stored and deflated entries,
  * checks each entry's size and CRC-32, and rejects ZIP64, encryption and paths that leave
- * `destDir`. It reads and inflates synchronously, which suits the few-megabyte archives
+ * `destDir`. `zlib.crc32` needs Node 22.2, which every supported Cursor (3.7+) ships. It reads and inflates synchronously, which suits the few-megabyte archives
  * Ungate installs but would block the extension host on large ones.
  */
 export class ZipExtractor {
@@ -142,7 +140,7 @@ export class ZipExtractor {
 			throw new Error(`ZIP entry size does not match its header: ${name}`);
 		}
 
-		if (Crc32.compute(bytes) !== entry.crc) {
+		if (crc32(bytes) !== entry.crc) {
 			throw new Error(`ZIP entry CRC-32 does not match: ${name}`);
 		}
 

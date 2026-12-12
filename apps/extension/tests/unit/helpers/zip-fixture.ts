@@ -1,6 +1,4 @@
-import { deflateRawSync } from 'node:zlib';
-
-import { Crc32 } from 'src/utils/crc32';
+import { crc32, deflateRawSync } from 'node:zlib';
 
 export interface ZipFixtureEntry {
 	readonly name: string;
@@ -30,7 +28,7 @@ export class ZipFixture {
 			const extra = entry.extra ?? Buffer.alloc(0);
 			const name = Buffer.from(entry.name);
 			const payload = method === 8 ? deflateRawSync(data) : data;
-			const crc = entry.crc ?? Crc32.compute(data);
+			const crc = entry.crc ?? crc32(data);
 			const uncompressedSize = entry.uncompressedSize ?? data.length;
 			const usesDescriptor = (flags & FLAG_DATA_DESCRIPTOR) !== 0;
 

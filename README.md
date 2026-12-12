@@ -27,7 +27,7 @@ Ungate is an unofficial project and is not affiliated with Cursor, Anthropic, or
 
 ## Install and connect
 
-Before installing, make sure you have Cursor Pro with custom OpenAI provider settings enabled, an account with access to the models you want to use, and Node.js 22, 24, 25, or 26. Node 20 and 23 are not supported.
+Before installing, make sure you have Cursor Pro 3.7 or newer with custom OpenAI provider settings enabled, an account with access to the models you want to use, and Node.js 22, 24, 25, or 26. Node 20 and 23 are not supported.
 
 Install the extension from [Open VSX](https://open-vsx.org/extension/orchidfiles/ungate), find it in Cursor's Extensions panel by searching for `@id:orchidfiles.ungate`, or run:
 

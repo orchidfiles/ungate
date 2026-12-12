@@ -136,6 +136,8 @@ Fastify v5 server, spawned by the extension as a child Node.js process. CORS is 
 
 User entry point. Manages the API server and tunnel lifecycle.
 
+Minimum supported Cursor is 3.7 (June 2026), which reports VS Code Extension API 1.105.1 and runs the extension host on Node 22.22. `engines.vscode` is therefore `^1.105.0`, and extension code may use Node 22 APIs such as `zlib.crc32`. Keep `@types/vscode` on the same minor. Cursor declares an API level, not its real VS Code base, so read the level from Help → About or `vscodeVersion` in the app's `product.json`. Raising the floor above the level Cursor reports makes Cursor refuse to install the extension. Update `README.md` and `CONTRIBUTING.md` together with this line.
+
 - `extension.ts` — activate/deactivate
 - `extension-controller.ts` — main controller: manages API server, tunnel, WebView dashboard, OpenAI Key Fix, heartbeat, runtime state sync
 - `api-server.ts` — start/stop Node.js API as child process. Production: `cp.spawn(runtime, ['bundle/main.cjs'])`. Dev: `cp.spawn('node', ['-r', 'source-map-support/register', 'dist/main.js'])`. Port detected from stdout via `localhost:(\d+)` regex
