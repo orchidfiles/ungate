@@ -5,6 +5,8 @@ export interface RequestContext {
 	source: RequestSource;
 	startTime: number;
 	reverseToolMapping: Record<string, string>;
+	/** input_schema of each tool by the name Cursor sent, used to coerce streamed arguments. */
+	toolSchemas?: Record<string, Record<string, unknown>>;
 	inputTokens?: number;
 	outputTokens?: number;
 	bodyJson?: unknown;

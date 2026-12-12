@@ -115,6 +115,7 @@ Fastify v5 server, spawned by the extension as a child Node.js process. CORS is 
 **Tools (`src/tools/`):**
 - `translator.ts` — tool name translation in responses
 - `normalizer.ts` — parameter normalization (string→array)
+- `argument-coercer.ts` — coerces quoted Claude tool arguments (`"true"`, `"120000"`, JSON strings) to the type in the tool's `input_schema` before they reach Cursor; schemas are keyed by Cursor's original tool name and passed via `RequestContext.toolSchemas`
 
 **Metrics (`src/metrics/`):**
 - `completion-request-telemetry.ts` — request recording, response headers

@@ -3,6 +3,7 @@ import { logger } from 'src/utils/logger';
 import { OAuth } from '../auth/oauth';
 import { config } from '../config';
 import { ProviderSettings } from '../database/provider-settings';
+import { ToolArgumentCoercer } from '../tools/argument-coercer';
 
 import { RequestBuilder } from './request-builder';
 import { ToolMapper } from './tool-mapper';
@@ -11,7 +12,13 @@ import type { RequestSource, AnthropicRequest, AnthropicError, ContentBlock, Too
 import type { ProxyResult, ToolUseBlock } from '../types/proxy';
 
 type RequestResult =
-	| { success: true; response: Response; source: RequestSource; reverseToolMapping: Record<string, string> }
+	| {
+			success: true;
+			response: Response;
+			source: RequestSource;
+			reverseToolMapping: Record<string, string>;
+			toolSchemas: Record<string, Record<string, unknown>>;
+	  }
 	| { success: false; error: string; status: number };
 
 async function makeClaudeCodeRequest(
@@ -28,6 +35,7 @@ async function makeClaudeCodeRequest(
 	try {
 		const preparedBody = RequestBuilder.prepareClaudeCodeBody(body);
 
+		const toolSchemas = ToolArgumentCoercer.collectSchemas(preparedBody.tools);
 		let reverseToolMapping: Record<string, string> = {};
 		if (preparedBody.tools && preparedBody.tools.length > 0) {
 			const mapped = ToolMapper.map(preparedBody.tools);
@@ -68,7 +76,7 @@ async function makeClaudeCodeRequest(
 
 					logger.log(`Retry after refresh: ${retryResponse.status}`);
 
-					return { success: true, response: retryResponse, source: 'claude', reverseToolMapping };
+					return { success: true, response: retryResponse, source: 'claude', reverseToolMapping, toolSchemas };
 				}
 			}
 
@@ -137,7 +145,7 @@ async function makeClaudeCodeRequest(
 			return { success: false, error: errorMessage || 'Bad request', status: 400 };
 		}
 
-		return { success: true, response, source: 'claude', reverseToolMapping };
+		return { success: true, response, source: 'claude', reverseToolMapping, toolSchemas };
 	} catch (error) {
 		logger.error(`Claude Code OAuth request failed: ${String(error)}`);
 
@@ -187,6 +195,7 @@ export async function proxyRequest(
 				source: claudeResult.source,
 				startTime,
 				reverseToolMapping: claudeResult.reverseToolMapping,
+				toolSchemas: claudeResult.toolSchemas,
 				inputTokens,
 				outputTokens
 			}
