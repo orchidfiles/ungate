@@ -343,6 +343,46 @@ describe('streaming-openai-stream-handler', () => {
 		expect(output).not.toContain('"finish_reason":"tool_calls"');
 	});
 
+	it('coerces quoted tool arguments to the types declared in the original tool schema', async () => {
+		const event = (value: unknown) => `data: ${JSON.stringify(value)}`;
+		const args = '{"command":"ssh host","block_until_ms":"120000","request_smart_mode_approval":"true"}';
+		const response = createResponseWithSse([
+			event({ type: 'message_start', message: { usage: { input_tokens: 1, output_tokens: 0 } } }),
+			event({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_shell', name: 'Bash' } }),
+			event({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: args } }),
+			event({ type: 'content_block_stop', index: 0 }),
+			event({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } }),
+			event({ type: 'message_stop' })
+		]);
+
+		const { stream } = OpenAIStreamHandler.createStreamResponse(response, 'st-coerce', 'model-coerce', {
+			model: 'model-coerce',
+			source: 'claude',
+			startTime: Date.now(),
+			reverseToolMapping: { Bash: 'Shell' },
+			toolSchemas: {
+				Shell: {
+					type: 'object',
+					properties: {
+						command: { type: 'string' },
+						block_until_ms: { type: 'number' },
+						request_smart_mode_approval: { type: 'boolean' }
+					}
+				}
+			}
+		});
+
+		const toolCalls = readToolCalls(await readStream(stream));
+		const argsChunk = toolCalls.find((call) => call.function?.arguments);
+
+		expect(toolCalls[0].function?.name).toBe('Shell');
+		expect(JSON.parse(argsChunk?.function?.arguments ?? '{}')).toEqual({
+			command: 'ssh host',
+			block_until_ms: 120000,
+			request_smart_mode_approval: true
+		});
+	});
+
 	it('does not execute a dangling tool on unexpected EOF even if JSON parses', async () => {
 		const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 		const response = createResponseWithSse([
