@@ -222,6 +222,23 @@ describe('RuntimeStateStore', () => {
 		expect(next.tunnel.pid).toBeNull();
 	});
 
+	it('terminates an orphaned cloudflared aimed at an api port that is no longer current', async () => {
+		const initial = createOrphanedTunnelState('running');
+		initial.tunnel.pid = 42;
+		initial.tunnel.metricsPort = 45000;
+		isRunningCommandMock.mockImplementation((_pid, port) => port === null);
+		runtimeReadMock.mockReturnValue(initial);
+		runtimeMutateMock.mockImplementation((mutator) => Promise.resolve(mutator(structuredClone(initial))));
+
+		const next = await RuntimeStateStore.reconcileOrphanedTunnel(initial);
+
+		expect(isRunningCommandMock).toHaveBeenCalledWith(42, 47821);
+		expect(terminateCloudflaredMock).toHaveBeenCalledWith(42);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(next.tunnel.url).toBeNull();
+		expect(next.tunnel.pid).toBeNull();
+	});
+
 	it('probes the metrics endpoint outside the lock and keeps a tunnel another window replaced meanwhile', async () => {
 		const initial = createOrphanedTunnelState('running');
 		initial.tunnel.pid = 42;

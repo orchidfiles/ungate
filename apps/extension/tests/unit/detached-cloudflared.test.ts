@@ -129,6 +129,37 @@ describe('DetachedCloudflared', () => {
 		expect(exits).toEqual([]);
 	});
 
+	it('ignores api.trycloudflare.com and waits for the quick tunnel hostname', async () => {
+		vi.useFakeTimers();
+		logPath = tempLog();
+		const { child } = fakeChild();
+		mocks.spawnMock.mockReturnValue(child);
+		vi.spyOn(process, 'kill').mockImplementation(() => true);
+		vi.spyOn(CloudflaredProcess, 'isAlive').mockReturnValue(true);
+		const readHostname = vi
+			.spyOn(QuickTunnelMetrics, 'readHostname')
+			.mockResolvedValueOnce('api.trycloudflare.com')
+			.mockResolvedValue('table-tee-defines-customs.trycloudflare.com');
+
+		await create().start({
+			binaryPath: '/tmp/cloudflared',
+			origin: 'http://127.0.0.1:47821',
+			originPort: 47821,
+			configArg: '/dev/null',
+			logPath,
+			metricsPort: 45000
+		});
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(urls).toEqual([]);
+
+		await vi.advanceTimersByTimeAsync(config.tunnelManager.quickTunnelPollIntervalMs);
+
+		expect(readHostname).toHaveBeenCalledTimes(2);
+		expect(urls).toEqual(['https://table-tee-defines-customs.trycloudflare.com']);
+		expect(exits).toEqual([]);
+	});
+
 	it('follows new log lines and does not treat them as the tunnel URL', async () => {
 		vi.useFakeTimers();
 		logPath = tempLog();

@@ -10,7 +10,8 @@ const mocks = vi.hoisted(() => {
 				tunnel: { url: string | null; pid: number | null; metricsPort: number | null };
 			}
 		>(),
-		isRunningCommandMock: vi.fn<(pid: number, port: number | null) => boolean>(() => false)
+		isRunningCommandMock: vi.fn<(pid: number, port: number | null) => boolean>(() => false),
+		readHostnameMock: vi.fn<() => Promise<string | null> | null>(() => null)
 	};
 });
 
@@ -33,7 +34,7 @@ vi.mock('../../src/quick-tunnel-metrics', async (importOriginal) => {
 
 	class FakeQuickTunnelMetrics extends original.QuickTunnelMetrics {
 		public static override readHostname(): Promise<string | null> {
-			return Promise.resolve(FakeDetachedCloudflared.reportedHostname);
+			return mocks.readHostnameMock() ?? Promise.resolve(FakeDetachedCloudflared.reportedHostname);
 		}
 	}
 
@@ -86,6 +87,8 @@ describe('TunnelManager quick tunnel adoption and retry', () => {
 		vi.useFakeTimers();
 		FakeDetachedCloudflared.reset();
 		mocks.killMock.mockReset();
+		mocks.readHostnameMock.mockReset();
+		mocks.readHostnameMock.mockReturnValue(null);
 		mocks.isRunningCommandMock.mockReset();
 		mocks.isRunningCommandMock.mockReturnValue(false);
 		mocks.runtimeReadMock.mockReset();
@@ -229,6 +232,31 @@ describe('TunnelManager quick tunnel adoption and retry', () => {
 
 		expect(FakeDetachedCloudflared.attachments).toHaveLength(1);
 		expect(mocks.killMock).toHaveBeenCalledWith(42);
+	});
+
+	it('refuses to adopt an orphaned tunnel while a start is probing the same tunnel', async () => {
+		mocks.isRunningCommandMock.mockReturnValue(true);
+		mocks.runtimeReadMock.mockReturnValue({
+			clients: {},
+			tunnelProvider: 'quick',
+			tunnel: { url: KEPT_URL, pid: 42, metricsPort: 45000 }
+		});
+		let answer: (hostname: string | null) => void = () => {};
+		mocks.readHostnameMock.mockReturnValueOnce(
+			new Promise<string | null>((resolve) => {
+				answer = resolve;
+			})
+		);
+		const manager = createManager();
+
+		const starting = manager.start(47821);
+		await expect(manager.adoptOrphanedTunnel(47821)).resolves.toBe(false);
+		answer('kept.trycloudflare.com');
+		await starting;
+
+		expect(FakeDetachedCloudflared.attachments).toHaveLength(1);
+		expect(FakeDetachedCloudflared.starts).toHaveLength(0);
+		expect(manager.getState()).toEqual({ status: 'running', url: KEPT_URL, error: null });
 	});
 
 	it('retries a failed start with backoff and then the long delay', async () => {
