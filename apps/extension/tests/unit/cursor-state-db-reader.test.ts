@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => {
 	};
 });
 
-vi.mock('../../src/utils/sqlite3-cli-resolver', () => {
+vi.mock('src/utils/sqlite3-cli-resolver', () => {
 	return {
 		Sqlite3CliResolver: {
 			resolve: mocks.resolveMock
@@ -21,7 +21,7 @@ vi.mock('node:child_process', () => {
 	};
 });
 
-import { CursorStateDbReader } from '../../src/utils/cursor-state-db-reader';
+import { CursorStateDbReader } from 'src/utils/cursor-state-db-reader';
 
 describe('CursorStateDbReader', () => {
 	beforeEach(() => {

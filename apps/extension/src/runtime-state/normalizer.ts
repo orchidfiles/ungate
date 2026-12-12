@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 import {
 	runtimeCommandSchema,
 	runtimeStateSchema,
@@ -6,7 +8,6 @@ import {
 	type RuntimeState,
 	NgrokDomain
 } from '@ungate/shared/frontend';
-import { z } from 'zod';
 
 import { config } from './config';
 import { RuntimeStateDefaults } from './default-state';

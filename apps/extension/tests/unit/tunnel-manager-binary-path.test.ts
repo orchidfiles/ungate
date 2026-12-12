@@ -42,7 +42,7 @@ vi.mock('node:fs', async (importOriginal) => {
 	};
 });
 
-vi.mock('../../src/runtime-state', () => {
+vi.mock('src/runtime-state', () => {
 	return {
 		CloudflaredProcess: {
 			findServing: (port: number) => mocks.findServingCloudflaredMock(port)
@@ -55,8 +55,8 @@ vi.mock('../../src/runtime-state', () => {
 	};
 });
 
-import { TunnelManager } from '../../src/tunnel-manager';
-import { CloudflaredInstaller } from '../../src/utils/cloudflared-installer';
+import { TunnelManager } from 'src/tunnel-manager';
+import { CloudflaredInstaller } from 'src/utils/cloudflared-installer';
 
 function createManager(): TunnelManager {
 	return new TunnelManager(

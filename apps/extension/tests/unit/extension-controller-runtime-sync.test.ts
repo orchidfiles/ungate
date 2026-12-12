@@ -1,9 +1,10 @@
-import { DEFAULT_KEY_FIX_ENABLED, type RuntimeCommand, type RuntimeState, type TunnelState } from '@ungate/shared/frontend';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { DEFAULT_KEY_FIX_ENABLED, type RuntimeCommand, type RuntimeState, type TunnelState } from '@ungate/shared/frontend';
 
 import { TestHelper } from './helpers/test-helper';
 
-import type { ExtensionController as ExtensionControllerType } from '../../src/extension-controller';
+import type { ExtensionController as ExtensionControllerType } from 'src/extension-controller';
 
 interface MockApiServer {
 	start: ReturnType<typeof vi.fn>;
@@ -113,9 +114,9 @@ vi.mock('vscode', () => {
 	};
 });
 
-vi.mock('../../src/runtime-state', async () => {
-	const actual = await vi.importActual<typeof import('../../src/runtime-state/runtime-state-store')>(
-		'../../src/runtime-state/runtime-state-store'
+vi.mock('src/runtime-state', async () => {
+	const actual = await vi.importActual<typeof import('src/runtime-state/runtime-state-store')>(
+		'src/runtime-state/runtime-state-store'
 	);
 
 	return {
@@ -144,7 +145,7 @@ vi.mock('../../src/runtime-state', async () => {
 	};
 });
 
-vi.mock('../../src/dashboard', () => {
+vi.mock('src/dashboard', () => {
 	return {
 		Dashboard: class {
 			sendKeyFixState = vi.fn();
@@ -159,7 +160,7 @@ vi.mock('../../src/dashboard', () => {
 	};
 });
 
-vi.mock('../../src/openai-key-fix', () => {
+vi.mock('src/openai-key-fix', () => {
 	return {
 		OpenAiKeyFix: class {
 			activate(): Promise<void> {
@@ -179,7 +180,7 @@ vi.mock('../../src/openai-key-fix', () => {
 	};
 });
 
-vi.mock('../../src/tunnel-manager', () => {
+vi.mock('src/tunnel-manager', () => {
 	return {
 		TunnelManager: class {
 			start = vi.fn();
@@ -189,7 +190,7 @@ vi.mock('../../src/tunnel-manager', () => {
 	};
 });
 
-vi.mock('../../src/api-server', () => {
+vi.mock('src/api-server', () => {
 	return {
 		ApiServer: class {
 			start = apiServerStartMock;
@@ -202,7 +203,7 @@ vi.mock('../../src/api-server', () => {
 	};
 });
 
-let ExtensionController: typeof import('../../src/extension-controller').ExtensionController;
+let ExtensionController: typeof import('src/extension-controller').ExtensionController;
 
 function createRuntimeState(windowIds: string[], apiPort: number | null = 4783): RuntimeState {
 	const runtimeState = TestHelper.createRuntimeState(windowIds, apiPort);
@@ -310,7 +311,7 @@ function getInternals(controller: ExtensionControllerType): ExtensionControllerI
 
 describe('ExtensionController', () => {
 	beforeAll(async () => {
-		const module = await import('../../src/extension-controller');
+		const module = await import('src/extension-controller');
 		ExtensionController = module.ExtensionController;
 	});
 

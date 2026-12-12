@@ -17,7 +17,7 @@ vi.mock('vscode', () => {
 	};
 });
 
-vi.mock('../../src/runtime-state', () => {
+vi.mock('src/runtime-state', () => {
 	return {
 		RuntimeStateStore: {
 			read: () => mocks.state,
@@ -30,8 +30,8 @@ vi.mock('../../src/runtime-state', () => {
 	};
 });
 
-import { AutoTunnel } from '../../src/auto-tunnel';
-import { RuntimeStateNormalizer } from '../../src/runtime-state/normalizer';
+import { AutoTunnel } from 'src/auto-tunnel';
+import { RuntimeStateNormalizer } from 'src/runtime-state/normalizer';
 
 import { TestHelper } from './helpers/test-helper';
 

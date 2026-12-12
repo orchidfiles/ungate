@@ -2,8 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { sleep } from '@ungate/shared';
-
-import { config } from '../runtime-state/config';
+import { config } from 'src/runtime-state/config';
 
 const PID_FILE = 'pid';
 

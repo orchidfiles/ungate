@@ -1,8 +1,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { DEFAULT_KEY_FIX_ENABLED, sleep } from '@ungate/shared/frontend';
 import * as vscode from 'vscode';
+
+import { DEFAULT_KEY_FIX_ENABLED, sleep } from '@ungate/shared/frontend';
 
 import { RuntimeStateStore } from './runtime-state';
 import { config as runtimeStateConfig } from './runtime-state/config';

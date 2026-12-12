@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ApiServer } from '../../src/api-server';
-import { config } from '../../src/runtime-state/config';
+import { ApiServer } from 'src/api-server';
+import { config } from 'src/runtime-state/config';
 
 import { TestHelper } from './helpers/test-helper';
 
@@ -62,7 +62,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 	};
 });
 
-vi.mock('../../src/utils/better-sqlite3-installer', () => {
+vi.mock('src/utils/better-sqlite3-installer', () => {
 	return {
 		BetterSqlite3Installer: {
 			ensureInstalled: (...args: unknown[]) => ensureInstalledMock(...args),
@@ -96,7 +96,7 @@ const isApiStartSuppressedMock = vi.fn<() => boolean>(() => false);
 const suppressApiAutoStartMock = vi.fn<() => Promise<void>>(() => Promise.resolve());
 const resetApiForRestartMock = vi.fn<() => Promise<void>>(() => Promise.resolve());
 
-vi.mock('../../src/runtime-state', () => {
+vi.mock('src/runtime-state', () => {
 	return {
 		RuntimeStateStore: {
 			read: runtimeReadMock,

@@ -4,8 +4,8 @@ import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
-import { CLOUDFLARED_VERSION, CloudflaredInstaller } from '../../src/utils/cloudflared-installer';
-import { InstallStamp, VerifiedArtifact, type PinnedArtifact } from '../../src/utils/verified-artifact';
+import { CLOUDFLARED_VERSION, CloudflaredInstaller } from 'src/utils/cloudflared-installer';
+import { InstallStamp, VerifiedArtifact, type PinnedArtifact } from 'src/utils/verified-artifact';
 
 const LINUX_X64_SHA256 = 'fcfb02b575a52ca1af2e3267af4e1517bcdeb30ac48c834c69abaed3c0576ad2';
 

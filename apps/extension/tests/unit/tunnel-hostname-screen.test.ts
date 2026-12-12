@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { TunnelHostnameScreen } from '../../src/tunnel-hostname-screen';
-import { TUNNEL_HOSTNAME_BLOCKED_WORDS } from '../../src/tunnel-hostname-words';
+import { TunnelHostnameScreen } from 'src/tunnel-hostname-screen';
+import { TUNNEL_HOSTNAME_BLOCKED_WORDS } from 'src/tunnel-hostname-words';
 
 const OBSERVED_CLEAN_HOSTNAMES = [
 	'abraham-roster-manuals-shortcuts',

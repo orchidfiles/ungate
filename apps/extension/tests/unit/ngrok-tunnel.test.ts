@@ -2,9 +2,9 @@ import { EventEmitter } from 'node:events';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { NgrokTokenStore, type NgrokSecretStorage } from '../../src/ngrok-token-store';
-import { TunnelManager } from '../../src/tunnel-manager';
-import { NgrokInstaller } from '../../src/utils/ngrok-installer';
+import { NgrokTokenStore, type NgrokSecretStorage } from 'src/ngrok-token-store';
+import { TunnelManager } from 'src/tunnel-manager';
+import { NgrokInstaller } from 'src/utils/ngrok-installer';
 
 import type { LogEntry, TunnelState } from '@ungate/shared/frontend';
 
@@ -27,7 +27,7 @@ vi.mock('node:child_process', () => {
 	};
 });
 
-vi.mock('../../src/runtime-state', () => {
+vi.mock('src/runtime-state', () => {
 	return {
 		CloudflaredProcess: {
 			findServing: () => null

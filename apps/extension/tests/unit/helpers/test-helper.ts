@@ -1,5 +1,6 @@
-import { DEFAULT_AUTO_TUNNEL_ENABLED, DEFAULT_KEY_FIX_ENABLED, type RuntimeState } from '@ungate/shared/frontend';
 import { vi } from 'vitest';
+
+import { DEFAULT_AUTO_TUNNEL_ENABLED, DEFAULT_KEY_FIX_ENABLED, type RuntimeState } from '@ungate/shared/frontend';
 
 export class TestHelper {
 	public static createRuntimeState(windowIds: string[], apiPort: number | null = 4783): RuntimeState {

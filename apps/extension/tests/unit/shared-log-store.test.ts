@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { sharedLogTestBaseDir } from './helpers/shared-log-temp-dir';
 
-vi.mock('../../src/runtime-state/config', async () => {
+vi.mock('src/runtime-state/config', async () => {
 	const { sharedLogTestBaseDir: baseDir, sharedLogTestPath } = await import('./helpers/shared-log-temp-dir');
 
 	return {
@@ -18,7 +18,7 @@ vi.mock('../../src/runtime-state/config', async () => {
 });
 
 // eslint-disable-next-line import-x/order -- module under test loads after config mock
-import { SharedLogStore } from '../../src/runtime-state/shared-log-store';
+import { SharedLogStore } from 'src/runtime-state/shared-log-store';
 
 describe('SharedLogStore', () => {
 	beforeEach(() => {

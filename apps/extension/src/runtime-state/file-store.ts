@@ -1,8 +1,7 @@
 import * as fs from 'node:fs';
 
 import { type RuntimeState } from '@ungate/shared/frontend';
-
-import { CrossProcessLock } from '../utils/cross-process-lock';
+import { CrossProcessLock } from 'src/utils/cross-process-lock';
 
 import { config } from './config';
 import { RuntimeStateDefaults } from './default-state';

@@ -37,7 +37,7 @@ DB_PATH=$HOME/.ungate/data-dev.db PORT=4784 node dist/main.js
 
 - **Node.js 22, 24, 25, or 26**: supported by the extension's Node resolver. If the API child fails to start with `No prebuilt binary for ABI ...`, check both the Node ABI and whether a pinned `better-sqlite3` build is available for your OS and architecture.
 - **pnpm** — the repo is a pnpm workspace.
-- **Cursor** with custom OpenAI provider support enabled.
+- **Cursor 3.7 or newer** with custom OpenAI provider support enabled.
 
 `better-sqlite3`, `cloudflared`, and the `sqlite3` CLI are downloaded and verified automatically on first run through `utils/verified-artifact.ts` with SHA-256 allowlists per platform and Node ABI. You do not need to install them manually.
 

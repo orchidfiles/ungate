@@ -1,5 +1,6 @@
-import { DEFAULT_AUTO_TUNNEL_ENABLED, type RuntimeState } from '@ungate/shared/frontend';
 import * as vscode from 'vscode';
+
+import { DEFAULT_AUTO_TUNNEL_ENABLED, type RuntimeState } from '@ungate/shared/frontend';
 
 import { RuntimeStateStore } from './runtime-state';
 

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { RuntimeStateStore } from '../../src/runtime-state/runtime-state-store';
+import { RuntimeStateStore } from 'src/runtime-state/runtime-state-store';
 
 import type { RuntimeState, TunnelStatus } from '@ungate/shared/frontend';
 
@@ -13,7 +13,7 @@ const { runtimeMutateMock, runtimeReadMock, findServingCloudflaredMock, terminat
 	};
 });
 
-vi.mock('../../src/runtime-state/cloudflared-process', () => {
+vi.mock('src/runtime-state/cloudflared-process', () => {
 	return {
 		CloudflaredProcess: {
 			findServing: (port: number | null) => findServingCloudflaredMock(port),
@@ -22,7 +22,7 @@ vi.mock('../../src/runtime-state/cloudflared-process', () => {
 	};
 });
 
-vi.mock('../../src/runtime-state/file-store', () => {
+vi.mock('src/runtime-state/file-store', () => {
 	return {
 		RuntimeStateFileStore: {
 			read: runtimeReadMock,
