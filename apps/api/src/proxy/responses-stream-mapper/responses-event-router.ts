@@ -15,11 +15,11 @@ export class ResponsesEventRouter {
 			return;
 		}
 
-		if (this.handleOutputItemAddedEvent(state, payload, kind, results)) {
+		if (this.handleOutputItemAddedEvent(state, payload, kind)) {
 			return;
 		}
 
-		if (this.handleArgumentsDeltaEvent(state, payload, kind, results)) {
+		if (this.handleArgumentsDeltaEvent(state, payload, kind)) {
 			return;
 		}
 
@@ -57,8 +57,7 @@ export class ResponsesEventRouter {
 	private static handleOutputItemAddedEvent(
 		state: StreamState,
 		payload: Record<string, unknown>,
-		kind: string | undefined,
-		results: StreamProcessResult[]
+		kind: string | undefined
 	): boolean {
 		if (kind !== 'response.output_item.added') {
 			return false;
@@ -99,7 +98,7 @@ export class ResponsesEventRouter {
 					]
 				};
 
-				this.pushAssistantChunk(state, results, delta);
+				this.pushToolDelta(state, delta);
 			}
 		}
 
@@ -109,8 +108,7 @@ export class ResponsesEventRouter {
 	private static handleArgumentsDeltaEvent(
 		state: StreamState,
 		payload: Record<string, unknown>,
-		kind: string | undefined,
-		results: StreamProcessResult[]
+		kind: string | undefined
 	): boolean {
 		if (kind !== 'response.function_call_arguments.delta' && kind !== 'response.custom_tool_call_input.delta') {
 			return false;
@@ -148,7 +146,7 @@ export class ResponsesEventRouter {
 			tool_calls: [{ index: pending.openAiIndex, function: { arguments: deltaStr } }]
 		};
 
-		this.pushAssistantChunk(state, results, argDelta);
+		this.pushToolDelta(state, argDelta);
 
 		return true;
 	}
@@ -231,18 +229,13 @@ export class ResponsesEventRouter {
 		}
 
 		if (item.type === 'function_call' || item.type === 'custom_tool_call') {
-			this.handleDoneToolCall(state, payload, item, results);
+			this.handleDoneToolCall(state, payload, item);
 		}
 
 		return true;
 	}
 
-	private static handleDoneToolCall(
-		state: StreamState,
-		payload: Record<string, unknown>,
-		item: Record<string, unknown>,
-		results: StreamProcessResult[]
-	): void {
+	private static handleDoneToolCall(state: StreamState, payload: Record<string, unknown>, item: Record<string, unknown>): void {
 		const outputIndex = StreamChunkMapper.outputIndex(payload) ?? state.toolCallIndex;
 		const pending = state.pendingFunctionCalls.get(outputIndex);
 		const callId =
@@ -272,7 +265,7 @@ export class ResponsesEventRouter {
 					]
 				};
 
-				this.pushAssistantChunk(state, results, fcDelta);
+				this.pushToolDelta(state, fcDelta);
 				state.toolCallIndex = Math.max(state.toolCallIndex, openIdx + 1);
 			} else {
 				state.toolCallIndex = Math.max(state.toolCallIndex, openIdx + 1);
@@ -281,14 +274,14 @@ export class ResponsesEventRouter {
 					const delta: Record<string, unknown> = {
 						tool_calls: [{ index: openIdx, function: { arguments: argsStr } }]
 					};
-					results.push({ type: 'chunk', data: StreamChunkMapper.chunk(state, delta, null) });
+					this.pushToolDelta(state, delta);
 				}
 			}
 
 			return;
 		}
 
-		StreamChunkMapper.emitToolCalls(state, item, results);
+		StreamChunkMapper.emitToolCalls(state, item, state.pendingToolDeltas);
 	}
 
 	private static handleCompletedEvent(
@@ -297,10 +290,11 @@ export class ResponsesEventRouter {
 		kind: string | undefined,
 		results: StreamProcessResult[]
 	): void {
-		if (kind !== 'response.completed') {
+		if (kind !== 'response.completed' || state.completed) {
 			return;
 		}
 
+		state.completed = true;
 		const resp = payload.response as Record<string, unknown> | undefined;
 
 		if (!state.sawTextDelta && !state.toolCallsSeen) {
@@ -313,10 +307,15 @@ export class ResponsesEventRouter {
 		}
 
 		const usage = resp?.usage as Record<string, number> | undefined;
-		let finish: 'tool_calls' | 'stop' = 'stop';
+		let finish: 'tool_calls' | 'stop' | 'length' = 'stop';
 
-		if (state.toolCallsSeen) {
+		if (state.pendingFunctionCalls.size > 0) {
+			finish = 'length';
+		} else if (state.toolCallsSeen) {
 			finish = 'tool_calls';
+			for (const delta of state.pendingToolDeltas) {
+				this.pushAssistantChunk(state, results, delta);
+			}
 		}
 
 		const mappedUsage = StreamDiagnostics.mapUsage(usage);
@@ -353,5 +352,9 @@ export class ResponsesEventRouter {
 		}
 
 		results.push({ type: 'chunk', data: StreamChunkMapper.chunk(state, delta, null) });
+	}
+
+	private static pushToolDelta(state: StreamState, delta: Record<string, unknown>): void {
+		state.pendingToolDeltas.push(delta);
 	}
 }

@@ -7,6 +7,7 @@ import { ProviderSettings } from '../database/provider-settings';
 import { ResponsesBodyBuilder } from './responses-input-normalizer/build-body';
 import { ResponsesModelResolver } from './responses-input-normalizer/resolve-model';
 import { ResponsesSseProcessor, StreamDiagnostics, StreamStateFactory } from './responses-stream-mapper';
+import { StreamChunkMapper } from './responses-stream-mapper/stream-openai-chunks';
 
 import type { OpenAIChatRequest } from '../types/openai';
 import type { RequestContext } from '../types/proxy';
@@ -168,31 +169,63 @@ export class OpenAiClient {
 	private static streamResponse(response: Response, state: ReturnType<typeof StreamStateFactory.create>): Response {
 		const reader = response.body!.getReader();
 		const decoder = new TextDecoder();
+		const encoder = new TextEncoder();
+		let cancelled = false;
+		let readerReleased = false;
+		let readerCancel: Promise<void> | undefined;
 
-		const streamBody = new ReadableStream({
+		const cancelReader = (reason?: unknown): Promise<void> => {
+			if (readerReleased) {
+				return Promise.resolve();
+			}
+
+			readerCancel ??= reader
+				.cancel(reason)
+				.then(() => undefined)
+				.catch(() => undefined);
+
+			return readerCancel;
+		};
+
+		const streamBody = new ReadableStream<Uint8Array>({
 			async start(controller) {
-				while (true) {
-					const { done, value } = await reader.read();
+				try {
+					while (!cancelled && !state.completed) {
+						const { done, value } = await reader.read();
 
-					if (done) {
-						break;
-					}
+						if (cancelled || done) break;
 
-					const text = decoder.decode(value, { stream: true });
-					const results = ResponsesSseProcessor.process(state, text);
+						const text = decoder.decode(value, { stream: true });
+						const results = ResponsesSseProcessor.process(state, text);
 
-					for (const result of results) {
-						if (result.type === 'chunk') {
-							controller.enqueue(`data: ${JSON.stringify(result.data)}\n\n`);
-						} else if (result.type === 'done') {
-							controller.enqueue('data: [DONE]\n\n');
+						for (const result of results) {
+							if (result.type === 'chunk') {
+								controller.enqueue(encoder.encode(`data: ${JSON.stringify(result.data)}\n\n`));
+							} else if (result.type === 'done') {
+								controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+							}
 						}
 					}
-				}
 
-				reader.releaseLock();
-				StreamDiagnostics.logFinished(state, 'stream');
-				controller.close();
+					if (cancelled) return;
+					if (!state.completed) {
+						controller.enqueue(encoder.encode(`data: ${JSON.stringify(StreamChunkMapper.chunk(state, {}, 'length'))}\n\n`));
+						controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+					} else {
+						void cancelReader();
+					}
+					StreamDiagnostics.logFinished(state, 'stream');
+					controller.close();
+				} catch (error) {
+					if (!cancelled) controller.error(error);
+				} finally {
+					readerReleased = true;
+					reader.releaseLock();
+				}
+			},
+			async cancel(reason) {
+				cancelled = true;
+				await cancelReader(reason);
 			}
 		});
 
