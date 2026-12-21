@@ -92,6 +92,209 @@ describe('streaming-minimax-stream-handler', () => {
 		expect(output).toContain('"finish_reason":"tool_calls"');
 	});
 
+	it.each(['{"path":"unfinished', '{"path":"complete.json"}'])(
+		'marks an unexpected EOF incomplete and withholds tool arguments: %s',
+		async (argumentsText) => {
+			const response = createResponseWithSse([
+				`data: ${JSON.stringify({
+					choices: [
+						{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'Write', arguments: argumentsText } }] } }
+					]
+				})}`
+			]);
+			const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'incomplete', 'minimax-model', {
+				model: 'minimax-model',
+				source: 'minimax',
+				startTime: Date.now(),
+				reverseToolMapping: {}
+			});
+
+			const output = await readStream(stream);
+
+			expect(output).toContain('"finish_reason":"length"');
+			expect(output).not.toContain('"finish_reason":"stop"');
+			expect(output).not.toContain('unfinished');
+			expect(output).not.toContain('complete.json');
+			expect(output.match(/data: \[DONE\]/g)).toHaveLength(1);
+		}
+	);
+
+	it('does not release tool arguments when the provider stops for length', async () => {
+		const response = createResponseWithSse([
+			'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Write","arguments":"secret-fragment"}}]}}]}',
+			'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+			'data: [DONE]'
+		]);
+		const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'length', 'minimax-model', {
+			model: 'minimax-model',
+			source: 'minimax',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+		const output = await readStream(stream);
+
+		expect(output).toContain('"finish_reason":"length"');
+		expect(output).not.toContain('secret-fragment');
+	});
+
+	it('marks a stop with pending tool fragments incomplete', async () => {
+		const response = createResponseWithSse([
+			`data: ${JSON.stringify({
+				choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'Write', arguments: '{"path":' } }] } }]
+			})}`,
+			'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+			'data: [DONE]'
+		]);
+		const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'stop-with-tool', 'minimax-model', {
+			model: 'minimax-model',
+			source: 'minimax',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+		const output = await readStream(stream);
+		expect(output).toContain('"finish_reason":"length"');
+		expect(output).not.toContain('"finish_reason":"stop"');
+		expect(output).not.toContain('tool_calls');
+	});
+
+	it('preserves fragments for parallel completed calls in order', async () => {
+		const response = createResponseWithSse([
+			`data: ${JSON.stringify({
+				choices: [
+					{
+						delta: {
+							tool_calls: [
+								{ index: 0, id: 'a', function: { name: 'Read', arguments: '{"path":' } },
+								{ index: 1, id: 'b', function: { name: 'Write', arguments: '{"path":' } }
+							]
+						}
+					}
+				]
+			})}`,
+			`data: ${JSON.stringify({
+				choices: [
+					{
+						delta: {
+							tool_calls: [
+								{ index: 0, function: { arguments: '"a"}' } },
+								{ index: 1, function: { arguments: '"b"}' } }
+							]
+						},
+						finish_reason: 'tool_calls'
+					}
+				]
+			})}`,
+			'data: [DONE]'
+		]);
+		const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'parallel', 'minimax-model', {
+			model: 'minimax-model',
+			source: 'minimax',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+		const output = await readStream(stream);
+
+		expect(output).toContain('"id":"a"');
+		expect(output).toContain('"id":"b"');
+		interface ToolDelta {
+			index: number;
+			function?: { arguments?: string };
+		}
+		const chunks = output
+			.split('\n')
+			.filter((line) => line.startsWith('data: {'))
+			.map((line) => JSON.parse(line.slice(6)) as { choices: { delta?: { tool_calls?: ToolDelta[] } }[] });
+		const calls = chunks.flatMap((chunk) => chunk.choices[0]?.delta?.tool_calls ?? []);
+		const args = (index: number) =>
+			calls
+				.filter((call) => call.index === index)
+				.map((call) => call.function?.arguments ?? '')
+				.join('');
+		expect(args(0)).toBe('{"path":"a"}');
+		expect(args(1)).toBe('{"path":"b"}');
+		expect(output).toContain('"finish_reason":"tool_calls"');
+	});
+
+	it('marks an EOF without a finish reason incomplete even after a DONE marker', async () => {
+		const response = createResponseWithSse(['data: {"choices":[{"delta":{"content":"partial"}}]}', 'data: [DONE]']);
+		const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'partial', 'minimax-model', {
+			model: 'minimax-model',
+			source: 'minimax',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+		const output = await readStream(stream);
+		expect(output).toContain('partial');
+		expect(output).toContain('"finish_reason":"length"');
+		expect(output.match(/data: \[DONE\]/g)).toHaveLength(1);
+	});
+
+	it('finishes and cancels the upstream when DONE arrives before the connection closes', async () => {
+		const upstreamCancel = vi.fn();
+		const response = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(
+						new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\ndata: [DONE]\n')
+					);
+				},
+				cancel: upstreamCancel
+			})
+		);
+		const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'done', 'minimax-model', {
+			model: 'minimax-model',
+			source: 'minimax',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+		const output = await readStream(stream);
+		expect(output).toContain('"finish_reason":"stop"');
+		expect(output.match(/data: \[DONE\]/g)).toHaveLength(1);
+		expect(upstreamCancel).toHaveBeenCalledTimes(1);
+	});
+
+	it('cancels the upstream reader and does not record a cancelled request as complete', async () => {
+		const upstreamCancel = vi.fn();
+		const response = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hello"}}]}\n'));
+				},
+				cancel: upstreamCancel
+			})
+		);
+		const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'cancel', 'minimax-model', {
+			model: 'minimax-model',
+			source: 'minimax',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+		const reader = stream.getReader();
+		await reader.read();
+		await reader.cancel('client abort');
+
+		expect(upstreamCancel).toHaveBeenCalledWith('client abort');
+		expect(recordMock).not.toHaveBeenCalled();
+	});
+
+	it('allows downstream cancellation after upstream DONE without cancelling a released reader', async () => {
+		let onUpstreamCancel: (() => void) | undefined;
+		const upstreamCancelled = new Promise<void>((resolve) => { onUpstreamCancel = resolve; });
+		const response = new Response(new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\ndata: [DONE]\n'));
+			},
+			cancel() { onUpstreamCancel?.(); }
+		}));
+		const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'done-cancel', 'minimax-model', {
+			model: 'minimax-model', source: 'minimax', startTime: Date.now(), reverseToolMapping: {}
+		});
+		await upstreamCancelled;
+		const reader = stream.getReader();
+		await reader.read();
+		await expect(reader.cancel('client closed after completion')).resolves.toBeUndefined();
+	});
+
 	it('throws when upstream response has no body', () => {
 		expect(() =>
 			MiniMaxStreamHandler.createStreamResponse(new Response(null), 'mm3', 'minimax-model', {

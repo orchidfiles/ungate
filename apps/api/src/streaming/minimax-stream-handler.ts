@@ -177,6 +177,7 @@ export class MiniMaxStreamHandler {
 				let sentStart = false;
 				let finishReason: 'stop' | 'length' | 'tool_calls' | null = null;
 				let sawDone = false;
+				const pendingToolCalls: Record<string, unknown>[] = [];
 				let usage:
 					| {
 							prompt_tokens: number;
@@ -215,7 +216,7 @@ export class MiniMaxStreamHandler {
 							const data = line.slice(6);
 							if (data === '[DONE]') {
 								sawDone = true;
-								continue;
+								break;
 							}
 
 							try {
@@ -265,7 +266,7 @@ export class MiniMaxStreamHandler {
 											toolCallChunk.function = toolFunction;
 										}
 
-										safeEnqueue(buildChunk(streamId, modelName, { tool_calls: [toolCallChunk] }));
+										pendingToolCalls.push(toolCallChunk);
 									}
 									continue;
 								}
@@ -293,7 +294,10 @@ export class MiniMaxStreamHandler {
 								logger.error(`MiniMax stream parse error: ${String(error)}`);
 							}
 						}
+						if (sawDone) break;
 					}
+
+					if (cancelled) return;
 
 					if (pendingTag) {
 						if (streamState === 'thinking') {
@@ -303,7 +307,14 @@ export class MiniMaxStreamHandler {
 						}
 					}
 
-					safeEnqueue(buildChunk(streamId, modelName, {}, finishReason ?? 'stop'));
+					if (finishReason === 'tool_calls') {
+						for (const toolCall of pendingToolCalls) {
+							safeEnqueue(buildChunk(streamId, modelName, { tool_calls: [toolCall] }));
+						}
+					}
+
+					const finalReason = finishReason === 'stop' && pendingToolCalls.length > 0 ? 'length' : (finishReason ?? 'length');
+					safeEnqueue(buildChunk(streamId, modelName, {}, finalReason));
 
 					if (usage) {
 						safeEnqueue(buildUsageChunk(streamId, modelName, usage));
@@ -329,13 +340,14 @@ export class MiniMaxStreamHandler {
 						}
 					}
 				} finally {
-					if (!sawDone && !cancelled) {
+					if (!cancelled) {
 						try {
 							reader.cancel().catch(() => {});
 						} catch {
 							// Reader already released
 						}
 					}
+					reader.releaseLock();
 
 					try {
 						if (!cancelled) {
@@ -348,7 +360,8 @@ export class MiniMaxStreamHandler {
 			},
 			cancel(reason) {
 				cancelled = true;
-				reader.cancel(reason).catch(() => {});
+
+				return reader.cancel(reason).catch(() => {});
 			}
 		});
 	}
