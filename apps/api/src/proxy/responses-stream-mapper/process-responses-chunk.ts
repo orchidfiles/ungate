@@ -42,6 +42,7 @@ export class ResponsesSseProcessor {
 			const payloads = this.parsePart(part);
 
 			for (const payload of payloads) {
+				if (state.completed) break;
 				ResponsesEventRouter.route(state, payload, results);
 			}
 		}

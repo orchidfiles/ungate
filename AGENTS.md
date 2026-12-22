@@ -95,7 +95,8 @@ Fastify v5 server, spawned by the extension as a child Node.js process. CORS is 
 
 **Streaming (`src/streaming/`):**
 - `openai-stream-handler.ts` — reverse tool name mapping in streams
-- `minimax-stream-handler.ts` — MiniMax streaming with `<think>`/`</think>` tag parsing (split tags across chunks via `pendingTag` state)
+- `minimax-stream-handler.ts` — MiniMax streaming with `<think>`/`</think>` tag parsing (split tags across chunks via `pendingTag` state). Tool deltas are withheld until `finish_reason: tool_calls`; final reason: pending tool calls → `length` (unless `tool_calls`), otherwise the upstream reason, else bare `[DONE]` → `stop`, EOF without `[DONE]` → `length`
+- `sse-keepalive.ts` — `SseKeepalive`: empty `content: ''` chunk every `DEFAULT_STREAM_TIMING.keepaliveIntervalMs` (15s) of client-side silence; `touch()` on every emitted chunk postpones it. Cursor aborts a completion after ~125s without a chunk, and Codex/MiniMax withhold tool deltas until the call completes. Used by `openai-client.ts` (Codex) and `minimax-stream-handler.ts`; the first keepalive carries `role: assistant` if nothing was sent yet. `openai-stream-handler.ts` (Claude) keeps its own timer because it also enforces `upstreamIdleTimeoutMs`
 
 **Codex responses (`src/proxy/responses-stream-mapper/`):**
 - SSE stream parsing from ChatGPT Codex `/responses` into OpenAI chat.completion.chunk
@@ -124,6 +125,8 @@ Fastify v5 server, spawned by the extension as a child Node.js process. CORS is 
 **Metrics (`src/metrics/`):**
 - `completion-request-telemetry.ts` — request recording, response headers
 - `index.ts` — barrel export
+
+**Tests:** `pnpm run test:unit` / `pnpm run test:integration` from `apps/api`. The `src/...` import alias is defined only in `tests/unit/vitest.config.ts` and `tests/integration/vitest.config.ts`, so a single file needs the config: `pnpm exec vitest run --config tests/unit/vitest.config.ts <file> [-t <name>]`. Without `--config` imports fail with `Cannot find package 'src/...'`; `pnpm run test:unit -- <file>` ignores the file filter and runs the whole suite.
 
 **Auth (`src/auth/`):**
 - OAuth PKCE flow for Anthropic: `startLogin()` generates verifier/challenge, `completeLogin()` exchanges code for tokens. Manual `CODE#STATE` entry required (Anthropic rejects localhost redirect_uri for claude.ai OAuth).

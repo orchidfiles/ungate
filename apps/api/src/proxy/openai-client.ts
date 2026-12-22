@@ -3,10 +3,12 @@ import { logger } from 'src/utils/logger';
 import { config } from '../config';
 import { Settings } from '../database/app-settings';
 import { ProviderSettings } from '../database/provider-settings';
+import { DEFAULT_STREAM_TIMING } from '../streaming/openai-stream-handler';
+import { SseKeepalive } from '../streaming/sse-keepalive';
 
 import { ResponsesBodyBuilder } from './responses-input-normalizer/build-body';
 import { ResponsesModelResolver } from './responses-input-normalizer/resolve-model';
-import { ResponsesSseProcessor, StreamDiagnostics, StreamStateFactory } from './responses-stream-mapper';
+import { ResponsesSseProcessor, StreamChunkMapper, StreamDiagnostics, StreamStateFactory } from './responses-stream-mapper';
 
 import type { OpenAIChatRequest } from '../types/openai';
 import type { RequestContext } from '../types/proxy';
@@ -23,6 +25,8 @@ interface ProxyOpenAiResult {
 }
 
 export class OpenAiClient {
+	static keepaliveIntervalMs = DEFAULT_STREAM_TIMING.keepaliveIntervalMs;
+
 	static async proxy(body: OpenAIChatRequest): Promise<ProxyOpenAiResult> {
 		const startTime = Date.now();
 		const model = body.model;
@@ -168,31 +172,88 @@ export class OpenAiClient {
 	private static streamResponse(response: Response, state: ReturnType<typeof StreamStateFactory.create>): Response {
 		const reader = response.body!.getReader();
 		const decoder = new TextDecoder();
+		const encoder = new TextEncoder();
+		let cancelled = false;
+		let readerReleased = false;
+		let readerCancel: Promise<void> | undefined;
 
-		const streamBody = new ReadableStream({
+		const cancelReader = (reason?: unknown): Promise<void> => {
+			if (readerReleased) {
+				return Promise.resolve();
+			}
+
+			readerCancel ??= reader
+				.cancel(reason)
+				.then(() => undefined)
+				.catch(() => undefined);
+
+			return readerCancel;
+		};
+
+		let keepalive: SseKeepalive | undefined;
+
+		const streamBody = new ReadableStream<Uint8Array>({
 			async start(controller) {
-				while (true) {
-					const { done, value } = await reader.read();
+				const send = (data: unknown) => {
+					controller.enqueue(encoder.encode(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`));
+					keepalive?.touch();
+				};
 
-					if (done) {
-						break;
+				// Tool deltas are withheld until response.completed, so keep Cursor's idle timer from firing meanwhile.
+				keepalive = new SseKeepalive(OpenAiClient.keepaliveIntervalMs, () => {
+					const delta: Record<string, unknown> = { content: '' };
+
+					if (!state.roleSent) {
+						delta.role = 'assistant';
+						state.roleSent = true;
 					}
 
-					const text = decoder.decode(value, { stream: true });
-					const results = ResponsesSseProcessor.process(state, text);
+					send(StreamChunkMapper.chunk(state, delta, null));
+				});
+				keepalive.start();
 
-					for (const result of results) {
-						if (result.type === 'chunk') {
-							controller.enqueue(`data: ${JSON.stringify(result.data)}\n\n`);
-						} else if (result.type === 'done') {
-							controller.enqueue('data: [DONE]\n\n');
+				try {
+					while (!cancelled && !state.completed) {
+						const { done, value } = await reader.read();
+
+						if (cancelled || done) break;
+
+						const text = decoder.decode(value, { stream: true });
+						const results = ResponsesSseProcessor.process(state, text);
+
+						for (const result of results) {
+							if (result.type === 'chunk') {
+								send(result.data);
+							} else if (result.type === 'done') {
+								send('[DONE]');
+							}
 						}
 					}
-				}
 
-				reader.releaseLock();
-				StreamDiagnostics.logFinished(state, 'stream');
-				controller.close();
+					if (cancelled) return;
+
+					if (!state.completed) {
+						send(StreamChunkMapper.chunk(state, {}, 'length'));
+						send('[DONE]');
+					} else {
+						// The client already has [DONE]; drop whatever the upstream still sends.
+						void cancelReader();
+					}
+
+					StreamDiagnostics.logFinished(state, 'stream');
+					controller.close();
+				} catch (error) {
+					if (!cancelled) controller.error(error);
+				} finally {
+					keepalive.stop();
+					readerReleased = true;
+					reader.releaseLock();
+				}
+			},
+			async cancel(reason) {
+				cancelled = true;
+				keepalive?.stop();
+				await cancelReader(reason);
 			}
 		});
 
