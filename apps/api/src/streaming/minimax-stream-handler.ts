@@ -2,6 +2,9 @@ import { logger } from 'src/utils/logger';
 
 import { Requests } from '../database/requests';
 
+import { DEFAULT_STREAM_TIMING } from './openai-stream-handler';
+import { SseKeepalive } from './sse-keepalive';
+
 import type { RequestContext, StreamResult } from '../types/proxy';
 
 type MiniMaxStreamState = 'content' | 'thinking';
@@ -138,7 +141,13 @@ function parseMiniMaxDelta(
 }
 
 export class MiniMaxStreamHandler {
-	static createStreamResponse(response: Response, streamId: string, modelName: string, context: RequestContext): StreamResult {
+	static createStreamResponse(
+		response: Response,
+		streamId: string,
+		modelName: string,
+		context: RequestContext,
+		keepaliveIntervalMs = DEFAULT_STREAM_TIMING.keepaliveIntervalMs
+	): StreamResult {
 		const headers: Record<string, string> = {
 			'Content-Type': 'text/event-stream',
 			'Cache-Control': 'no-cache',
@@ -155,7 +164,7 @@ export class MiniMaxStreamHandler {
 		}
 
 		return {
-			stream: this.createStream({ reader, streamId, modelName, context }),
+			stream: this.createStream({ reader, streamId, modelName, context, keepaliveIntervalMs }),
 			headers
 		};
 	}
@@ -165,8 +174,9 @@ export class MiniMaxStreamHandler {
 		streamId: string;
 		modelName: string;
 		context: RequestContext;
+		keepaliveIntervalMs: number;
 	}): ReadableStream {
-		const { reader, streamId, modelName, context } = options;
+		const { reader, streamId, modelName, context, keepaliveIntervalMs } = options;
 		let cancelled = false;
 
 		return new ReadableStream({
@@ -192,11 +202,25 @@ export class MiniMaxStreamHandler {
 					try {
 						if (!cancelled) {
 							controller.enqueue(encoder.encode(chunk));
+							keepalive.touch();
 						}
 					} catch {
 						cancelled = true;
 					}
 				};
+
+				// Tool deltas are withheld until the finish reason, so keep Cursor's idle timer from firing meanwhile.
+				const keepalive = new SseKeepalive(keepaliveIntervalMs, () => {
+					if (!sentStart) {
+						safeEnqueue(buildChunk(streamId, modelName, { role: 'assistant' }));
+						sentStart = true;
+
+						return;
+					}
+
+					safeEnqueue(buildChunk(streamId, modelName, { content: '' }));
+				});
+				keepalive.start();
 
 				try {
 					while (true) {
@@ -313,7 +337,7 @@ export class MiniMaxStreamHandler {
 						}
 					}
 
-					const finalReason = finishReason === 'stop' && pendingToolCalls.length > 0 ? 'length' : (finishReason ?? 'length');
+					const finalReason = MiniMaxStreamHandler.finalReason(finishReason, sawDone, pendingToolCalls.length > 0);
 					safeEnqueue(buildChunk(streamId, modelName, {}, finalReason));
 
 					if (usage) {
@@ -340,6 +364,8 @@ export class MiniMaxStreamHandler {
 						}
 					}
 				} finally {
+					keepalive.stop();
+
 					if (!cancelled) {
 						try {
 							reader.cancel().catch(() => {});
@@ -364,5 +390,21 @@ export class MiniMaxStreamHandler {
 				return reader.cancel(reason).catch(() => {});
 			}
 		});
+	}
+
+	private static finalReason(
+		finishReason: 'stop' | 'length' | 'tool_calls' | null,
+		sawDone: boolean,
+		hasPendingToolCalls: boolean
+	): 'stop' | 'length' | 'tool_calls' {
+		if (hasPendingToolCalls) {
+			return finishReason === 'tool_calls' ? 'tool_calls' : 'length';
+		}
+
+		if (finishReason) {
+			return finishReason;
+		}
+
+		return sawDone ? 'stop' : 'length';
 	}
 }

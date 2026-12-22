@@ -9,8 +9,8 @@ vi.mock('src/database/provider-settings', () => ({
 	ProviderSettings: { get: () => ({ accessToken: 'fixture-token', accountId: 'fixture-account' }) }
 }));
 
-import { OpenAiClient } from 'src/proxy/openai-client';
 import { CompletionStreamingGateway } from 'src/orchestration/openai/streaming-gateway';
+import { OpenAiClient } from 'src/proxy/openai-client';
 
 function responseFor(events: object[]): Response {
 	const bytes = new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));
@@ -168,6 +168,105 @@ describe('OpenAiClient streamed responses', () => {
 		expect(output.match(/data: \[DONE\]/g)).toHaveLength(1);
 	});
 
+	it.each(['function_call', 'custom_tool_call'] as const)(
+		'marks a completed response with an unfinished %s incomplete',
+		async (type) => {
+			const output = await proxy([...toolEvents(type, '{"path":"open.txt"}'), { type: 'response.completed', response: {} }]);
+
+			expect(output).toContain('"finish_reason":"length"');
+			expect(output).not.toContain('"finish_reason":"tool_calls"');
+			expect(output).not.toContain('open.txt');
+			expect(output.match(/data: \[DONE\]/g)).toHaveLength(1);
+		}
+	);
+
+	it('emits keepalive chunks while tool arguments are withheld', async () => {
+		const encoder = new TextEncoder();
+		const args = '{"path":"slow.txt"}';
+		let upstreamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const upstream = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					upstreamController = controller;
+					for (const event of toolEvents('function_call', args)) {
+						controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+					}
+				}
+			})
+		);
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
+		const previousInterval = OpenAiClient.keepaliveIntervalMs;
+		OpenAiClient.keepaliveIntervalMs = 20;
+
+		try {
+			const result = await OpenAiClient.proxy({ model: 'gpt-test', messages: [], stream: true });
+			const outputPromise = result.response.text();
+
+			await new Promise((resolve) => setTimeout(resolve, 70));
+			for (const event of [
+				{
+					type: 'response.output_item.done',
+					output_index: 0,
+					item: { id: 'item_1', call_id: 'call_1', type: 'function_call', name: 'Write', arguments: args }
+				},
+				{ type: 'response.completed', response: {} }
+			]) {
+				upstreamController!.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+			}
+			upstreamController!.close();
+
+			const output = await outputPromise;
+			const keepalives = output.split('\n').filter((line) => line.includes('"content":""'));
+			expect(keepalives.length).toBeGreaterThanOrEqual(1);
+			expect(output.match(/"role":"assistant"/g)).toHaveLength(1);
+			expect(output).toContain('slow.txt');
+			expect(output).toContain('"finish_reason":"tool_calls"');
+		} finally {
+			OpenAiClient.keepaliveIntervalMs = previousInterval;
+		}
+	});
+
+	it('skips keepalives while output keeps flowing and clears the timer after completion', async () => {
+		const encoder = new TextEncoder();
+		const flush = () => new Promise((resolve) => setImmediate(resolve));
+		let upstreamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const upstream = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					upstreamController = controller;
+				}
+			})
+		);
+		const enqueue = (event: object) => upstreamController!.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
+		const previousInterval = OpenAiClient.keepaliveIntervalMs;
+		OpenAiClient.keepaliveIntervalMs = 20;
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+
+		try {
+			const result = await OpenAiClient.proxy({ model: 'gpt-test', messages: [], stream: true });
+			const outputPromise = result.response.text();
+
+			enqueue({ type: 'response.output_text.delta', delta: 'x' });
+			await flush();
+			for (let i = 0; i < 5; i++) {
+				await vi.advanceTimersByTimeAsync(15);
+				enqueue({ type: 'response.output_text.delta', delta: 'x' });
+				await flush();
+			}
+			enqueue({ type: 'response.completed', response: {} });
+			upstreamController!.close();
+
+			const output = await outputPromise;
+			expect(output).not.toContain('"content":""');
+			expect(output).toContain('"finish_reason":"stop"');
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+			OpenAiClient.keepaliveIntervalMs = previousInterval;
+		}
+	});
+
 	it('preserves interleaved function and custom tool arguments independently', async () => {
 		const output = await proxy([
 			{
@@ -301,19 +400,28 @@ describe('OpenAiClient streamed responses', () => {
 	it('closes the completed response while upstream cancellation is still pending', async () => {
 		let finishCancellation: (() => void) | undefined;
 		let signalCancellation: (() => void) | undefined;
-		const cancellationStarted = new Promise<void>((resolve) => { signalCancellation = resolve; });
-		const cancellation = new Promise<void>((resolve) => { finishCancellation = resolve; });
-		const upstream = new Response(new ReadableStream<Uint8Array>({
-			start(controller) {
-				controller.enqueue(new TextEncoder().encode(
-					'data: {"type":"response.output_text.delta","delta":"hello"}\n\ndata: {"type":"response.completed","response":{}}\n\n'
-				));
-			},
-			cancel() {
-				signalCancellation?.();
-				return cancellation;
-			}
-		}));
+		const cancellationStarted = new Promise<void>((resolve) => {
+			signalCancellation = resolve;
+		});
+		const cancellation = new Promise<void>((resolve) => {
+			finishCancellation = resolve;
+		});
+		const upstream = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(
+						new TextEncoder().encode(
+							'data: {"type":"response.output_text.delta","delta":"hello"}\n\ndata: {"type":"response.completed","response":{}}\n\n'
+						)
+					);
+				},
+				cancel() {
+					signalCancellation?.();
+
+					return cancellation;
+				}
+			})
+		);
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
 		const result = await OpenAiClient.proxy({ model: 'gpt-test', messages: [], stream: true });
 		const text = result.response.text();
@@ -363,15 +471,23 @@ describe('OpenAiClient streamed responses', () => {
 
 	it('allows downstream cancellation after upstream completion without cancelling a released reader', async () => {
 		let onUpstreamCancel: (() => void) | undefined;
-		const upstreamCancelled = new Promise<void>((resolve) => { onUpstreamCancel = resolve; });
-		const upstream = new Response(new ReadableStream<Uint8Array>({
-			start(controller) {
-				controller.enqueue(new TextEncoder().encode(
-					'data: {"type":"response.output_text.delta","delta":"hello"}\n\ndata: {"type":"response.completed","response":{}}\n\n'
-				));
-			},
-			cancel() { onUpstreamCancel?.(); }
-		}));
+		const upstreamCancelled = new Promise<void>((resolve) => {
+			onUpstreamCancel = resolve;
+		});
+		const upstream = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(
+						new TextEncoder().encode(
+							'data: {"type":"response.output_text.delta","delta":"hello"}\n\ndata: {"type":"response.completed","response":{}}\n\n'
+						)
+					);
+				},
+				cancel() {
+					onUpstreamCancel?.();
+				}
+			})
+		);
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
 		const result = await OpenAiClient.proxy({ model: 'gpt-test', messages: [], stream: true });
 		await upstreamCancelled;

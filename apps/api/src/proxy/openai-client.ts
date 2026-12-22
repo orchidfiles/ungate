@@ -3,11 +3,12 @@ import { logger } from 'src/utils/logger';
 import { config } from '../config';
 import { Settings } from '../database/app-settings';
 import { ProviderSettings } from '../database/provider-settings';
+import { DEFAULT_STREAM_TIMING } from '../streaming/openai-stream-handler';
+import { SseKeepalive } from '../streaming/sse-keepalive';
 
 import { ResponsesBodyBuilder } from './responses-input-normalizer/build-body';
 import { ResponsesModelResolver } from './responses-input-normalizer/resolve-model';
-import { ResponsesSseProcessor, StreamDiagnostics, StreamStateFactory } from './responses-stream-mapper';
-import { StreamChunkMapper } from './responses-stream-mapper/stream-openai-chunks';
+import { ResponsesSseProcessor, StreamChunkMapper, StreamDiagnostics, StreamStateFactory } from './responses-stream-mapper';
 
 import type { OpenAIChatRequest } from '../types/openai';
 import type { RequestContext } from '../types/proxy';
@@ -24,6 +25,8 @@ interface ProxyOpenAiResult {
 }
 
 export class OpenAiClient {
+	static keepaliveIntervalMs = DEFAULT_STREAM_TIMING.keepaliveIntervalMs;
+
 	static async proxy(body: OpenAIChatRequest): Promise<ProxyOpenAiResult> {
 		const startTime = Date.now();
 		const model = body.model;
@@ -187,8 +190,28 @@ export class OpenAiClient {
 			return readerCancel;
 		};
 
+		let keepalive: SseKeepalive | undefined;
+
 		const streamBody = new ReadableStream<Uint8Array>({
 			async start(controller) {
+				const send = (data: unknown) => {
+					controller.enqueue(encoder.encode(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`));
+					keepalive?.touch();
+				};
+
+				// Tool deltas are withheld until response.completed, so keep Cursor's idle timer from firing meanwhile.
+				keepalive = new SseKeepalive(OpenAiClient.keepaliveIntervalMs, () => {
+					const delta: Record<string, unknown> = { content: '' };
+
+					if (!state.roleSent) {
+						delta.role = 'assistant';
+						state.roleSent = true;
+					}
+
+					send(StreamChunkMapper.chunk(state, delta, null));
+				});
+				keepalive.start();
+
 				try {
 					while (!cancelled && !state.completed) {
 						const { done, value } = await reader.read();
@@ -200,31 +223,36 @@ export class OpenAiClient {
 
 						for (const result of results) {
 							if (result.type === 'chunk') {
-								controller.enqueue(encoder.encode(`data: ${JSON.stringify(result.data)}\n\n`));
+								send(result.data);
 							} else if (result.type === 'done') {
-								controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+								send('[DONE]');
 							}
 						}
 					}
 
 					if (cancelled) return;
+
 					if (!state.completed) {
-						controller.enqueue(encoder.encode(`data: ${JSON.stringify(StreamChunkMapper.chunk(state, {}, 'length'))}\n\n`));
-						controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+						send(StreamChunkMapper.chunk(state, {}, 'length'));
+						send('[DONE]');
 					} else {
+						// The client already has [DONE]; drop whatever the upstream still sends.
 						void cancelReader();
 					}
+
 					StreamDiagnostics.logFinished(state, 'stream');
 					controller.close();
 				} catch (error) {
 					if (!cancelled) controller.error(error);
 				} finally {
+					keepalive.stop();
 					readerReleased = true;
 					reader.releaseLock();
 				}
 			},
 			async cancel(reason) {
 				cancelled = true;
+				keepalive?.stop();
 				await cancelReader(reason);
 			}
 		});
