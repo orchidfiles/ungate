@@ -8,13 +8,11 @@ const BODY_LIMIT_BYTES = 256 * 1024 * 1024;
 import { getConfig } from './config';
 import { getDb } from './database/index';
 import { Settings } from './database/settings';
-import analyticsPlugin from './routes/analytics';
-import anthropicPlugin from './routes/anthropic';
-import authPlugin from './routes/auth';
-import healthPlugin from './routes/health';
-import modelsPlugin from './routes/models';
-import openaiPlugin from './routes/openai';
-import settingsPlugin from './routes/settings';
+import { MultiHostListener } from './multi-host-listener';
+import { ApiRoutes } from './routes/api-routes';
+
+/** Addresses that accept connections from `127.0.0.1`, where the dashboard and the extension connect. */
+const IPV4_LOOPBACK_HOSTS = new Set(['0.0.0.0', '::', '127.0.0.1']);
 
 export async function startServer(): Promise<void> {
 	globalThis.console.log('[startup] getDb...');
@@ -44,16 +42,16 @@ export async function startServer(): Promise<void> {
 	await app.register(cors, { origin: '*' });
 
 	globalThis.console.log('[startup] register plugins...');
-	await app.register(healthPlugin);
-	await app.register(authPlugin);
-	await app.register(anthropicPlugin);
-	await app.register(openaiPlugin);
-	await app.register(modelsPlugin);
-	await app.register(analyticsPlugin);
-	await app.register(settingsPlugin);
+	await ApiRoutes.register(app);
 
-	globalThis.console.log(`[startup] listen ${config.port}...`);
-	await app.listen({ port: config.port, host: '0.0.0.0' });
+	if (!config.hosts.some((host) => IPV4_LOOPBACK_HOSTS.has(host))) {
+		globalThis.console.warn(
+			'[startup] UNGATE_HOST has no 127.0.0.1, 0.0.0.0 or ::; the dashboard and the extension health check will not reach the API'
+		);
+	}
+
+	globalThis.console.log(`[startup] listen ${config.hosts.join(',')}:${config.port}...`);
+	await new MultiHostListener(app, config.hosts, config.port).listen();
 
 	// Always print port to stdout — extension parses this to detect the running port.
 	// Uses globalThis.console to bypass quiet mode.
