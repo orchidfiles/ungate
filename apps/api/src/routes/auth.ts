@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 import { logger } from 'src/utils/logger';
 
-import { AccountNotFoundError, LoginConflictError } from '../auth/account-login-sessions';
+import { AccountAuthError } from '../auth/account-auth-error';
 import { OAuth } from '../auth/oauth';
 import { OpenAIOAuthService } from '../auth/openai/openai-oauth-service';
 import { OpenAIOAuthUtils } from '../auth/openai/openai-oauth-utils';
@@ -27,37 +27,45 @@ interface SessionParams {
 	Params: { sessionId: string };
 }
 
-function fail(
-	reply: FastifyReply,
-	status: number,
-	code: AccountErrorCode,
-	error: string,
-	extra: Partial<AccountErrorResponse> = {}
-) {
-	const body: AccountErrorResponse = { error, code, ...extra };
-
-	return reply.code(status).send(body);
-}
-
 const services = { claude: OAuth, openai: OpenAIOAuthService } as const;
 
-async function startLogin(provider: SubscriptionProvider, input: unknown, reply: FastifyReply) {
-	const parsed = startSchema.safeParse(input ?? {});
-	if (!parsed.success) return fail(reply, 400, 'invalid_request', 'Invalid login request');
-	try {
-		const result = await services[provider].startLogin(parsed.data.accountId);
+class AccountRoutes {
+	static fail(
+		reply: FastifyReply,
+		status: number,
+		code: AccountErrorCode,
+		error: string,
+		extra: Partial<AccountErrorResponse> = {}
+	) {
+		const body: AccountErrorResponse = { error, code, ...extra };
 
-		return reply.send(result);
-	} catch (error) {
-		if (error instanceof AccountNotFoundError) return fail(reply, 404, 'account_not_found', 'Account not found');
-		if (error instanceof LoginConflictError) {
-			return fail(reply, 409, 'login_pending', 'Another login is already pending; cancel it first', {
-				pendingSessionId: error.pendingSessionId || undefined
-			});
+		return reply.code(status).send(body);
+	}
+
+	static async startLogin(provider: SubscriptionProvider, input: unknown, reply: FastifyReply) {
+		const parsed = startSchema.safeParse(input ?? {});
+
+		if (!parsed.success) {
+			return this.fail(reply, 400, 'invalid_request', 'Invalid login request');
 		}
-		logger.error(`Failed to start ${provider} login: ${error instanceof Error ? error.message : String(error)}`);
 
-		return fail(reply, 503, 'login_start_failed', 'Cannot start login; the OAuth callback port may be in use');
+		try {
+			const result = await services[provider].startLogin(parsed.data.accountId);
+
+			return reply.send(result);
+		} catch (error) {
+			if (error instanceof AccountAuthError && error.code === 'account_not_found') {
+				return this.fail(reply, 404, 'account_not_found', error.message);
+			}
+
+			if (error instanceof AccountAuthError && error.code === 'login_pending') {
+				return this.fail(reply, 409, 'login_pending', error.message, { pendingSessionId: error.pendingSessionId });
+			}
+
+			logger.error(`Failed to start ${provider} login:`, error);
+
+			return this.fail(reply, 503, 'login_start_failed', 'Cannot start login; the OAuth callback port may be in use');
+		}
 	}
 }
 
@@ -66,49 +74,84 @@ const plugin: FastifyPluginCallback = (app) => {
 		const service = services[provider];
 		const base = `/auth/${provider}`;
 
-		app.post(`${base}/start`, (request, reply) => startLogin(provider, request.body, reply));
+		app.post(`${base}/start`, (request, reply) => AccountRoutes.startLogin(provider, request.body, reply));
 
 		app.get(`${base}/accounts`, (_request, reply) => reply.send(OAuthAccounts.view(provider)));
 
 		app.patch<IdParams>(`${base}/accounts/:id`, (request, reply) => {
 			const parsed = renameSchema.safeParse(request.body);
-			if (!parsed.success) return fail(reply, 400, 'invalid_request', 'Label must contain 1–100 characters');
-			if (!OAuthAccounts.rename(provider, request.params.id, parsed.data.label))
-				return fail(reply, 404, 'account_not_found', 'Account not found');
+
+			if (!parsed.success) {
+				return AccountRoutes.fail(reply, 400, 'invalid_request', 'Label must contain 1–100 characters');
+			}
+
+			if (!OAuthAccounts.rename(provider, request.params.id, parsed.data.label)) {
+				return AccountRoutes.fail(reply, 404, 'account_not_found', 'Account not found');
+			}
 
 			return reply.send(OAuthAccounts.view(provider));
 		});
 
 		app.post<IdParams>(`${base}/accounts/:id/select`, (request, reply) => {
 			const parsed = selectSchema.safeParse(request.body ?? {});
-			if (!parsed.success) return fail(reply, 400, 'invalid_request', 'Invalid revision');
-			const account = OAuthAccounts.get(request.params.id, provider);
-			if (!account) return fail(reply, 404, 'account_not_found', 'Account not found');
-			if (!OAuthAccounts.isEligible(account)) {
-				return fail(
-					reply,
-					409,
-					'account_unavailable',
-					account.needsLogin ? 'Account needs to be reconnected' : 'Account is cooling down'
-				);
+
+			if (!parsed.success) {
+				return AccountRoutes.fail(reply, 400, 'invalid_request', 'Invalid revision');
 			}
-			if (!OAuthAccounts.select(provider, account.id, parsed.data.revision))
-				return fail(reply, 409, 'revision_conflict', 'Account selection changed; reload and try again');
+
+			const account = OAuthAccounts.get(request.params.id, provider);
+
+			if (!account) {
+				return AccountRoutes.fail(reply, 404, 'account_not_found', 'Account not found');
+			}
+
+			if (account.needsLogin) {
+				return AccountRoutes.fail(reply, 409, 'account_unavailable', 'Account needs to be reconnected');
+			}
+
+			if (!OAuthAccounts.isEligible(account)) {
+				return AccountRoutes.fail(reply, 409, 'account_unavailable', 'Account is cooling down');
+			}
+
+			if (!OAuthAccounts.select(provider, account.id, parsed.data.revision)) {
+				return AccountRoutes.fail(reply, 409, 'revision_conflict', 'Account selection changed; reload and try again');
+			}
+
+			return reply.send(OAuthAccounts.view(provider));
+		});
+
+		app.post<IdParams>(`${base}/accounts/:id/clear-cooldown`, (request, reply) => {
+			const account = OAuthAccounts.get(request.params.id, provider);
+
+			if (!account) {
+				return AccountRoutes.fail(reply, 404, 'account_not_found', 'Account not found');
+			}
+
+			if (OAuthAccounts.clearCooldown(account.id, provider)) {
+				logger.log(`[accounts] ${provider} account ${account.id} cooldown cleared manually`);
+			}
 
 			return reply.send(OAuthAccounts.view(provider));
 		});
 
 		app.delete<IdParams>(`${base}/accounts/:id`, (request, reply) => {
-			if (!OAuthAccounts.remove(provider, request.params.id)) return fail(reply, 404, 'account_not_found', 'Account not found');
+			if (!OAuthAccounts.remove(provider, request.params.id)) {
+				return AccountRoutes.fail(reply, 404, 'account_not_found', 'Account not found');
+			}
 
 			return reply.send(OAuthAccounts.view(provider));
 		});
 
 		app.patch(`${base}/policy`, (request, reply) => {
 			const parsed = policySchema.safeParse(request.body);
-			if (!parsed.success) return fail(reply, 400, 'invalid_request', 'Invalid policy');
-			if (!OAuthAccounts.setAutoSwitch(provider, parsed.data.autoSwitch, parsed.data.revision))
-				return fail(reply, 409, 'revision_conflict', 'Account policy changed; reload and try again');
+
+			if (!parsed.success) {
+				return AccountRoutes.fail(reply, 400, 'invalid_request', 'Invalid policy');
+			}
+
+			if (!OAuthAccounts.setAutoSwitch(provider, parsed.data.autoSwitch, parsed.data.revision)) {
+				return AccountRoutes.fail(reply, 409, 'revision_conflict', 'Account policy changed; reload and try again');
+			}
 
 			return reply.send(OAuthAccounts.view(provider));
 		});
@@ -116,20 +159,32 @@ const plugin: FastifyPluginCallback = (app) => {
 		app.get<SessionParams>(`${base}/sessions/:sessionId`, (request, reply) => {
 			const session = service.getSession(request.params.sessionId);
 
-			return session ? reply.send(session) : fail(reply, 404, 'session_not_found', 'Session not found');
+			if (!session) {
+				return AccountRoutes.fail(reply, 404, 'session_not_found', 'Session not found');
+			}
+
+			return reply.send(session);
 		});
 
 		app.post<SessionParams>(`${base}/sessions/:sessionId/cancel`, async (request, reply) => {
 			const cancelled = await service.cancelLogin(request.params.sessionId);
 			const session = service.getSession(request.params.sessionId);
 
-			return cancelled && session ? reply.send(session) : fail(reply, 404, 'session_not_found', 'Session not found');
+			if (!cancelled || !session) {
+				return AccountRoutes.fail(reply, 404, 'session_not_found', 'Session not found');
+			}
+
+			return reply.send(session);
 		});
 	}
 
 	app.post('/auth/claude/complete', async (request, reply) => {
 		const parsed = completeSchema.safeParse(request.body);
-		if (!parsed.success) return reply.code(400).send({ ok: false, error: 'Missing code or sessionId' });
+
+		if (!parsed.success) {
+			return reply.code(400).send({ ok: false, error: 'Missing code or sessionId' });
+		}
+
 		const result = await OAuth.completeLogin(parsed.data.code, parsed.data.sessionId);
 
 		return reply.send(result);
@@ -190,15 +245,17 @@ const plugin: FastifyPluginCallback = (app) => {
 	});
 
 	// Legacy GET form used by the current dashboard; same semantics as POST /auth/openai/start.
-	app.get('/auth/openai/start', (request, reply) => startLogin('openai', request.query, reply));
+	app.get('/auth/openai/start', (request, reply) => AccountRoutes.startLogin('openai', request.query, reply));
 
 	app.get('/auth/openai/callback', async (request, reply) => {
 		const { code, state: sessionId } = request.query as { code?: string; state?: string };
+
 		if (!code || !sessionId) {
 			return reply
 				.type('text/html')
 				.send('<html><body><h1>Missing code or session</h1><p>Please close this window and try again.</p></body></html>');
 		}
+
 		const result = await OpenAIOAuthService.completeLogin(code, sessionId);
 
 		return reply.type('text/html').send(OpenAIOAuthUtils.callbackPage(result.ok, result.error));

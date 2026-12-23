@@ -8,7 +8,11 @@ export class OpenAIProvider implements AIProvider {
 	async getAuthHeader(): Promise<string | null> {
 		const token = await OpenAIOAuthService.getValidToken();
 
-		return token ? `Bearer ${token.accessToken}` : null;
+		if (!token) {
+			return null;
+		}
+
+		return `Bearer ${token.accessToken}`;
 	}
 
 	isAuthenticated(): boolean {

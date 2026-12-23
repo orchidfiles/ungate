@@ -49,7 +49,11 @@ function getProviderModelsCount(models: ModelMappingConfig[]): (provider: ModelM
 }
 
 function toAuthState(authorized: boolean): ProviderAuthState {
-	return authorized ? ProviderAuthState.Authorized : ProviderAuthState.NotAuthorized;
+	if (authorized) {
+		return ProviderAuthState.Authorized;
+	}
+
+	return ProviderAuthState.NotAuthorized;
 }
 
 let refreshSeq = 0;

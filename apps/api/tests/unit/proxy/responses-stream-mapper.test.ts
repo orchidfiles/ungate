@@ -231,6 +231,16 @@ describe('responses-stream-mapper replay', () => {
 		expect(out[0].data).toEqual({ error: { message: 'slow', type: 'rate_limit_exceeded', code: 'rate_limit_exceeded' } });
 	});
 
+	it('response.incomplete caused by the content filter finishes with content_filter', () => {
+		const got = collectChunks([
+			{ type: 'response.output_text.delta', delta: 'cut' },
+			{ type: 'response.incomplete', response: { incomplete_details: { reason: 'content_filter' } } }
+		]);
+
+		expect(got.finishReason).toBe('content_filter');
+		expect(got.doneCount).toBe(1);
+	});
+
 	it('response.incomplete finishes with length (not stop) and keeps usage', () => {
 		const got = collectChunks([
 			{ type: 'response.output_text.delta', delta: 'cut' },

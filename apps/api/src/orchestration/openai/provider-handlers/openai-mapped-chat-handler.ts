@@ -1,7 +1,6 @@
 import { CompletionRequestTelemetry } from 'src/metrics';
 import { CompletionErrorMapper, CompletionModelRouting, CompletionStreamingGateway } from 'src/orchestration/openai';
 import { proxyOpenAIRequest } from 'src/proxy/proxy-client';
-import { clientAbortSignal } from 'src/utils/request-abort';
 
 import type { ModelMappingConfig } from '@ungate/shared';
 import type { FastifyReply } from 'fastify';
@@ -14,7 +13,8 @@ export class OpenAiMappedChatHandler {
 		reply: FastifyReply
 	): Promise<FastifyReply> {
 		const upstreamBody = CompletionModelRouting.buildOpenAiUpstreamBody(openaiBody, resolvedModel);
-		const { response, context } = await proxyOpenAIRequest(upstreamBody, 'openai', clientAbortSignal(reply));
+		const signal = CompletionStreamingGateway.clientAbortSignal(reply);
+		const { response, context } = await proxyOpenAIRequest(upstreamBody, 'openai', signal);
 
 		if (!response.ok) {
 			const error = await CompletionErrorMapper.openAiUpstreamErrorPayload(response);
@@ -40,7 +40,7 @@ export class OpenAiMappedChatHandler {
 			const latencyMs = Date.now() - context.startTime;
 
 			// The Codex stream records its own terminal outcome (success/failure) when it ends.
-			if (!context.telemetryDeferred)
+			if (!context.telemetryDeferred) {
 				CompletionRequestTelemetry.record({
 					model: context.model,
 					source: context.source,
@@ -49,6 +49,7 @@ export class OpenAiMappedChatHandler {
 					stream: true,
 					latencyMs
 				});
+			}
 
 			return CompletionStreamingGateway.sendOpenAiPassthroughStream(reply, response);
 		}

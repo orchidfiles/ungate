@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto';
 
 import { OAuthAccounts, type LoginAccountSnapshot } from '../database/oauth-accounts';
 
+import { AccountAuthError } from './account-auth-error';
+
 import type { AccountLoginSession, SubscriptionProvider } from '@ungate/shared';
 
 export interface LoginSessionRecord {
@@ -15,15 +17,6 @@ export interface LoginSessionRecord {
 /** Claude's manual CODE#STATE copy needs more time than OpenAI's automatic callback (10 min listener). */
 const SESSION_TTL_MS: Record<SubscriptionProvider, number> = { claude: 15 * 60_000, openai: 10 * 60_000 };
 
-export class AccountNotFoundError extends Error {}
-
-/** Thrown when another login for the same provider is still pending (OpenAI owns one callback listener). */
-export class LoginConflictError extends Error {
-	constructor(readonly pendingSessionId: string) {
-		super('Another login is already pending; cancel it first');
-	}
-}
-
 /** In-memory, time-bounded OAuth capability store. Status DTOs contain no PKCE material. */
 export class AccountLoginSessions {
 	private static sessions = new Map<string, LoginSessionRecord>();
@@ -35,21 +28,24 @@ export class AccountLoginSessions {
 	static create(provider: SubscriptionProvider, verifier: string, reconnectId?: string): LoginSessionRecord {
 		this.prune();
 		const snapshot = OAuthAccounts.list(provider);
-		if (reconnectId && !snapshot.some((row) => row.id === reconnectId)) throw new AccountNotFoundError('Account not found');
+
+		if (reconnectId && !snapshot.some((row) => row.id === reconnectId)) {
+			throw new AccountAuthError('account_not_found', 'Account not found');
+		}
+
 		const sessionId = randomBytes(32).toString('base64url');
-		const record: LoginSessionRecord = {
-			result: {
-				sessionId,
-				provider,
-				status: 'pending',
-				expiresAt: Date.now() + SESSION_TTL_MS[provider],
-				...(reconnectId && { reconnectAccountId: reconnectId })
-			},
-			verifier,
-			snapshot,
-			reconnectId,
-			exchanging: false
+		const result: AccountLoginSession = {
+			sessionId,
+			provider,
+			status: 'pending',
+			expiresAt: Date.now() + SESSION_TTL_MS[provider]
 		};
+
+		if (reconnectId) {
+			result.reconnectAccountId = reconnectId;
+		}
+
+		const record: LoginSessionRecord = { result, verifier, snapshot, reconnectId, exchanging: false };
 		this.sessions.set(sessionId, record);
 
 		return record;
@@ -59,13 +55,23 @@ export class AccountLoginSessions {
 		this.prune();
 		const session = this.sessions.get(id);
 
-		return session?.result.provider === provider ? session : undefined;
+		if (session?.result.provider !== provider) {
+			return undefined;
+		}
+
+		return session;
 	}
 
 	static status(id: string, provider: SubscriptionProvider): AccountLoginSession | undefined {
 		const session = this.get(id, provider);
 
-		return session ? { ...session.result } : undefined;
+		if (!session) {
+			return undefined;
+		}
+
+		const status: AccountLoginSession = { ...session.result };
+
+		return status;
 	}
 
 	static hasPending(provider: SubscriptionProvider): boolean {
@@ -87,7 +93,11 @@ export class AccountLoginSessions {
 
 	static claim(id: string, provider: SubscriptionProvider): LoginSessionRecord | undefined {
 		const session = this.get(id, provider);
-		if (session?.result.status !== 'pending' || session.exchanging) return undefined;
+
+		if (session?.result.status !== 'pending' || session.exchanging) {
+			return undefined;
+		}
+
 		session.exchanging = true;
 
 		return session;
@@ -100,15 +110,27 @@ export class AccountLoginSessions {
 	}
 
 	static finish(record: LoginSessionRecord, accountId?: string, error?: string): void {
-		if (!this.pending(record)) return;
-		record.result = { ...record.result, status: error ? 'failed' : 'succeeded', accountId, error };
+		if (!this.pending(record)) {
+			return;
+		}
+
+		record.result = { ...record.result, status: 'succeeded', accountId, error };
+
+		if (error) {
+			record.result.status = 'failed';
+		}
+
 		record.verifier = '';
 		record.snapshot = [];
 	}
 
 	static cancel(id: string, provider: SubscriptionProvider): boolean {
 		const record = this.get(id, provider);
-		if (!record) return false;
+
+		if (!record) {
+			return false;
+		}
+
 		if (record.result.status === 'pending') {
 			record.result.status = 'cancelled';
 			record.verifier = '';
@@ -120,6 +142,7 @@ export class AccountLoginSessions {
 
 	private static prune(): void {
 		const now = Date.now();
+
 		for (const [id, record] of this.sessions) {
 			if (now >= record.result.expiresAt && record.result.status === 'pending') {
 				record.result.status = 'failed';
@@ -127,7 +150,10 @@ export class AccountLoginSessions {
 				record.verifier = '';
 				record.snapshot = [];
 			}
-			if (now >= record.result.expiresAt + 30 * 60_000) this.sessions.delete(id);
+
+			if (now >= record.result.expiresAt + 30 * 60_000) {
+				this.sessions.delete(id);
+			}
 		}
 	}
 }

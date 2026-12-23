@@ -4,10 +4,10 @@ import IconLoader from 'virtual:icons/lucide/loader-circle';
 
 import { getSettingsUiStore } from '../settings/settings-ui-store.svelte';
 
-import { getAccountStore } from './account-store.svelte';
+import { accountStores } from './account-store.svelte';
 import AccountManager from './AccountManager.svelte';
 
-const store = getAccountStore('openai');
+const store = accountStores.openai;
 const uiStore = getSettingsUiStore();
 
 // Keep the provider tab indicator in sync with polled account state (automatic switches, other windows).
@@ -46,7 +46,11 @@ $effect(() => {
 						class="btn btn-sm preset-outlined-surface-700 hover:preset-filled-surface-500"
 						type="button"
 						onclick={() => void store.cancelLogin()}>
-						{store.login.resumed ? 'Cancel that login' : 'Cancel'}
+						{#if store.login.resumed}
+							Cancel that login
+						{:else}
+							Cancel
+						{/if}
 					</button>
 				</div>
 			</div>

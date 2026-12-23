@@ -48,7 +48,7 @@ The proxy sits between Cursor (which calls from `api2.cursor.sh`) and three upst
 
 | Asset | Where | Notes |
 |---|---|---|
-| OAuth access and refresh tokens | `~/.ungate/data.db`, table `provider_settings` | Refresh tokens are long-lived. Compromising the SQLite file is equivalent to owning the subscription. |
+| OAuth access and refresh tokens | `~/.ungate/data.db`, table `oauth_accounts` | One row per saved account. Refresh tokens are long-lived. Compromising the SQLite file is equivalent to owning the subscription. |
 | Proxy API key | `~/.ungate/data.db`, table `app_settings.apiKey` | Anyone with the tunnel URL **and** this key can send requests through your proxy and incur provider usage. |
 | Tunnel URL | `~/.ungate/` runtime state and the tunnel provider's subdomain | Treat as a secret. Restarting a quick tunnel invalidates the old URL; a ngrok dev domain stays the same until the account changes it. |
 | ngrok authtoken | VS Code Secret Storage (`ungate.ngrokAuthToken`) | Grants control of the account's tunnel. Never written to the database or sent to the webview, which only learns whether one is saved. |

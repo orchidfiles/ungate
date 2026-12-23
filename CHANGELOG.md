@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.7.18 - 2026-12-22
+
+- Keep the quick tunnel running when Cursor's extension host crashes, so the `trycloudflare.com` URL stays the same and the Base URL in Cursor does not need updating
+- Retry a quick tunnel that fails to start or exits on its own: after 5s, 15s, 30s, 60s, then every 2 minutes; wait 2 minutes after a Cloudflare 429
+- Write cloudflared logs to `~/.ungate/cloudflared.log`
+- Stop a tunnel left behind by a crashed window from any Cursor window, and kill a recorded cloudflared that no longer answers
+- Fix Claude tool calls that Cursor rejected with "expected boolean, received string": quoted booleans, numbers and JSON values are converted to the types in the tool schema, so agents can request approval for blocked commands
+- Install ngrok and the SQLite CLI on systems without `unzip` (NixOS, minimal containers); corrupted or truncated archives are rejected
+- Require Cursor 3.7 or newer
+
 ## 1.7.17 - 2026-11-27
 
 - Enable Claude automatic prompt caching so long chats reuse the cached prefix instead of billing the full prompt every turn

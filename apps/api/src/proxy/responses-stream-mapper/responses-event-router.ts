@@ -4,7 +4,7 @@ import { AssistantTextExtractor } from './stream-assistant-text';
 import { StreamDiagnostics } from './stream-diagnostics';
 import { StreamChunkMapper } from './stream-openai-chunks';
 
-import type { StreamProcessResult, StreamState } from './stream-state';
+import type { StreamFailurePayload, StreamProcessResult, StreamState } from './stream-state';
 
 export class ResponsesEventRouter {
 	static route(state: StreamState, payload: Record<string, unknown>, results: StreamProcessResult[]): void {
@@ -24,11 +24,11 @@ export class ResponsesEventRouter {
 			return;
 		}
 
-		if (this.handleOutputItemAddedEvent(state, payload, kind, results)) {
+		if (this.handleOutputItemAddedEvent(state, payload, kind)) {
 			return;
 		}
 
-		if (this.handleArgumentsDeltaEvent(state, payload, kind, results)) {
+		if (this.handleArgumentsDeltaEvent(state, payload, kind)) {
 			return;
 		}
 
@@ -65,10 +65,15 @@ export class ResponsesEventRouter {
 		if (kind === 'response.incomplete') {
 			const resp = this.record(payload.response);
 			const reason = this.record(resp?.incomplete_details)?.reason;
-			const finish = reason === 'content_filter' ? 'content_filter' : 'length';
+			let finish = 'length';
+
+			if (reason === 'content_filter') {
+				finish = 'content_filter';
+			}
+
 			state.terminal = 'incomplete';
 			state.usage = StreamDiagnostics.mapUsage(resp?.usage as Record<string, number> | undefined);
-			logger.warn(`[Codex] response.incomplete reason=${typeof reason === 'string' ? reason : 'unknown'}`);
+			logger.warn(`[Codex] response.incomplete reason=${this.firstString(reason) ?? 'unknown'}`);
 			results.push({ type: 'chunk', data: StreamChunkMapper.chunk(state, {}, finish, state.usage) });
 			results.push({ type: 'done' });
 
@@ -79,28 +84,36 @@ export class ResponsesEventRouter {
 			return false;
 		}
 
-		const upstream =
-			kind === 'response.failed'
-				? this.record(this.record(payload.response)?.error)
-				: (this.record(payload.error) ?? this.withoutType(payload));
+		let upstream = this.record(this.record(payload.response)?.error);
+
+		if (kind === 'error') {
+			upstream = this.record(payload.error) ?? this.withoutType(payload);
+		}
+
 		const code = this.firstString(upstream?.code, upstream?.type);
-		const type = this.firstString(upstream?.type, upstream?.code) ?? 'api_error';
-		const message = this.firstString(upstream?.message) ?? `ChatGPT stream failed (${kind})`;
+		const failure: StreamFailurePayload = {
+			message: this.firstString(upstream?.message) ?? `ChatGPT stream failed (${kind})`,
+			type: this.firstString(upstream?.type, upstream?.code) ?? 'api_error'
+		};
+
+		if (code) {
+			failure.code = code;
+		}
 
 		state.terminal = 'failed';
-		state.failure = code ? { message, type, code, upstream } : { message, type, upstream };
-		logger.warn(`[Codex] ${kind} type=${type}${code ? ` code=${code}` : ''}`);
-		results.push({
-			type: 'error',
-			data: { error: code ? { message, type, code } : { message, type } },
-			upstreamError: upstream
-		});
+		state.failure = { ...failure, upstream };
+		logger.warn(`[Codex] ${kind} type=${failure.type} code=${code ?? 'none'}`);
+		results.push({ type: 'error', data: { error: failure }, upstreamError: upstream });
 
 		return true;
 	}
 
 	private static record(value: unknown): Record<string, unknown> | undefined {
-		return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+		if (!value || typeof value !== 'object' || Array.isArray(value)) {
+			return undefined;
+		}
+
+		return value as Record<string, unknown>;
 	}
 
 	private static withoutType(payload: Record<string, unknown>): Record<string, unknown> {
@@ -133,8 +146,7 @@ export class ResponsesEventRouter {
 	private static handleOutputItemAddedEvent(
 		state: StreamState,
 		payload: Record<string, unknown>,
-		kind: string | undefined,
-		results: StreamProcessResult[]
+		kind: string | undefined
 	): boolean {
 		if (kind !== 'response.output_item.added') {
 			return false;
@@ -175,7 +187,7 @@ export class ResponsesEventRouter {
 					]
 				};
 
-				this.pushAssistantChunk(state, results, delta);
+				this.pushToolDelta(state, delta);
 			}
 		}
 
@@ -185,8 +197,7 @@ export class ResponsesEventRouter {
 	private static handleArgumentsDeltaEvent(
 		state: StreamState,
 		payload: Record<string, unknown>,
-		kind: string | undefined,
-		results: StreamProcessResult[]
+		kind: string | undefined
 	): boolean {
 		if (kind !== 'response.function_call_arguments.delta' && kind !== 'response.custom_tool_call_input.delta') {
 			return false;
@@ -224,7 +235,7 @@ export class ResponsesEventRouter {
 			tool_calls: [{ index: pending.openAiIndex, function: { arguments: deltaStr } }]
 		};
 
-		this.pushAssistantChunk(state, results, argDelta);
+		this.pushToolDelta(state, argDelta);
 
 		return true;
 	}
@@ -307,18 +318,13 @@ export class ResponsesEventRouter {
 		}
 
 		if (item.type === 'function_call' || item.type === 'custom_tool_call') {
-			this.handleDoneToolCall(state, payload, item, results);
+			this.handleDoneToolCall(state, payload, item);
 		}
 
 		return true;
 	}
 
-	private static handleDoneToolCall(
-		state: StreamState,
-		payload: Record<string, unknown>,
-		item: Record<string, unknown>,
-		results: StreamProcessResult[]
-	): void {
+	private static handleDoneToolCall(state: StreamState, payload: Record<string, unknown>, item: Record<string, unknown>): void {
 		const outputIndex = StreamChunkMapper.outputIndex(payload) ?? state.toolCallIndex;
 		const pending = state.pendingFunctionCalls.get(outputIndex);
 		const callId =
@@ -348,7 +354,7 @@ export class ResponsesEventRouter {
 					]
 				};
 
-				this.pushAssistantChunk(state, results, fcDelta);
+				this.pushToolDelta(state, fcDelta);
 				state.toolCallIndex = Math.max(state.toolCallIndex, openIdx + 1);
 			} else {
 				state.toolCallIndex = Math.max(state.toolCallIndex, openIdx + 1);
@@ -357,14 +363,14 @@ export class ResponsesEventRouter {
 					const delta: Record<string, unknown> = {
 						tool_calls: [{ index: openIdx, function: { arguments: argsStr } }]
 					};
-					results.push({ type: 'chunk', data: StreamChunkMapper.chunk(state, delta, null) });
+					this.pushToolDelta(state, delta);
 				}
 			}
 
 			return;
 		}
 
-		StreamChunkMapper.emitToolCalls(state, item, results);
+		StreamChunkMapper.emitToolCalls(state, item, state.pendingToolDeltas);
 	}
 
 	private static handleCompletedEvent(
@@ -389,10 +395,15 @@ export class ResponsesEventRouter {
 		}
 
 		const usage = resp?.usage as Record<string, number> | undefined;
-		let finish: 'tool_calls' | 'stop' = 'stop';
+		let finish: 'tool_calls' | 'stop' | 'length' = 'stop';
 
-		if (state.toolCallsSeen) {
+		if (state.pendingFunctionCalls.size > 0) {
+			finish = 'length';
+		} else if (state.toolCallsSeen) {
 			finish = 'tool_calls';
+			for (const delta of state.pendingToolDeltas) {
+				this.pushAssistantChunk(state, results, delta);
+			}
 		}
 
 		const mappedUsage = StreamDiagnostics.mapUsage(usage);
@@ -431,5 +442,9 @@ export class ResponsesEventRouter {
 		}
 
 		results.push({ type: 'chunk', data: StreamChunkMapper.chunk(state, delta, null) });
+	}
+
+	private static pushToolDelta(state: StreamState, delta: Record<string, unknown>): void {
+		state.pendingToolDeltas.push(delta);
 	}
 }

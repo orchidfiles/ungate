@@ -3,6 +3,7 @@ import { logger } from 'src/utils/logger';
 import { OAuthAccounts } from '../database/oauth-accounts';
 
 import { AccountFallback, type InspectedAttempt } from './account-fallback';
+import { ResponsesSseProcessor } from './responses-stream-mapper';
 import { UsageLimitClassifier } from './usage-limit-classifier';
 
 import type { SubscriptionProvider } from '@ungate/shared';
@@ -44,76 +45,6 @@ const ANTHROPIC_PREAMBLE = new Set(['message_start', 'ping']);
 const CODEX_PREAMBLE = new Set(['response.created', 'response.in_progress', 'response.queued', 'response.content_part.added']);
 const CODEX_TOOL_ITEMS = new Set(['function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call']);
 
-function record(value: unknown): Record<string, unknown> | undefined {
-	return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
-function decideAnthropic(event: Record<string, unknown>): Decision {
-	const type = event.type;
-	if (type === 'error') return { kind: 'error', error: record(event.error) };
-	if (typeof type !== 'string' || ANTHROPIC_PREAMBLE.has(type)) return CONTINUE;
-	// An empty text/thinking block start is not output yet; a tool_use start is.
-	if (type === 'content_block_start') {
-		const blockType = record(event.content_block)?.type;
-
-		return blockType === 'text' || blockType === 'thinking' || blockType === 'redacted_thinking'
-			? CONTINUE
-			: { kind: 'commit', why: `content_block_start:${String(blockType)}` };
-	}
-
-	return { kind: 'commit', why: type };
-}
-
-function decideCodex(event: Record<string, unknown>): Decision {
-	const type = event.type;
-	if (type === 'error') return { kind: 'error', error: record(event.error) ?? event };
-	if (type === 'response.failed') return { kind: 'error', error: record(record(event.response)?.error) };
-	if (typeof type !== 'string' || CODEX_PREAMBLE.has(type)) return CONTINUE;
-	if (type === 'response.output_item.added') {
-		const itemType = record(event.item)?.type;
-
-		return typeof itemType === 'string' && CODEX_TOOL_ITEMS.has(itemType)
-			? { kind: 'commit', why: `output_item:${itemType}` }
-			: CONTINUE;
-	}
-
-	return { kind: 'commit', why: type };
-}
-
-/** Incremental SSE event splitter: yields the parsed JSON `data:` payload of each complete event. */
-class SseEventParser {
-	private buffer = '';
-	private readonly decoder = new TextDecoder();
-
-	push(chunk: Uint8Array): Record<string, unknown>[] {
-		this.buffer += this.decoder.decode(chunk, { stream: true }).replace(/\r\n/g, '\n');
-		const parts = this.buffer.split('\n\n');
-		this.buffer = parts.pop() ?? '';
-		const events: Record<string, unknown>[] = [];
-
-		for (const part of parts) {
-			const data = part
-				.split('\n')
-				.filter((line) => line.startsWith('data:'))
-				.map((line) => line.slice(5).replace(/^ /, ''))
-				.join('\n');
-			if (!data || data === '[DONE]') continue;
-			try {
-				const parsed = record(JSON.parse(data));
-				if (parsed) events.push(parsed);
-			} catch {
-				// Malformed data line: not decisive.
-			}
-		}
-
-		return events;
-	}
-}
-
-function isEventStream(response: Response): boolean {
-	return (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
-}
-
 export class SsePrecommitGate {
 	/** `inspect` hook for `AccountFallback.run`: HTTP-level classification first, then the SSE gate. */
 	static inspector(
@@ -129,16 +60,17 @@ export class SsePrecommitGate {
 		options: SseGateOptions = {}
 	): Promise<InspectedAttempt> {
 		const http = await AccountFallback.inspectHttp(provider, response);
-		if (http.limit || http.response !== response || response.status !== 200 || !response.body || !isEventStream(response)) {
+
+		if (http.limit || http.response !== response || response.status !== 200 || !response.body || !this.isEventStream(response)) {
 			return http;
 		}
 
 		const maxBytes = options.maxBytes ?? SSE_GATE_MAX_BYTES;
 		const maxMs = options.maxMs ?? SSE_GATE_MAX_MS;
 		const now = options.now ?? Date.now;
-		const decide = provider === 'openai' ? decideCodex : decideAnthropic;
 		const reader = response.body.getReader();
-		const parser = new SseEventParser();
+		const decoder = new TextDecoder();
+		let text = '';
 		const buffered: Uint8Array[] = [];
 		const deadline = now() + maxMs;
 		let size = 0;
@@ -146,66 +78,99 @@ export class SsePrecommitGate {
 		let ended = false;
 		let why = 'bound';
 
-		const abort = () => {
-			void reader.cancel(options.signal?.reason).catch(() => undefined);
-		};
-		options.signal?.addEventListener('abort', abort, { once: true });
+		const listenerCleanup = new AbortController();
+		options.signal?.addEventListener(
+			'abort',
+			() => {
+				void reader.cancel(options.signal?.reason).catch(() => undefined);
+			},
+			{ once: true, signal: listenerCleanup.signal }
+		);
 
 		try {
 			inspect: while (size < maxBytes) {
 				options.signal?.throwIfAborted();
 				const remaining = deadline - now();
+
 				if (remaining <= 0) {
 					why = 'time_bound';
 					break;
 				}
+
 				pending ??= reader.read();
 				const result = await this.raceTimeout(pending, remaining);
+
 				if (result === 'timeout') {
 					why = 'time_bound';
 					break;
 				}
+
 				pending = undefined;
 				options.signal?.throwIfAborted();
+
 				if (result.done) {
 					ended = true;
 					why = 'eof';
 					break;
 				}
+
 				buffered.push(result.value);
 				size += result.value.byteLength;
 
-				for (const event of parser.push(result.value)) {
-					const decision = decide(event);
-					if (decision.kind === 'continue') continue;
+				text += decoder.decode(result.value, { stream: true }).replaceAll('\r\n', '\n');
+				const parts = text.split('\n\n');
+				text = parts.pop() ?? '';
+
+				for (const payload of parts.flatMap((part) => ResponsesSseProcessor.parsePart(part))) {
+					const event = UsageLimitClassifier.record(payload);
+
+					if (!event) {
+						continue;
+					}
+
+					const decision = this.decide(provider, event);
+
+					if (decision.kind === 'continue') {
+						continue;
+					}
+
 					if (decision.kind === 'commit') {
 						why = decision.why;
 						break inspect;
 					}
 
 					const limit = UsageLimitClassifier.classifyStreamError(provider, response.headers, decision.error);
+
 					if (limit.kind === 'usage_limit') {
 						logger.log(`[accounts] ${provider} early SSE usage-limit error before output (${limit.reason})`);
 						await reader.cancel().catch(() => undefined);
 
-						return { response, limit };
+						const limited: InspectedAttempt = { response, limit };
+
+						return limited;
 					}
+
 					// Unknown early error: never rotates; the downstream handler reports it.
 					why = `error:${limit.reason}`;
 					break inspect;
 				}
 			}
-			if (size >= maxBytes && why === 'bound') why = 'byte_bound';
+
+			if (size >= maxBytes && why === 'bound') {
+				why = 'byte_bound';
+			}
 		} catch (error) {
 			await reader.cancel().catch(() => undefined);
 			throw error;
 		} finally {
-			options.signal?.removeEventListener('abort', abort);
+			listenerCleanup.abort();
 		}
 
 		logger.log(`[accounts] ${provider} SSE committed after ${size} bytes (${why})`);
 
-		return { response: this.replay(response, reader, buffered, pending, ended) };
+		const committed: InspectedAttempt = { response: this.replay(response, reader, buffered, pending, ended) };
+
+		return committed;
 	}
 
 	/**
@@ -222,10 +187,17 @@ export class SsePrecommitGate {
 		let handled = false;
 
 		return (error) => {
-			if (handled) return;
+			if (handled) {
+				return;
+			}
+
 			handled = true;
 			const limit = UsageLimitClassifier.classifyStreamError(provider, headers, error);
-			if (limit.kind !== 'usage_limit') return;
+
+			if (limit.kind !== 'usage_limit') {
+				return;
+			}
+
 			const until = limit.resetAt ?? Date.now();
 			OAuthAccounts.markCooldown(accountId, until, limit.reason, limit.estimated, credentialVersion);
 			logger.log(
@@ -251,14 +223,17 @@ export class SsePrecommitGate {
 
 					return;
 				}
+
 				if (ended) {
 					controller.close();
 
 					return;
 				}
+
 				try {
 					const result = await (carry ?? reader.read());
 					carry = undefined;
+
 					if (result.done) {
 						ended = true;
 						controller.close();
@@ -288,5 +263,84 @@ export class SsePrecommitGate {
 		});
 
 		return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+	}
+
+	private static decide(provider: SubscriptionProvider, event: Record<string, unknown>): Decision {
+		if (provider === 'openai') {
+			return this.decideCodex(event);
+		}
+
+		return this.decideAnthropic(event);
+	}
+
+	private static commit(why: string): Decision {
+		const decision: Decision = { kind: 'commit', why };
+
+		return decision;
+	}
+
+	private static fail(error: Record<string, unknown> | undefined): Decision {
+		const decision: Decision = { kind: 'error', error };
+
+		return decision;
+	}
+
+	private static decideAnthropic(event: Record<string, unknown>): Decision {
+		const type = event.type;
+
+		if (type === 'error') {
+			return this.fail(UsageLimitClassifier.record(event.error));
+		}
+
+		if (typeof type !== 'string' || ANTHROPIC_PREAMBLE.has(type)) {
+			return CONTINUE;
+		}
+
+		// An empty text/thinking block start is not output yet; a tool_use start is.
+		if (type === 'content_block_start') {
+			const blockType = UsageLimitClassifier.record(event.content_block)?.type;
+
+			if (blockType === 'text' || blockType === 'thinking' || blockType === 'redacted_thinking') {
+				return CONTINUE;
+			}
+
+			return this.commit(`content_block_start:${String(blockType)}`);
+		}
+
+		return this.commit(type);
+	}
+
+	private static decideCodex(event: Record<string, unknown>): Decision {
+		const type = event.type;
+
+		if (type === 'error') {
+			return this.fail(UsageLimitClassifier.record(event.error) ?? event);
+		}
+
+		if (type === 'response.failed') {
+			const response = UsageLimitClassifier.record(event.response);
+
+			return this.fail(UsageLimitClassifier.record(response?.error));
+		}
+
+		if (typeof type !== 'string' || CODEX_PREAMBLE.has(type)) {
+			return CONTINUE;
+		}
+
+		if (type === 'response.output_item.added') {
+			const itemType = UsageLimitClassifier.record(event.item)?.type;
+
+			if (typeof itemType === 'string' && CODEX_TOOL_ITEMS.has(itemType)) {
+				return this.commit(`output_item:${itemType}`);
+			}
+
+			return CONTINUE;
+		}
+
+		return this.commit(type);
+	}
+
+	private static isEventStream(response: Response): boolean {
+		return (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
 	}
 }

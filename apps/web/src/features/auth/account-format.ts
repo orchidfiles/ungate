@@ -1,3 +1,5 @@
+import { isSameDay } from 'date-fns';
+
 import type { SubscriptionAccount } from '@ungate/shared/frontend';
 
 /** Usage-limit reasons produced by the API's usage-limit classifier (also stored as cooldown reasons). */
@@ -23,82 +25,106 @@ const knownSwitchReasons: Record<string, string> = {
 /** `anthropic_usage_limit_<window>[_<window>…]` names the rejected Claude windows, e.g. `5h`, `7d`. */
 const ANTHROPIC_WINDOW_REASON = /^anthropic_usage_limit_(.+)$/;
 
-function humanize(value: string): string {
-	return value.replace(/[_-]+/g, ' ').trim();
-}
-
-function formatLimitReason(reason: string): string | undefined {
-	const known = knownLimitReasons[reason];
-
-	if (known) {
-		return known;
+export class AccountFormat {
+	private static humanize(value: string): string {
+		return value.replace(/[_-]+/g, ' ').trim();
 	}
 
-	const windows = ANTHROPIC_WINDOW_REASON.exec(reason)?.[1];
+	private static limitReason(reason: string): string | undefined {
+		const known = knownLimitReasons[reason];
 
-	if (!windows) {
-		return undefined;
+		if (known) {
+			return known;
+		}
+
+		const windows = ANTHROPIC_WINDOW_REASON.exec(reason)?.[1];
+
+		if (!windows) {
+			return undefined;
+		}
+
+		const names = windows.split('_').filter(Boolean);
+		let noun = 'window';
+
+		if (names.length > 1) {
+			noun = 'windows';
+		}
+
+		return `Claude usage limit reached (${names.join(', ')} ${noun})`;
 	}
 
-	const list = windows.split('_').filter(Boolean).join(', ');
+	/** Reasons are free-form server strings; known ones get friendly wording, others are shown humanized. */
+	static switchReason(reason: string): string {
+		const limit = this.limitReason(reason);
 
-	return `Claude usage limit reached (${list} window${windows.includes('_') ? 's' : ''})`;
-}
+		if (limit) {
+			return `${limit} on the previous account`;
+		}
 
-/** Reasons are free-form server strings; known ones get friendly wording, others are shown humanized. */
-export function formatSwitchReason(reason: string): string {
-	const limit = formatLimitReason(reason);
-
-	return limit ? `${limit} on the previous account` : (knownSwitchReasons[reason] ?? humanize(reason));
-}
-
-export function formatCooldownReason(reason: string): string {
-	return formatLimitReason(reason) ?? knownSwitchReasons[reason] ?? humanize(reason);
-}
-
-function formatClock(timestamp: number, now: number): string {
-	const date = new Date(timestamp);
-	const sameDay = new Date(now).toDateString() === date.toDateString();
-
-	return sameDay
-		? date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-		: date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-}
-
-function formatRemaining(ms: number): string {
-	const minutes = Math.ceil(ms / 60_000);
-
-	if (minutes < 1) {
-		return 'less than a minute';
+		return knownSwitchReasons[reason] ?? this.humanize(reason);
 	}
 
-	if (minutes < 60) {
-		return `${minutes} min`;
+	static cooldownReason(reason: string): string {
+		return this.limitReason(reason) ?? knownSwitchReasons[reason] ?? this.humanize(reason);
 	}
 
-	const hours = Math.floor(minutes / 60);
-	const rest = minutes % 60;
+	private static clock(timestamp: number, now: number): string {
+		const date = new Date(timestamp);
 
-	if (hours < 24) {
-		return rest ? `${hours} h ${rest} min` : `${hours} h`;
+		if (isSameDay(date, now)) {
+			return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+		}
+
+		return date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 	}
 
-	const days = Math.floor(hours / 24);
+	private static remaining(ms: number): string {
+		const minutes = Math.ceil(ms / 60_000);
 
-	return `${days} d ${hours % 24} h`;
-}
+		if (minutes < 1) {
+			return 'less than a minute';
+		}
 
-/** e.g. "Retry after 14:05 (in 12 min)" — estimated resets are labelled as such, never as a known quota reset. */
-export function formatCooldown(account: SubscriptionAccount, now: number): string | null {
-	if (account.cooldownUntil === null || account.cooldownUntil <= now) {
-		return null;
+		if (minutes < 60) {
+			return `${minutes} min`;
+		}
+
+		const hours = Math.floor(minutes / 60);
+		const rest = minutes % 60;
+
+		if (hours < 24 && rest === 0) {
+			return `${hours} h`;
+		}
+
+		if (hours < 24) {
+			return `${hours} h ${rest} min`;
+		}
+
+		const days = Math.floor(hours / 24);
+
+		return `${days} d ${hours % 24} h`;
 	}
 
-	const when = `${formatClock(account.cooldownUntil, now)} (in ${formatRemaining(account.cooldownUntil - now)})`;
+	/** e.g. "Retry after 14:05 (in 12 min)" — estimated resets are labelled as such, never as a known quota reset. */
+	static cooldown(account: SubscriptionAccount, now: number): string | null {
+		if (account.cooldownUntil === null || account.cooldownUntil <= now) {
+			return null;
+		}
 
-	return account.cooldownEstimated ? `Estimated retry after ${when}` : `Limit resets ${when}`;
-}
+		const when = `${this.clock(account.cooldownUntil, now)} (in ${this.remaining(account.cooldownUntil - now)})`;
 
-export function accountSubtitle(account: SubscriptionAccount): string | null {
-	return account.email && account.email !== account.label ? account.email : null;
+		if (account.cooldownEstimated) {
+			return `Estimated retry after ${when}`;
+		}
+
+		return `Limit resets ${when}`;
+	}
+
+	static subtitle(account: SubscriptionAccount): string | null {
+		if (account.email === account.label) {
+			return null;
+		}
+
+		return account.email;
+	}
 }

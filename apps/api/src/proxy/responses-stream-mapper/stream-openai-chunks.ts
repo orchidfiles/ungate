@@ -1,4 +1,4 @@
-import type { StreamProcessResult, StreamState } from './stream-state';
+import type { StreamState } from './stream-state';
 
 const TOOL_ARGS_STREAM_CHUNK = 96;
 
@@ -78,7 +78,7 @@ export class StreamChunkMapper {
 		return '';
 	}
 
-	static emitToolCalls(state: StreamState, item: Record<string, unknown>, results: StreamProcessResult[]): void {
+	static emitToolCalls(state: StreamState, item: Record<string, unknown>, deltas: Record<string, unknown>[]): void {
 		state.toolCallsSeen = true;
 		const toolCallId =
 			(typeof item.call_id === 'string' && item.call_id) ||
@@ -105,20 +105,12 @@ export class StreamChunkMapper {
 			]
 		};
 
-		if (!state.roleSent) {
-			firstDelta.role = 'assistant';
-			state.roleSent = true;
-		}
-
-		results.push({ type: 'chunk', data: this.chunk(state, firstDelta, null) });
+		deltas.push(firstDelta);
 
 		for (let i = 0; i < argsStr.length; i += TOOL_ARGS_STREAM_CHUNK) {
 			const frag = argsStr.slice(i, i + TOOL_ARGS_STREAM_CHUNK);
 
-			results.push({
-				type: 'chunk',
-				data: this.chunk(state, { tool_calls: [{ index, function: { arguments: frag } }] }, null)
-			});
+			deltas.push({ tool_calls: [{ index, function: { arguments: frag } }] });
 		}
 	}
 }

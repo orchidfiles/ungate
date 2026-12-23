@@ -278,6 +278,173 @@ describe('Claude account fallback (proxyRequest)', () => {
 		expect(result.response.status).toBe(401);
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
+
+	it.each([
+		{
+			name: '403',
+			upstream: { status: 403, type: 'permission_error', message: 'no access' },
+			expected: { status: 403, type: 'permission_error', message: 'Permission denied: no access' }
+		},
+		{
+			name: '401 with a rejected refresh',
+			upstream: { status: 401, type: 'authentication_error', message: 'expired' },
+			expected: { status: 401, type: 'authentication_error', message: 'OAuth token invalid: expired' }
+		},
+		{
+			name: '400 for a token limited to Claude Code',
+			upstream: {
+				status: 400,
+				type: 'invalid_request_error',
+				message: 'This credential is only authorized for use with Claude Code'
+			},
+			expected: { status: 403, type: 'permission_error', message: 'OAuth not authorized for API' }
+		},
+		{
+			name: 'ordinary 400',
+			upstream: { status: 400, type: 'invalid_request_error', message: 'max_tokens is too large' },
+			expected: { status: 400, type: 'invalid_request_error', message: 'max_tokens is too large' }
+		}
+	])('maps upstream $name without rotating', async ({ upstream, expected }) => {
+		const a = add('claude', 'a');
+		add('claude', 'b');
+		const seen: string[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				if (url.includes('/oauth/token')) {
+					return Promise.resolve(new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 }));
+				}
+
+				seen.push(authOf(init));
+				const error = { type: upstream.type, message: upstream.message };
+
+				return Promise.resolve(new Response(JSON.stringify({ type: 'error', error }), { status: upstream.status }));
+			})
+		);
+
+		const result = await proxyRequest('/v1/messages', claudeBody, {});
+
+		expect(result.response.status).toBe(expected.status);
+		const json: unknown = await result.response.json();
+		expect(json).toEqual({ type: 'error', error: { type: expected.type, message: expected.message } });
+		expect(seen).toEqual(['Bearer token-a']);
+		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(a.id);
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull();
+	});
+
+	it('active account already cooling down → the request goes straight to the next account', async () => {
+		const a = add('claude', 'a');
+		const b = add('claude', 'b');
+		OAuthAccounts.markCooldown(a.id, Date.now() + 60_000, 'usage_limit', false);
+		const seen: string[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((_url: string, init?: RequestInit) => {
+				seen.push(authOf(init));
+
+				return Promise.resolve(new Response('{"usage":{}}', { status: 200 }));
+			})
+		);
+
+		const result = await proxyRequest('/v1/messages', claudeBody, {});
+
+		expect(result.response.status).toBe(200);
+		expect(seen).toEqual(['Bearer token-b']);
+		expect(OAuthAccounts.policy('claude')).toMatchObject({ activeAccountId: b.id, lastSwitchReason: 'cooling_down' });
+	});
+
+	it('every account already cooling down → 429 without an upstream request', async () => {
+		const a = add('claude', 'a');
+		const b = add('claude', 'b');
+		const earliest = Date.now() + 60_000;
+		OAuthAccounts.markCooldown(a.id, earliest + 60_000, 'usage_limit', false);
+		OAuthAccounts.markCooldown(b.id, earliest, 'usage_limit', false);
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await proxyRequest('/v1/messages', claudeBody, {});
+
+		expect(result.response.status).toBe(429);
+		expect(fetchMock).not.toHaveBeenCalled();
+		const json: { error: { message: string } } = await result.response.json();
+		expect(json.error.message).toContain(new Date(earliest).toISOString());
+	});
+
+	it('active account needs login → 401 and no rotation, even with another usable account', async () => {
+		const a = add('claude', 'a');
+		add('claude', 'b');
+		OAuthAccounts.markNeedsLogin(a.id, a.credentialVersion);
+		const fetchMock = vi.fn(() => Promise.resolve(new Response('{"usage":{}}', { status: 200 })));
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await proxyRequest('/v1/messages', claudeBody, {});
+
+		expect(result.response.status).toBe(401);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(a.id);
+	});
+
+	it('skips a fallback account whose expired token cannot be refreshed', async () => {
+		add('claude', 'a');
+		const b = add('claude', 'b');
+		const c = add('claude', 'c');
+		OAuthAccounts.updateCredentials(b.id, b.credentialVersion, {
+			accessToken: 'token-b',
+			refreshToken: 'refresh-b',
+			expiresAt: 0
+		});
+		const seen: string[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				if (url.includes('/oauth/token')) {
+					return Promise.resolve(new Response('{}', { status: 503 }));
+				}
+
+				seen.push(authOf(init));
+
+				if (seen.length === 1) {
+					const limited = claudeUsageLimit();
+
+					return Promise.resolve(new Response(limited.body, limited.init));
+				}
+
+				return Promise.resolve(new Response('{"usage":{}}', { status: 200 }));
+			})
+		);
+
+		const result = await proxyRequest('/v1/messages', claudeBody, {});
+
+		expect(result.response.status).toBe(200);
+		expect(seen).toEqual(['Bearer token-a', 'Bearer token-c']);
+		expect(OAuthAccounts.policy('claude')).toMatchObject({ activeAccountId: c.id, lastSwitchReason: 'no_credentials' });
+		expect(OAuthAccounts.get(b.id)?.needsLogin).toBe(false);
+	});
+
+	it.each([
+		{ autoSwitch: true, status: 200, calls: 1, activeToken: 'token-b', recovered: true },
+		{ autoSwitch: false, status: 401, calls: 0, activeToken: undefined, recovered: false }
+	])(
+		'nothing active, auto-switch $autoSwitch → status $status',
+		async ({ autoSwitch, status, calls, activeToken, recovered }) => {
+			const a = add('claude', 'a');
+			const b = add('claude', 'b');
+			OAuthAccounts.markCooldown(b.id, Date.now() + 60_000, 'usage_limit', false);
+			OAuthAccounts.remove('claude', a.id);
+			OAuthAccounts.clearCooldown(b.id);
+			OAuthAccounts.setAutoSwitch('claude', autoSwitch);
+			expect(OAuthAccounts.policy('claude').activeAccountId).toBeNull();
+			const fetchMock = vi.fn(() => Promise.resolve(new Response('{"usage":{}}', { status: 200 })));
+			vi.stubGlobal('fetch', fetchMock);
+
+			const result = await proxyRequest('/v1/messages', claudeBody, {});
+
+			expect(result.response.status).toBe(status);
+			expect(fetchMock).toHaveBeenCalledTimes(calls);
+			expect(OAuthAccounts.active('claude')?.accessToken).toBe(activeToken);
+			expect(OAuthAccounts.policy('claude').lastSwitchReason === 'auto_recover').toBe(recovered);
+		}
+	);
 });
 
 describe('ChatGPT Codex account fallback (OpenAiClient.proxy)', () => {
@@ -361,5 +528,93 @@ describe('ChatGPT Codex account fallback (OpenAiClient.proxy)', () => {
 		});
 		expect(OAuthAccounts.policy('openai').activeAccountId).toBe(a.id);
 		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull();
+	});
+
+	it('pins the 401 retry to the account and workspace the request used', async () => {
+		const a = add('openai', 'a');
+		const b = add('openai', 'b');
+		const seen: string[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				if (url.includes('/oauth/token')) {
+					// Manual switch lands while the refresh is in flight.
+					OAuthAccounts.select('openai', b.id);
+
+					return Promise.resolve(new Response(JSON.stringify({ access_token: 'refreshed-a', expires_in: 3600 })));
+				}
+
+				const headers = init?.headers as Record<string, string>;
+				seen.push(`${headers.authorization}|${headers['chatgpt-account-id']}`);
+
+				return Promise.resolve(seen.length === 1 ? new Response('{}', { status: 401 }) : codexSse('after refresh'));
+			})
+		);
+
+		const result = await OpenAiClient.proxy(openAiBody);
+
+		expect(result.response.status).toBe(200);
+		expect(seen).toEqual(['Bearer token-a|ws-a', 'Bearer refreshed-a|ws-a']);
+		expect(OAuthAccounts.get(a.id)?.accessToken).toBe('refreshed-a');
+		expect(OAuthAccounts.get(b.id)?.accessToken).toBe('token-b');
+	});
+
+	it('401 with a rejected refresh token → 401 and the account needs login', async () => {
+		const a = add('openai', 'a');
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string) => {
+				if (url.includes('/oauth/token')) {
+					return Promise.resolve(new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 }));
+				}
+
+				return Promise.resolve(new Response('{}', { status: 401 }));
+			})
+		);
+
+		const result = await OpenAiClient.proxy(openAiBody);
+
+		expect(result.response.status).toBe(401);
+		const json: { error: { message: string; type: string } } = await result.response.json();
+		expect(json.error).toMatchObject({ message: 'ChatGPT OAuth token invalid', type: 'authentication_error' });
+		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(true);
+	});
+
+	it('account without a workspace → 401 asking to log in again, nothing sent upstream', async () => {
+		OAuthAccounts.saveLogin(
+			'openai',
+			{ accessToken: 'token-a', refreshToken: 'refresh-a', expiresAt: Date.now() + 3_600_000 },
+			{ providerUserId: 'a' },
+			[]
+		);
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await OpenAiClient.proxy(openAiBody);
+
+		expect(result.response.status).toBe(401);
+		expect(fetchMock).not.toHaveBeenCalled();
+		const json: { error: { message: string } } = await result.response.json();
+		expect(json.error.message).toContain('ChatGPT account id missing');
+	});
+
+	it('network failure → 502 without a cooldown; client abort → 499', async () => {
+		const a = add('openai', 'a');
+		add('openai', 'b');
+		const fetchMock = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
+		vi.stubGlobal('fetch', fetchMock);
+
+		const failed = await OpenAiClient.proxy(openAiBody);
+
+		expect(failed.response.status).toBe(502);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull();
+
+		const controller = new AbortController();
+		controller.abort();
+		const aborted = await OpenAiClient.proxy(openAiBody, controller.signal);
+
+		expect(aborted.response.status).toBe(499);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });

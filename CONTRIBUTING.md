@@ -33,6 +33,8 @@ cd apps/api
 DB_PATH=$HOME/.ungate/data-dev.db PORT=4784 node dist/main.js
 ```
 
+The API listens on `0.0.0.0` by default. `UNGATE_HOST` takes a comma-separated list of addresses instead, for example `UNGATE_HOST=127.0.0.1,10.0.0.5`. Keep `127.0.0.1` in the list for the dashboard, and do not put `0.0.0.0` or `::` first in a multi-address list: on Linux the wildcard takes the port and the other addresses fail with `EADDRINUSE`. `/auth/*`, `/analytics*` and `/settings*` answer only direct loopback requests on any address; requests through a tunnel or another reverse proxy, and browser requests from any origin except the dashboard webview, get `403`.
+
 ## Prerequisites
 
 - **Node.js 22, 24, 25, or 26**: supported by the extension's Node resolver. If the API child fails to start with `No prebuilt binary for ABI ...`, check both the Node ABI and whether a pinned `better-sqlite3` build is available for your OS and architecture.
@@ -83,7 +85,7 @@ ESLint and Prettier configs live in `packages/dev-kit`. The pre-commit hook runs
 
 1. Fork and create a branch off `main`: `git checkout -b feat/<short-name>` or `fix/<short-name>`.
 2. Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages. PRs are squash-merged.
-3. Husky's pre-commit hook runs `pnpm lint:fix` and `pnpm test` automatically. CI is not configured yet, so a passing local commit is the only gate.
+3. Husky's pre-commit hook runs `pnpm lint:fix` and `pnpm test` automatically. CI runs lint, the type checks, the tests and the VSIX packaging on every push and pull request.
 4. File an issue before opening a *feature* PR so we can agree on scope. Bugfixes and docs PRs can go straight to a PR. Ungate is small on purpose.
 5. PR description should cover:
    - **What** changes.

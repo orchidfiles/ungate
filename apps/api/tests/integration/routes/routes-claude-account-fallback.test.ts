@@ -135,3 +135,49 @@ describe.each(endpoints)('Claude account fallback through $name', ({ plugin, url
 		}
 	});
 });
+
+describe('/v1/messages stream passthrough', () => {
+	it('usage limit after output → bytes unchanged, no retry, serving account cooled down', async () => {
+		const a = addClaude('a');
+		addClaude('b');
+		const resetSec = SEC() + 900;
+		const body = [
+			{ type: 'message_start', message: { usage: { input_tokens: 1, output_tokens: 0 } } },
+			{ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial' } },
+			{ type: 'error', error: { type: 'rate_limit_error', message: 'Usage limit reached' } }
+		]
+			.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+			.join('');
+		const fetchMock = vi.fn(() =>
+			Promise.resolve(
+				new Response(body, {
+					status: 200,
+					headers: {
+						'content-type': 'text/event-stream',
+						'anthropic-ratelimit-unified-status': 'rejected',
+						'anthropic-ratelimit-unified-reset': String(resetSec)
+					}
+				})
+			)
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const app = await withPlugin(anthropicPlugin, { apiKey: 'secret' });
+		try {
+			const response = await app.inject({
+				method: 'POST',
+				url: '/v1/messages',
+				headers: { 'x-api-key': 'secret' },
+				payload: { model: 'claude-sonnet-4-6', max_tokens: 10, stream: true, messages: [{ role: 'user', content: 'hi' }] }
+			});
+
+			expect(response.statusCode).toBe(200);
+			expect(response.body).toBe(body);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBe(resetSec * 1000);
+			expect(OAuthAccounts.policy('claude').activeAccountId).toBe(a.id);
+		} finally {
+			await app.close();
+		}
+	});
+});

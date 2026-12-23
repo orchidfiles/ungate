@@ -19,6 +19,10 @@ export interface AccountIdentity {
 	providerAccountId?: string | null;
 	email?: string | null;
 }
+export interface AccountMetadata {
+	email?: string | null;
+	providerAccountId?: string | null;
+}
 export type LoginAccountSnapshot = OAuthAccountRow[];
 
 /** Atomic read of the provider policy plus its active account, captured once per incoming request. */
@@ -26,13 +30,22 @@ export interface AccountSelection {
 	policy: AccountPolicy;
 	account: OAuthAccountRow | undefined;
 }
+
+export const PROVIDER_LABEL: Record<SubscriptionProvider, string> = { claude: 'Claude', openai: 'ChatGPT' };
+
 /** All mutations are synchronous SQLite transactions; no transaction spans a network call. */
 export class OAuthAccounts {
 	static get(id: string, provider?: SubscriptionProvider): OAuthAccountRow | undefined {
+		const conditions = [eq(oauthAccounts.id, id)];
+
+		if (provider) {
+			conditions.push(eq(oauthAccounts.provider, provider));
+		}
+
 		return getDb()
 			.select()
 			.from(oauthAccounts)
-			.where(provider ? and(eq(oauthAccounts.id, id), eq(oauthAccounts.provider, provider)) : eq(oauthAccounts.id, id))
+			.where(and(...conditions))
 			.get();
 	}
 
@@ -52,9 +65,7 @@ export class OAuthAccounts {
 	}
 
 	static active(provider: SubscriptionProvider): OAuthAccountRow | undefined {
-		const id = this.policy(provider).activeAccountId;
-
-		return id ? this.get(id, provider) : undefined;
+		return this.selection(provider).account;
 	}
 
 	static isEligible(account: OAuthAccountRow, now = Date.now()): boolean {
@@ -67,9 +78,14 @@ export class OAuthAccounts {
 
 	static selection(provider: SubscriptionProvider): AccountSelection {
 		return getDb().transaction(() => {
-			const policy = this.policy(provider);
+			const selection: AccountSelection = { policy: this.policy(provider), account: undefined };
+			const { activeAccountId } = selection.policy;
 
-			return { policy, account: policy.activeAccountId ? this.get(policy.activeAccountId, provider) : undefined };
+			if (activeAccountId) {
+				selection.account = this.get(activeAccountId, provider);
+			}
+
+			return selection;
 		});
 	}
 
@@ -85,7 +101,7 @@ export class OAuthAccounts {
 	): OAuthAccountRow | undefined {
 		const skip = new Set(exclude);
 		const rows = this.list(provider);
-		const start = afterId ? rows.findIndex((row) => row.id === afterId) + 1 : 0;
+		const start = rows.findIndex((row) => row.id === afterId) + 1;
 		const ordered = [...rows.slice(start), ...rows.slice(0, start)];
 
 		return ordered.find((row) => row.id !== afterId && !skip.has(row.id) && this.isEligible(row, now));
@@ -97,11 +113,31 @@ export class OAuthAccounts {
 			.filter((row) => !row.needsLogin && row.cooldownUntil !== null && row.cooldownUntil > now)
 			.map((row) => row.cooldownUntil!);
 
-		return ends.length ? Math.min(...ends) : null;
+		if (ends.length === 0) {
+			return null;
+		}
+
+		return Math.min(...ends);
+	}
+
+	private static availability(account: OAuthAccountRow, now: number): SubscriptionAccount['availability'] {
+		if (account.needsLogin) {
+			return 'needs_login';
+		}
+
+		if (this.isEligible(account, now)) {
+			return 'available';
+		}
+
+		return 'cooling_down';
+	}
+
+	private static defaultLabel(provider: SubscriptionProvider, savedCount: number): string {
+		return `${PROVIDER_LABEL[provider]} account ${savedCount + 1}`;
 	}
 
 	static dto(account: OAuthAccountRow, activeId: string | null, now = Date.now()): SubscriptionAccount {
-		return {
+		const dto: SubscriptionAccount = {
 			id: account.id,
 			provider: account.provider as SubscriptionProvider,
 			label: account.label,
@@ -111,18 +147,22 @@ export class OAuthAccounts {
 			createdAt: account.createdAt,
 			updatedAt: account.updatedAt,
 			active: activeId === account.id,
-			availability: account.needsLogin ? 'needs_login' : this.isEligible(account, now) ? 'available' : 'cooling_down',
+			availability: this.availability(account, now),
 			cooldownUntil: account.cooldownUntil,
 			cooldownReason: account.cooldownReason,
 			cooldownEstimated: account.cooldownEstimated
 		};
+
+		return dto;
 	}
 
 	static view(provider: SubscriptionProvider): AccountListResponse {
 		return getDb().transaction(() => {
 			const policy = this.policy(provider);
+			const accounts = this.list(provider).map((account) => this.dto(account, policy.activeAccountId));
+			const view: AccountListResponse = { policy, accounts };
 
-			return { policy, accounts: this.list(provider).map((account) => this.dto(account, policy.activeAccountId)) };
+			return view;
 		});
 	}
 
@@ -133,9 +173,16 @@ export class OAuthAccounts {
 	static select(provider: SubscriptionProvider, id: string, revision?: number, reason = 'manual'): boolean {
 		return getDb().transaction(() => {
 			const account = this.get(id, provider);
-			if (!account || !this.isEligible(account)) return false;
+
+			if (!account || !this.isEligible(account)) {
+				return false;
+			}
+
 			const policy = this.policy(provider);
-			if (revision !== undefined && policy.revision !== revision) return false;
+
+			if (revision !== undefined && policy.revision !== revision) {
+				return false;
+			}
 
 			return (
 				getDb()
@@ -157,7 +204,10 @@ export class OAuthAccounts {
 	): boolean {
 		return getDb().transaction(() => {
 			const policy = this.policy(provider);
-			if (!policy.autoSwitch || policy.revision !== expectedRevision || policy.activeAccountId !== expectedActiveId) return false;
+
+			if (!policy.autoSwitch || policy.revision !== expectedRevision || policy.activeAccountId !== expectedActiveId) {
+				return false;
+			}
 
 			return this.select(provider, id, expectedRevision, reason);
 		});
@@ -180,16 +230,22 @@ export class OAuthAccounts {
 	): OAuthAccountRow | undefined {
 		return getDb().transaction(() => {
 			const next = this.nextEligible(provider, failedAccountId, exclude);
-			if (!next) return undefined;
 
-			return this.compareAndSelect(provider, expectedRevision, failedAccountId, next.id, reason) ? this.get(next.id) : undefined;
+			if (!next || !this.compareAndSelect(provider, expectedRevision, failedAccountId, next.id, reason)) {
+				return undefined;
+			}
+
+			return this.get(next.id);
 		});
 	}
 
 	static setAutoSwitch(provider: SubscriptionProvider, autoSwitch: boolean, revision?: number): boolean {
 		return getDb().transaction(() => {
 			const policy = this.policy(provider);
-			if (revision !== undefined && policy.revision !== revision) return false;
+
+			if (revision !== undefined && policy.revision !== revision) {
+				return false;
+			}
 
 			return (
 				getDb()
@@ -213,11 +269,15 @@ export class OAuthAccounts {
 
 	static remove(provider: SubscriptionProvider, id: string): boolean {
 		return getDb().transaction(() => {
-			if (!this.get(id, provider)) return false;
+			if (!this.get(id, provider)) {
+				return false;
+			}
+
 			// Successor follows stable saved order after the removed account.
 			const next = this.nextEligible(provider, id);
 			getDb().delete(oauthAccounts).where(eq(oauthAccounts.id, id)).run();
 			const policy = this.policy(provider);
+
 			// Emptying the list is recorded too: legacy adoption reads it as "the user removed these".
 			if (policy.activeAccountId === id || this.list(provider).length === 0) {
 				getDb()
@@ -238,6 +298,11 @@ export class OAuthAccounts {
 	 */
 	static markCooldown(id: string, until: number, reason: string, estimated: boolean, credentialVersion?: number): boolean {
 		const extends_ = sql`(${oauthAccounts.cooldownUntil} IS NULL OR ${oauthAccounts.cooldownUntil} < ${until})`;
+		const conditions = [eq(oauthAccounts.id, id)];
+
+		if (credentialVersion !== undefined) {
+			conditions.push(eq(oauthAccounts.credentialVersion, credentialVersion));
+		}
 
 		return (
 			getDb()
@@ -245,26 +310,27 @@ export class OAuthAccounts {
 				.set({
 					cooldownUntil: sql`max(coalesce(${oauthAccounts.cooldownUntil}, 0), ${until})`,
 					cooldownReason: sql`CASE WHEN ${extends_} THEN ${reason} ELSE ${oauthAccounts.cooldownReason} END`,
-					cooldownEstimated: sql`CASE WHEN ${extends_} THEN ${estimated ? 1 : 0} ELSE ${oauthAccounts.cooldownEstimated} END`,
+					cooldownEstimated: sql`CASE WHEN ${extends_} THEN ${Number(estimated)} ELSE ${oauthAccounts.cooldownEstimated} END`,
 					updatedAt: Date.now()
 				})
-				.where(
-					and(
-						eq(oauthAccounts.id, id),
-						credentialVersion === undefined ? undefined : eq(oauthAccounts.credentialVersion, credentialVersion)
-					)
-				)
+				.where(and(...conditions))
 				.run().changes === 1
 		);
 	}
 
-	/** Clears a cooldown early (e.g. a later successful request proved the account usable). */
-	static clearCooldown(id: string): boolean {
+	/** Clears a cooldown early. */
+	static clearCooldown(id: string, provider?: SubscriptionProvider): boolean {
+		const conditions = [eq(oauthAccounts.id, id)];
+
+		if (provider !== undefined) {
+			conditions.push(eq(oauthAccounts.provider, provider));
+		}
+
 		return (
 			getDb()
 				.update(oauthAccounts)
 				.set({ cooldownUntil: null, cooldownReason: null, cooldownEstimated: false, updatedAt: Date.now() })
-				.where(eq(oauthAccounts.id, id))
+				.where(and(...conditions))
 				.run().changes === 1
 		);
 	}
@@ -295,12 +361,25 @@ export class OAuthAccounts {
 				.where(and(eq(oauthAccounts.id, id), eq(oauthAccounts.credentialVersion, expectedVersion)))
 				.run().changes;
 
-			return changed ? this.get(id) : undefined;
+			if (!changed) {
+				return undefined;
+			}
+
+			return this.get(id);
 		});
 	}
 
 	private static sameIdentity(row: OAuthAccountRow, identity: AccountIdentity): boolean {
-		return row.providerUserId === identity.providerUserId && row.providerAccountId === (identity.providerAccountId ?? null);
+		if (row.providerAccountId !== (identity.providerAccountId ?? null)) {
+			return false;
+		}
+
+		if (row.providerUserId) {
+			return row.providerUserId === identity.providerUserId;
+		}
+
+		// Legacy rows have no provider user ID, so a saved email is the only identity to compare.
+		return !!row.email && row.email === identity.email;
 	}
 
 	/**
@@ -311,11 +390,12 @@ export class OAuthAccounts {
 	static upsertActiveCredentials(
 		provider: SubscriptionProvider,
 		credentials: AccountCredentials,
-		metadata: { email?: string | null; providerAccountId?: string | null } = {}
+		metadata: AccountMetadata = {}
 	): OAuthAccountRow {
 		return getDb().transaction(() => {
 			const now = Date.now();
 			const active = this.active(provider);
+
 			if (active) {
 				const { accessToken, refreshToken, expiresAt } = credentials;
 				getDb()
@@ -335,6 +415,7 @@ export class OAuthAccounts {
 
 				return this.get(active.id)!;
 			}
+
 			const current = this.list(provider);
 			const id = randomUUID();
 			getDb()
@@ -342,7 +423,7 @@ export class OAuthAccounts {
 				.values({
 					id,
 					provider,
-					label: metadata.email ?? `${provider === 'claude' ? 'Claude' : 'ChatGPT'} account ${current.length + 1}`,
+					label: metadata.email ?? this.defaultLabel(provider, current.length),
 					email: metadata.email ?? null,
 					providerAccountId: metadata.providerAccountId ?? null,
 					accessToken: credentials.accessToken,
@@ -362,7 +443,7 @@ export class OAuthAccounts {
 	 * Saves a completed login. `snapshot` is the account list captured at login start:
 	 * - an account present in the snapshot but deleted since is never recreated;
 	 * - the same verified identity updates its existing row (credential version bumps, so any
-	 *   in-flight refresh for the older generation is discarded by its CAS);
+	 *   in-flight refresh for the older generation is discarded by its CAS) and clears its cooldown;
 	 * - `reconnectId` must resolve to the same verified identity. Legacy rows migrated without
 	 *   any identity (no provider user ID and no email) are adopted on explicit reconnect only.
 	 * Login tokens are always newer than anything refreshed during the login window, so a credential
@@ -376,31 +457,49 @@ export class OAuthAccounts {
 		reconnectId?: string
 	): OAuthAccountRow {
 		return getDb().transaction(() => {
-			if (!identity.providerUserId) throw new Error('Provider did not return a verified user identity');
+			if (!identity.providerUserId) {
+				throw new Error('Provider did not return a verified user identity');
+			}
+
 			const workspace = identity.providerAccountId ?? null;
-			const matches = (row: OAuthAccountRow) =>
-				this.sameIdentity(row, identity) ||
-				(!row.providerUserId && !!row.email && row.email === identity.email && row.providerAccountId === workspace);
-			const anonymousLegacy = (row: OAuthAccountRow) => !row.providerUserId && !row.email;
 			const current = this.list(provider);
 			let target: OAuthAccountRow | undefined;
 
 			if (reconnectId) {
 				const intended = snapshot.find((row) => row.id === reconnectId);
-				if (!intended) throw new Error('Account not found');
-				if (!matches(intended) && !anonymousLegacy(intended))
+
+				if (!intended) {
+					throw new Error('Account not found');
+				}
+
+				const anonymousLegacy = !intended.providerUserId && !intended.email;
+
+				if (!anonymousLegacy && !this.sameIdentity(intended, identity)) {
 					throw new Error('Signed-in identity does not match the account being reconnected');
+				}
+
 				target = current.find((row) => row.id === reconnectId);
-				if (!target) throw new Error('Account was removed during login');
-				const duplicate = current.find((row) => row.id !== reconnectId && matches(row));
-				if (duplicate) throw new Error('Signed-in identity is already saved as another account');
+
+				if (!target) {
+					throw new Error('Account was removed during login');
+				}
+
+				const duplicate = current.find((row) => row.id !== reconnectId && this.sameIdentity(row, identity));
+
+				if (duplicate) {
+					throw new Error('Signed-in identity is already saved as another account');
+				}
 			} else {
-				target = current.find(matches);
-				if (!target && snapshot.some(matches)) throw new Error('Account was removed during login');
+				target = current.find((row) => this.sameIdentity(row, identity));
+
+				if (!target && snapshot.some((row) => this.sameIdentity(row, identity))) {
+					throw new Error('Account was removed during login');
+				}
 			}
 
 			const now = Date.now();
 			const { accessToken, refreshToken, expiresAt } = credentials;
+
 			if (target) {
 				getDb()
 					.update(oauthAccounts)
@@ -413,6 +512,9 @@ export class OAuthAccounts {
 						email: identity.email ?? target.email,
 						credentialVersion: target.credentialVersion + 1,
 						needsLogin: false,
+						cooldownUntil: null,
+						cooldownReason: null,
+						cooldownEstimated: false,
 						updatedAt: now
 					})
 					.where(eq(oauthAccounts.id, target.id))
@@ -420,6 +522,7 @@ export class OAuthAccounts {
 
 				return this.get(target.id)!;
 			}
+
 			const id = randomUUID();
 			// createdAt is the stable saved order; keep it strictly increasing so ties never fall back to random IDs.
 			const createdAt = Math.max(now, ...current.map((row) => row.createdAt + 1));
@@ -428,7 +531,7 @@ export class OAuthAccounts {
 				.values({
 					id,
 					provider,
-					label: identity.email ?? `${provider === 'claude' ? 'Claude' : 'ChatGPT'} account ${current.length + 1}`,
+					label: identity.email ?? this.defaultLabel(provider, current.length),
 					email: identity.email ?? null,
 					providerUserId: identity.providerUserId,
 					providerAccountId: workspace,
@@ -439,8 +542,11 @@ export class OAuthAccounts {
 					updatedAt: now
 				})
 				.run();
+
 			// The first account (or the first one saved while nothing is active) becomes active.
-			if (!this.policy(provider).activeAccountId) this.select(provider, id, undefined, 'first_account');
+			if (!this.policy(provider).activeAccountId) {
+				this.select(provider, id, undefined, 'first_account');
+			}
 
 			return this.get(id)!;
 		});

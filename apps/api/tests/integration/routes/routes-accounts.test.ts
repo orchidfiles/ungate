@@ -80,6 +80,58 @@ describe('account routes', () => {
 		}
 	});
 
+	it('clears a cooldown manually, only through the account provider', async () => {
+		const row = save('claude', 'user');
+		OAuthAccounts.markCooldown(row.id, Date.now() + 60_000, 'usage_limit', true);
+		const app = await withPlugin(authPlugin);
+		try {
+			const crossProvider = await app.inject({ method: 'POST', url: `/auth/openai/accounts/${row.id}/clear-cooldown` });
+			expect(crossProvider.statusCode).toBe(404);
+			expect(asJson<AccountErrorResponse>(crossProvider).code).toBe('account_not_found');
+			expect(OAuthAccounts.get(row.id)?.cooldownUntil).not.toBeNull();
+
+			const cleared = await app.inject({ method: 'POST', url: `/auth/claude/accounts/${row.id}/clear-cooldown`, payload: {} });
+			expect(cleared.statusCode).toBe(200);
+			expect(asJson<AccountListResponse>(cleared).accounts[0]).toMatchObject({
+				availability: 'available',
+				cooldownUntil: null,
+				cooldownReason: null,
+				cooldownEstimated: false
+			});
+
+			const selected = await app.inject({ method: 'POST', url: `/auth/claude/accounts/${row.id}/select`, payload: {} });
+			expect(selected.statusCode).toBe(200);
+		} finally {
+			await app.close();
+		}
+	});
+
+	it('rejects a stale or invalid policy change and selecting an account that needs login', async () => {
+		const active = save('claude', 'user');
+		const signedOut = save('claude', 'other');
+		OAuthAccounts.markNeedsLogin(signedOut.id, signedOut.credentialVersion);
+		const { revision } = OAuthAccounts.policy('claude');
+		OAuthAccounts.setAutoSwitch('claude', true);
+		const app = await withPlugin(authPlugin);
+		try {
+			const stale = await app.inject({ method: 'PATCH', url: '/auth/claude/policy', payload: { autoSwitch: false, revision } });
+			expect(stale.statusCode).toBe(409);
+			expect(asJson<AccountErrorResponse>(stale).code).toBe('revision_conflict');
+
+			const invalid = await app.inject({ method: 'PATCH', url: '/auth/claude/policy', payload: { autoSwitch: 'no' } });
+			expect(invalid.statusCode).toBe(400);
+			expect(asJson<AccountErrorResponse>(invalid).code).toBe('invalid_request');
+			expect(OAuthAccounts.policy('claude').autoSwitch).toBe(true);
+
+			const selected = await app.inject({ method: 'POST', url: `/auth/claude/accounts/${signedOut.id}/select`, payload: {} });
+			expect(selected.statusCode).toBe(409);
+			expect(selected.json()).toEqual({ code: 'account_unavailable', error: 'Account needs to be reconnected' });
+			expect(OAuthAccounts.policy('claude').activeAccountId).toBe(active.id);
+		} finally {
+			await app.close();
+		}
+	});
+
 	it('runs session status and cancel endpoints without leaking PKCE material', async () => {
 		const row = save('claude', 'user');
 		const app = await withPlugin(authPlugin);

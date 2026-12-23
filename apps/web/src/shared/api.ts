@@ -19,35 +19,9 @@ import {
 	type TokenSeriesPoint
 } from '@ungate/shared/frontend';
 
+import { ApiError, type ApiErrorInit } from './api-error';
+
 type HttpMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE';
-
-/** Non-2xx API response. `code`/`pendingSessionId` come from `AccountErrorResponse` bodies when present. */
-export class ApiError extends Error {
-	readonly status: number;
-	/** Server-provided human-readable message (`error` field), or empty. */
-	readonly detail: string;
-	/** An `AccountErrorCode` for account endpoints; other endpoints may return other codes. */
-	readonly code: string | undefined;
-	readonly pendingSessionId: string | undefined;
-
-	constructor(message: string, init: { status: number; detail: string; code?: string; pendingSessionId?: string }) {
-		super(message);
-		this.name = 'ApiError';
-		this.status = init.status;
-		this.detail = init.detail;
-		this.code = init.code;
-		this.pendingSessionId = init.pendingSessionId;
-	}
-}
-
-/** Prefers the server's message over the transport-level description. */
-export function errorMessage(error: unknown): string {
-	if (error instanceof ApiError) {
-		return error.detail || error.message;
-	}
-
-	return error instanceof Error ? error.message : String(error);
-}
 
 export class Api {
 	private static port: number | null = (window as unknown as { __PORT__?: number | null }).__PORT__ ?? null;
@@ -110,32 +84,55 @@ export class Api {
 	private static async request<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
 		const baseUrl = await this.baseUrl();
 		// Fastify rejects an empty body declared as JSON, so body-less methods send no Content-Type.
-		const hasBody = method === 'POST' || method === 'PATCH';
-		const response = await fetch(`${baseUrl}${path}`, {
-			method,
-			...(hasBody && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) })
-		});
+		const init: RequestInit = { method };
+
+		if (method === 'POST' || method === 'PATCH') {
+			init.headers = { 'Content-Type': 'application/json' };
+			init.body = JSON.stringify(body ?? {});
+		}
+
+		const response = await fetch(`${baseUrl}${path}`, init);
 
 		if (!response.ok) {
-			let detail = '';
-			let code: string | undefined;
-			let pendingSessionId: string | undefined;
-			try {
-				const errorBody = (await response.json()) as Partial<AccountErrorResponse>;
-				detail = typeof errorBody.error === 'string' ? errorBody.error : '';
-				code = typeof errorBody.code === 'string' ? errorBody.code : undefined;
-				pendingSessionId = typeof errorBody.pendingSessionId === 'string' ? errorBody.pendingSessionId : undefined;
-			} catch {}
-
-			throw new ApiError(`${method} ${path} failed: ${response.status}${detail ? ` — ${detail}` : ''}`, {
-				status: response.status,
-				detail,
-				code,
-				pendingSessionId
-			});
+			throw await this.failure(`${method} ${path}`, response);
 		}
 
 		return response.json() as Promise<T>;
+	}
+
+	private static async failure(request: string, response: Response): Promise<ApiError> {
+		const init: ApiErrorInit = { status: response.status, detail: '' };
+		const parsed: unknown = await response.json().catch(() => null);
+		const errorBody = parsed as Partial<AccountErrorResponse> | null;
+		let message = `${request} failed: ${response.status}`;
+
+		if (typeof errorBody?.error === 'string' && errorBody.error) {
+			init.detail = errorBody.error;
+			message = `${message} — ${init.detail}`;
+		}
+
+		if (typeof errorBody?.code === 'string') {
+			init.code = errorBody.code;
+		}
+
+		if (typeof errorBody?.pendingSessionId === 'string') {
+			init.pendingSessionId = errorBody.pendingSessionId;
+		}
+
+		return new ApiError(message, init);
+	}
+
+	/** Prefers the server's message over the transport-level description. */
+	static errorMessage(error: unknown): string {
+		if (error instanceof ApiError) {
+			return error.detail || error.message;
+		}
+
+		if (error instanceof Error) {
+			return error.message;
+		}
+
+		return String(error);
 	}
 
 	private static get<T>(path: string): Promise<T> {
@@ -184,7 +181,7 @@ export class Api {
 	}
 
 	static accountLoginStart(provider: SubscriptionProvider, accountId?: string): Promise<AccountLoginStartResponse> {
-		const body: AccountLoginStartRequest = accountId ? { accountId } : {};
+		const body: AccountLoginStartRequest = { accountId };
 
 		return this.post(`/auth/${provider}/start`, body);
 	}
@@ -215,9 +212,13 @@ export class Api {
 	}
 
 	static accountSelect(provider: SubscriptionProvider, accountId: string, revision?: number): Promise<AccountListResponse> {
-		const body: AccountSelectRequest = revision === undefined ? {} : { revision };
+		const body: AccountSelectRequest = { revision };
 
 		return this.post(`/auth/${provider}/accounts/${encodeURIComponent(accountId)}/select`, body);
+	}
+
+	static accountClearCooldown(provider: SubscriptionProvider, accountId: string): Promise<AccountListResponse> {
+		return this.post(`/auth/${provider}/accounts/${encodeURIComponent(accountId)}/clear-cooldown`);
 	}
 
 	static accountRemove(provider: SubscriptionProvider, accountId: string): Promise<AccountListResponse> {

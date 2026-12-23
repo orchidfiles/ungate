@@ -1,6 +1,7 @@
 import { untrack } from 'svelte';
 
-import { Api, ApiError, errorMessage } from '$shared/api';
+import { Api } from '$shared/api';
+import { ApiError } from '$shared/api-error';
 import { postExtensionMessage } from '$shared/vscode';
 
 import type { AccountListResponse, AccountPolicy, SubscriptionAccount, SubscriptionProvider } from '@ungate/shared/frontend';
@@ -24,6 +25,12 @@ export interface LoginState {
 	/** True when attached to a session this window did not start. */
 	resumed: boolean;
 	error: string | null;
+}
+
+interface MutationMessages {
+	notice: string;
+	/** Shown instead of the server's message on `revision_conflict`. */
+	conflict?: string;
 }
 
 const LIST_POLL_MS = 5000;
@@ -157,11 +164,17 @@ export class AccountStore {
 			}
 		} catch (e) {
 			if (seq === this.listSeq) {
-				this.loadError = `Cannot load accounts: ${errorMessage(e)}`;
+				this.loadError = `Cannot load accounts: ${Api.errorMessage(e)}`;
 			}
 		} finally {
 			this.loading = false;
 		}
+	}
+
+	async clearCooldown(account: SubscriptionAccount): Promise<void> {
+		await this.mutate(`clear-cooldown:${account.id}`, () => Api.accountClearCooldown(this.provider, account.id), {
+			notice: `${account.label} is available again`
+		});
 	}
 
 	async select(account: SubscriptionAccount): Promise<void> {
@@ -186,9 +199,13 @@ export class AccountStore {
 	async setAutoSwitch(autoSwitch: boolean): Promise<void> {
 		// Last write wins for a boolean toggle: sending the revision would spuriously conflict with
 		// automatic switches, which also bump it.
-		await this.mutate('policy', () => Api.accountPolicyUpdate(this.provider, autoSwitch), {
-			notice: autoSwitch ? 'Automatic switching enabled' : 'Automatic switching disabled'
-		});
+		let notice = 'Automatic switching disabled';
+
+		if (autoSwitch) {
+			notice = 'Automatic switching enabled';
+		}
+
+		await this.mutate('policy', () => Api.accountPolicyUpdate(this.provider, autoSwitch), { notice });
 	}
 
 	async startLogin(reconnectAccountId?: string): Promise<void> {
@@ -224,7 +241,7 @@ export class AccountStore {
 			}
 
 			this.login = { ...idleLogin };
-			this.error = errorMessage(e);
+			this.error = Api.errorMessage(e);
 
 			if (e instanceof ApiError && e.code === 'account_not_found') {
 				void this.refresh();
@@ -241,7 +258,7 @@ export class AccountStore {
 		}
 
 		this.login = { ...idleLogin, phase: 'awaiting', sessionId, resumed: true };
-		this.ensureSessionPolling(true);
+		this.ensureSessionPolling(0);
 	}
 
 	/** Cancels the conflicting pending session server-side, then starts the requested login. */
@@ -260,7 +277,7 @@ export class AccountStore {
 			} catch (e) {
 				// Already finished or expired sessions are no longer pending, which is what we want.
 				if (!(e instanceof ApiError && e.code === 'session_not_found')) {
-					this.login = { ...this.login, phase: 'conflict', error: errorMessage(e) };
+					this.login = { ...this.login, phase: 'conflict', error: Api.errorMessage(e) };
 
 					return;
 				}
@@ -293,7 +310,7 @@ export class AccountStore {
 			this.showNotice('Login cancelled');
 		} catch (e) {
 			if (!(e instanceof ApiError && e.code === 'session_not_found')) {
-				this.error = errorMessage(e);
+				this.error = Api.errorMessage(e);
 			}
 		}
 	}
@@ -320,7 +337,7 @@ export class AccountStore {
 
 			await this.handleCompletionFailure(sessionId, result.error ?? 'Login failed');
 		} catch (e) {
-			await this.handleCompletionFailure(sessionId, errorMessage(e));
+			await this.handleCompletionFailure(sessionId, Api.errorMessage(e));
 		}
 	}
 
@@ -347,7 +364,7 @@ export class AccountStore {
 
 	private async finishLogin(accountId: string | undefined): Promise<void> {
 		const { reconnectAccountId } = this.login;
-		const existed = accountId ? this.accounts.some((account) => account.id === accountId) : false;
+		const existed = this.accounts.some((account) => account.id === accountId);
 		this.stopSessionPolling();
 		this.login = { ...idleLogin };
 		await this.refresh();
@@ -365,11 +382,7 @@ export class AccountStore {
 		}
 	}
 
-	private async mutate(
-		key: string,
-		action: () => Promise<AccountListResponse>,
-		messages: { notice: string; conflict?: string }
-	): Promise<boolean> {
+	private async mutate(key: string, action: () => Promise<AccountListResponse>, messages: MutationMessages): Promise<boolean> {
 		this.busy = key;
 		this.error = null;
 		this.clearNotice();
@@ -389,7 +402,7 @@ export class AccountStore {
 			if (e instanceof ApiError && e.code === 'revision_conflict' && messages.conflict) {
 				this.error = messages.conflict;
 			} else {
-				this.error = errorMessage(e);
+				this.error = Api.errorMessage(e);
 			}
 
 			// The list is probably stale (removed elsewhere, cooldown started, selection moved).
@@ -462,13 +475,13 @@ export class AccountStore {
 		return this.login.phase === 'awaiting' && !!this.login.sessionId && (this.provider === 'openai' || this.login.resumed);
 	}
 
-	private ensureSessionPolling(immediate = false): void {
+	private ensureSessionPolling(delay = SESSION_POLL_MS): void {
 		if (this.sessionPolling || this.attachments === 0 || !this.needsSessionPolling()) {
 			return;
 		}
 
 		this.sessionPolling = true;
-		this.scheduleSessionPoll(immediate ? 0 : SESSION_POLL_MS);
+		this.scheduleSessionPoll(delay);
 	}
 
 	private stopSessionPolling(): void {
@@ -541,19 +554,15 @@ export class AccountStore {
 			}
 
 			// Transient (e.g. API restarting): keep polling and surface the problem.
-			this.login = { ...this.login, error: errorMessage(e) };
+			this.login = { ...this.login, error: Api.errorMessage(e) };
 		}
 
 		this.scheduleSessionPoll(SESSION_POLL_MS);
 	}
 }
 
-const stores: Record<SubscriptionProvider, AccountStore> = {
+/** Module-level store per provider so login state survives provider tab switches. */
+export const accountStores: Record<SubscriptionProvider, AccountStore> = {
 	claude: new AccountStore('claude'),
 	openai: new AccountStore('openai')
 };
-
-/** Module-level store per provider so login state survives provider tab switches. */
-export function getAccountStore(provider: SubscriptionProvider): AccountStore {
-	return stores[provider];
-}

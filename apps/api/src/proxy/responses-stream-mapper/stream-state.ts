@@ -30,6 +30,7 @@ export interface StreamState {
 	toolCallIndex: number;
 	processedItemIds: Set<string>;
 	pendingFunctionCalls: Map<number, PendingFunctionCallState>;
+	pendingToolDeltas: Record<string, unknown>[];
 	sseKindCounts: Map<string, number>;
 	outputItemTypeAdded: Map<string, number>;
 	outputItemTypeDone: Map<string, number>;
@@ -37,7 +38,17 @@ export interface StreamState {
 	/** Usage from the terminal event, mapped to OpenAI field names. */
 	usage?: Record<string, number>;
 	/** Set when `terminal === 'failed'`. */
-	failure?: { message: string; type: string; code?: string; upstream?: Record<string, unknown> };
+	failure?: StreamFailure;
+}
+
+export interface StreamFailurePayload {
+	message: string;
+	type: string;
+	code?: string;
+}
+
+export interface StreamFailure extends StreamFailurePayload {
+	upstream?: Record<string, unknown>;
 }
 
 export class StreamStateFactory {
@@ -53,6 +64,7 @@ export class StreamStateFactory {
 			toolCallIndex: 0,
 			processedItemIds: new Set(),
 			pendingFunctionCalls: new Map(),
+			pendingToolDeltas: [],
 			sseKindCounts: new Map(),
 			outputItemTypeAdded: new Map(),
 			outputItemTypeDone: new Map(),

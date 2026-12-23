@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { OAuthAccounts, type OAuthAccountRow } from 'src/database/oauth-accounts';
+import { Requests } from 'src/database/requests';
 import { proxyRequest } from 'src/proxy/anthropic-client';
 import { OpenAiClient } from 'src/proxy/openai-client';
 import { SsePrecommitGate } from 'src/proxy/sse-precommit-gate';
@@ -173,6 +174,44 @@ describe('Claude SSE pre-commit gate', () => {
 		expect(body).toBe(overloaded);
 		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(a.id);
 		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull();
+	});
+
+	it('overloaded_error is not a usage limit even with rejected unified headers', async () => {
+		const a = add('claude', 'a');
+		add('claude', 'b');
+		const overloaded = anthropicEvent('error', { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } });
+		const fetchMock = vi.fn(() => Promise.resolve(sseResponse([overloaded], claudeLimitHeaders(SEC() + 900)).response));
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await proxyRequest('/v1/messages', claudeStreamBody, {});
+		const body = await readAll(result.response.body);
+
+		expect(body).toBe(overloaded);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull();
+	});
+
+	it('a started tool call is output: a later usage limit cools A down without a retry', async () => {
+		const a = add('claude', 'a');
+		add('claude', 'b');
+		const reset = SEC() + 900;
+		const toolStart = anthropicEvent('content_block_start', {
+			type: 'content_block_start',
+			index: 0,
+			content_block: { type: 'tool_use', id: 'toolu_1', name: 'Read', input: {} }
+		});
+		const chunks = [claudeSuccess('')[0], toolStart, claudeLimitEvent];
+		const fetchMock = vi.fn(() => Promise.resolve(sseResponse(chunks, claudeLimitHeaders(reset)).response));
+		vi.stubGlobal('fetch', fetchMock);
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		const { response, context } = await proxyRequest('/v1/messages', claudeStreamBody, {});
+		const { stream } = OpenAIStreamHandler.createStreamResponse(response, 'tool', 'claude-sonnet', context);
+		await readAll(stream);
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBe(reset * 1000);
+		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(a.id);
 	});
 
 	it('rate_limit_error without unified rejection headers is throttling, not a usage limit', async () => {
@@ -381,6 +420,57 @@ describe('Codex SSE gate and failure surfacing', () => {
 		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull();
 	});
 
+	it.each([
+		{ code: 'server_error', calls: 1, rotated: false, activeToken: 'token-a' },
+		{ code: 'rate_limit_exceeded', calls: 2, rotated: true, activeToken: 'token-b' }
+	])('early $code with a fully used window → rotated: $rotated', async ({ code, calls, rotated, activeToken }) => {
+		const a = add('openai', 'a');
+		add('openai', 'b');
+		const reset = SEC() + 900;
+		const failed = codexEvent({ type: 'response.failed', response: { error: { code, message: 'failed' } } });
+		const headers = { 'x-codex-primary-used-percent': '100', 'x-codex-primary-reset-at': String(reset) };
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(sseResponse([failed], headers).response)
+			.mockResolvedValueOnce(sseResponse(codexText('from-b')).response);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await OpenAiClient.proxy(codexBody(true));
+		const out = await readAll(result.response.body);
+
+		expect(fetchMock).toHaveBeenCalledTimes(calls);
+		expect(out.includes('from-b')).toBe(rotated);
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil === reset * 1000).toBe(rotated);
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil === null).toBe(!rotated);
+		expect(OAuthAccounts.active('openai')?.accessToken).toBe(activeToken);
+	});
+
+	it.each([
+		{
+			name: 'streaming, after a function call started',
+			stream: true,
+			first: { type: 'response.output_item.added', item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'Read' } },
+			status: 200
+		},
+		{ name: 'buffered, after text', stream: false, first: { type: 'response.output_text.delta', delta: 'half' }, status: 429 }
+	])('usage limit $name → no retry, A cooled down', async ({ stream, first, status }) => {
+		const a = add('openai', 'a');
+		add('openai', 'b');
+		const reset = SEC() + 900;
+		const limit = codexEvent({ type: 'error', error: { type: 'usage_limit_reached', message: 'limit hit', resets_at: reset } });
+		const fetchMock = vi.fn(() => Promise.resolve(sseResponse([codexEvent(first), limit]).response));
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await OpenAiClient.proxy(codexBody(stream));
+		const out = await readAll(result.response.body);
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(result.response.status).toBe(status);
+		expect(out).toContain('limit hit');
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBe(reset * 1000);
+		expect(OAuthAccounts.policy('openai').activeAccountId).toBe(a.id);
+	});
+
 	it('buffered path: stream without a terminal event is an error, not an empty success', async () => {
 		add('openai', 'a');
 		vi.stubGlobal(
@@ -409,10 +499,13 @@ describe('Codex SSE gate and failure surfacing', () => {
 			)
 		);
 		vi.stubGlobal('fetch', fetchMock);
+		const record = vi.spyOn(Requests, 'record');
 
 		const result = await OpenAiClient.proxy(codexBody(true));
 		const out = await readAll(result.response.body);
 
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(record.mock.calls[0][0]).toMatchObject({ source: 'error', stream: true, error: 'limit hit' });
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(out).toContain('"content":"partial"');
 		expect(out).toContain('"code":"usage_limit_reached"');

@@ -5,8 +5,9 @@ import { logger } from 'src/utils/logger';
 import { config } from '../config';
 import { OAuthAccounts } from '../database/oauth-accounts';
 
+import { AccountAuthError } from './account-auth-error';
 import { AccountLoginSessions } from './account-login-sessions';
-import { AccountRefreshRejected, AccountTokenService } from './account-token-service';
+import { AccountTokenService, type RefreshResult } from './account-token-service';
 
 import type { OAuthCredentials } from './base-provider';
 import type { AuthStatus, LoginStart, TokenInfo, TokenRefreshResponse } from '../types/index';
@@ -40,10 +41,20 @@ export class OAuth {
 
 	static async completeLogin(codeInput: string, sessionId: string): Promise<AccountLoginCompleteResponse> {
 		const session = AccountLoginSessions.claim(sessionId, 'claude');
-		if (!session) return { ok: false, error: 'Session not found, expired, or already used' };
+
+		if (!session) {
+			const missing: AccountLoginCompleteResponse = { ok: false, error: 'Session not found, expired, or already used' };
+
+			return missing;
+		}
+
 		try {
 			const [code, suppliedState] = codeInput.trim().split('#');
-			if (suppliedState && suppliedState !== sessionId) throw new Error('OAuth state mismatch');
+
+			if (suppliedState && suppliedState !== sessionId) {
+				throw new Error('OAuth state mismatch');
+			}
+
 			const response = await fetch(config.claude.oauth.tokenUrl, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -56,11 +67,23 @@ export class OAuth {
 					code_verifier: session.verifier
 				})
 			});
-			if (!response.ok) throw new Error(`Token exchange failed: ${response.status}`);
+
+			if (!response.ok) {
+				throw new Error(`Token exchange failed: ${response.status}`);
+			}
+
 			const data: TokenExchangeResponse = await response.json();
-			if (!data.account?.uuid || !data.access_token || !Number.isFinite(data.expires_in))
+
+			if (!data.account?.uuid || !data.access_token || !Number.isFinite(data.expires_in)) {
 				throw new Error('Provider returned invalid credentials or identity');
-			if (!AccountLoginSessions.pending(session)) return { ok: false, error: 'Login cancelled or expired' };
+			}
+
+			if (!AccountLoginSessions.pending(session)) {
+				const expired: AccountLoginCompleteResponse = { ok: false, error: 'Login cancelled or expired' };
+
+				return expired;
+			}
+
 			const row = OAuthAccounts.saveLogin(
 				'claude',
 				{
@@ -75,13 +98,21 @@ export class OAuth {
 			AccountLoginSessions.finish(session, row.id);
 			logger.log(`✓ Claude OAuth login saved account ${row.id}`);
 
-			return { ok: true, email: row.email ?? undefined, accountId: row.id };
+			const saved: AccountLoginCompleteResponse = { ok: true, email: row.email ?? undefined, accountId: row.id };
+
+			return saved;
 		} catch (error) {
-			const message = error instanceof Error ? error.message : 'Login failed';
+			let message = 'Login failed';
+
+			if (error instanceof Error) {
+				message = error.message;
+			}
+
 			logger.error(`Claude OAuth login failed: ${message}`);
 			AccountLoginSessions.finish(session, undefined, message);
+			const failed: AccountLoginCompleteResponse = { ok: false, error: message };
 
-			return { ok: false, error: message };
+			return failed;
 		}
 	}
 
@@ -97,28 +128,51 @@ export class OAuth {
 		return Date.now() >= expiresAt - 5 * 60_000;
 	}
 
-	private static async exchangeRefresh(refreshToken: string) {
+	private static async exchangeRefresh(refreshToken: string): Promise<RefreshResult | null> {
 		const response = await fetch(config.claude.oauth.tokenUrl, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: config.claude.clientId })
 		});
+
 		if (!response.ok) {
 			const body: { error?: string } | null = await response.json().catch(() => null);
-			if (response.status === 401 || body?.error === 'invalid_grant') throw new AccountRefreshRejected('Refresh rejected');
+
+			if (response.status === 401 || body?.error === 'invalid_grant') {
+				throw new AccountAuthError('refresh_rejected', 'Refresh rejected');
+			}
 
 			return null;
 		}
-		const data: TokenRefreshResponse = await response.json();
-		if (!data.access_token || !Number.isFinite(data.expires_in)) return null;
 
-		return { accessToken: data.access_token, refreshToken: data.refresh_token, expiresAt: Date.now() + data.expires_in * 1000 };
+		const data: TokenRefreshResponse = await response.json();
+
+		if (!data.access_token || !Number.isFinite(data.expires_in)) {
+			return null;
+		}
+
+		const refreshed: RefreshResult = {
+			accessToken: data.access_token,
+			refreshToken: data.refresh_token,
+			expiresAt: Date.now() + data.expires_in * 1000
+		};
+
+		return refreshed;
 	}
 
 	private static tokenInfo(credentials: OAuthCredentials | null): AccountTokenInfo | null {
-		return credentials
-			? { ...credentials, refreshToken: credentials.refreshToken ?? '', expiresAt: credentials.expiresAt ?? 0, isExpired: false }
-			: null;
+		if (!credentials) {
+			return null;
+		}
+
+		const info: AccountTokenInfo = {
+			...credentials,
+			refreshToken: credentials.refreshToken ?? '',
+			expiresAt: credentials.expiresAt ?? 0,
+			isExpired: false
+		};
+
+		return info;
 	}
 
 	/**
@@ -147,7 +201,11 @@ export class OAuth {
 	static async refreshToken(refreshTokenValue: string): Promise<AccountTokenInfo | null> {
 		const row = OAuthAccounts.list('claude').find((account) => account.refreshToken === refreshTokenValue);
 
-		return row ? this.refreshAccountToken(row.id, row.credentialVersion) : null;
+		if (!row) {
+			return null;
+		}
+
+		return this.refreshAccountToken(row.id, row.credentialVersion);
 	}
 
 	// No-op — token state is DB-backed, no in-memory cache to clear
@@ -157,12 +215,17 @@ export class OAuth {
 	static getAuthStatus(): AuthStatus {
 		const row = OAuthAccounts.active('claude');
 
-		return { authenticated: !!row && !row.needsLogin, email: row?.email ?? undefined };
+		const status: AuthStatus = { authenticated: !!row && !row.needsLogin, email: row?.email ?? undefined };
+
+		return status;
 	}
 
 	/** Legacy logout: removes only the active account (the next eligible one becomes active). */
 	static logout(): void {
 		const row = OAuthAccounts.active('claude');
-		if (row) OAuthAccounts.remove('claude', row.id);
+
+		if (row) {
+			OAuthAccounts.remove('claude', row.id);
+		}
 	}
 }

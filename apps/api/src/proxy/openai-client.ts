@@ -4,11 +4,19 @@ import { OpenAIOAuthService } from '../auth/openai/openai-oauth-service';
 import { config } from '../config';
 import { Settings } from '../database/app-settings';
 import { Requests } from '../database/requests';
+import { DEFAULT_STREAM_TIMING } from '../streaming/openai-stream-handler';
+import { SseKeepalive } from '../streaming/sse-keepalive';
 
 import { AccountFallback } from './account-fallback';
 import { ResponsesBodyBuilder } from './responses-input-normalizer/build-body';
 import { ResponsesModelResolver } from './responses-input-normalizer/resolve-model';
-import { ResponsesSseProcessor, StreamDiagnostics, StreamStateFactory, type StreamState } from './responses-stream-mapper';
+import {
+	ResponsesSseProcessor,
+	StreamChunkMapper,
+	StreamDiagnostics,
+	StreamStateFactory,
+	type StreamState
+} from './responses-stream-mapper';
 import { SsePrecommitGate } from './sse-precommit-gate';
 import { UsageLimitClassifier } from './usage-limit-classifier';
 
@@ -27,7 +35,31 @@ interface ProxyOpenAiResult {
 	context: RequestContext;
 }
 
+interface PinnedAttempt {
+	response: Response;
+	credentials: OAuthCredentials;
+}
+
+interface CodexError {
+	message: string;
+	type: string;
+	code?: string;
+}
+
+interface BufferedResult {
+	response: Response;
+	failed: boolean;
+}
+
+interface StreamTelemetry {
+	state: StreamState;
+	context: RequestContext;
+	recorded: boolean;
+}
+
 export class OpenAiClient {
+	static keepaliveIntervalMs = DEFAULT_STREAM_TIMING.keepaliveIntervalMs;
+
 	static async proxy(body: OpenAIChatRequest, signal?: AbortSignal): Promise<ProxyOpenAiResult> {
 		const startTime = Date.now();
 		const model = body.model;
@@ -44,9 +76,18 @@ export class OpenAiClient {
 				// Account-scoped refresh service (dedupes concurrent refreshes, respects needs-login state).
 				getCredentials: async (localAccountId) => {
 					const creds = await OpenAIOAuthService.getValidToken(localAccountId);
-					if (creds?.accessToken && !creds.accountId) missingWorkspace = true;
 
-					return creds?.accessToken && creds.accountId ? creds : null;
+					if (!creds?.accessToken) {
+						return null;
+					}
+
+					if (!creds.accountId) {
+						missingWorkspace = true;
+
+						return null;
+					}
+
+					return creds;
 				},
 				send: (creds) => this.sendPinned(requestBody, creds, signal),
 				// Codex always streams SSE: explicit early usage-limit events rotate before commit.
@@ -59,17 +100,20 @@ export class OpenAiClient {
 
 				return this.errorResult(model, startTime, 499, { message: 'Client closed request', type: 'client_closed_request' });
 			}
+
 			logger.error(`ChatGPT Codex request failed: ${String(error)}`);
 
 			return this.errorResult(model, startTime, 502, { message: `ChatGPT request failed: ${String(error)}`, type: 'api_error' });
 		}
 
 		if (outcome.kind === 'no_credentials') {
-			return this.authErrorResult(
-				model,
-				startTime,
-				missingWorkspace ? 'ChatGPT account id missing. Re-login to refresh your ChatGPT token.' : 'Not authenticated with OpenAI'
-			);
+			let message = 'Not authenticated with OpenAI';
+
+			if (missingWorkspace) {
+				message = 'ChatGPT account id missing. Re-login to refresh your ChatGPT token.';
+			}
+
+			return this.authErrorResult(model, startTime, message);
 		}
 
 		if (outcome.kind === 'limited') {
@@ -93,36 +137,32 @@ export class OpenAiClient {
 	}
 
 	/** One Codex attempt pinned to `creds`' account, with one same-account refresh retry on 401. */
-	private static async sendPinned(
-		requestBody: string,
-		creds: OAuthCredentials,
-		signal?: AbortSignal
-	): Promise<{ response: Response; credentials: OAuthCredentials }> {
+	private static async sendPinned(requestBody: string, creds: OAuthCredentials, signal?: AbortSignal): Promise<PinnedAttempt> {
 		const response = await this.fetchCodexResponses(requestBody, creds.accessToken, creds.accountId!, signal);
+		const attempt: PinnedAttempt = { response, credentials: creds };
 
-		if (response.status !== 401 || !creds.localAccountId) return { response, credentials: creds };
+		if (response.status !== 401 || !creds.localAccountId) {
+			return attempt;
+		}
 
 		await response.body?.cancel().catch(() => undefined);
 		logger.log(`ChatGPT Codex 401: refreshing token for account ${creds.localAccountId}`);
 		const refreshed = await OpenAIOAuthService.refreshAccountToken(creds.localAccountId, creds.credentialVersion);
 
 		if (!refreshed?.accessToken || !refreshed.accountId) {
-			return {
-				response: new Response(
-					JSON.stringify({ error: { message: 'ChatGPT OAuth token invalid', type: 'authentication_error' } }),
-					{
-						status: 401,
-						headers: { 'content-type': 'application/json' }
-					}
-				),
-				credentials: creds
-			};
+			const error: CodexError = { message: 'ChatGPT OAuth token invalid', type: 'authentication_error' };
+			attempt.response = new Response(JSON.stringify({ error }), {
+				status: 401,
+				headers: { 'content-type': 'application/json' }
+			});
+
+			return attempt;
 		}
 
-		return {
-			response: await this.fetchCodexResponses(requestBody, refreshed.accessToken, refreshed.accountId, signal),
-			credentials: refreshed
-		};
+		attempt.response = await this.fetchCodexResponses(requestBody, refreshed.accessToken, refreshed.accountId, signal);
+		attempt.credentials = refreshed;
+
+		return attempt;
 	}
 
 	private static authErrorResult(model: string, startTime: number, message: string): ProxyOpenAiResult {
@@ -173,7 +213,7 @@ export class OpenAiClient {
 		model: string,
 		startTime: number,
 		status: number,
-		error: { message: string; type: string; code?: string },
+		error: CodexError,
 		headers: Record<string, string> = {}
 	): ProxyOpenAiResult {
 		return {
@@ -194,10 +234,8 @@ export class OpenAiClient {
 		return this.errorResult(model, startTime, response.status, error, AccountFallback.safeRetryHeaders(response.headers));
 	}
 
-	private static parseUpstreamError(status: number, errorText: string): { message: string; type: string; code?: string } {
-		let message = `ChatGPT API error (${status})`;
-		let type = 'api_error';
-		let code: string | undefined;
+	private static parseUpstreamError(status: number, errorText: string): CodexError {
+		const error: CodexError = { message: `ChatGPT API error (${status})`, type: 'api_error' };
 
 		try {
 			const errBody = JSON.parse(errorText) as {
@@ -209,16 +247,24 @@ export class OpenAiClient {
 				(value): value is string => typeof value === 'string' && value.trim() !== ''
 			);
 
-			if (candidate) message = candidate;
-			if (typeof errBody.error?.type === 'string' && errBody.error.type) type = errBody.error.type;
-			if (typeof errBody.error?.code === 'string' && errBody.error.code) code = errBody.error.code;
+			if (candidate) {
+				error.message = candidate;
+			}
+
+			if (typeof errBody.error?.type === 'string' && errBody.error.type) {
+				error.type = errBody.error.type;
+			}
+
+			if (typeof errBody.error?.code === 'string' && errBody.error.code) {
+				error.code = errBody.error.code;
+			}
 		} catch {
 			if (errorText.trim()) {
-				message = `${message}: ${errorText.slice(0, 500)}`;
+				error.message = `${error.message}: ${errorText.slice(0, 500)}`;
 			}
 		}
 
-		return code ? { message, type, code } : { message, type };
+		return error;
 	}
 
 	private static async successResult(
@@ -236,20 +282,28 @@ export class OpenAiClient {
 		if (stream) {
 			const context: RequestContext = { ...this.openAiContext(model, startTime), telemetryDeferred: true };
 
-			return { response: this.streamResponse(response, state, context, onStreamError), context };
+			const streamed: ProxyOpenAiResult = {
+				response: this.streamResponse(response, state, context, onStreamError),
+				context
+			};
+
+			return streamed;
 		}
 
 		const buffered = await this.bufferedResponse(response, state, normalizedModel, onStreamError);
+		const result: ProxyOpenAiResult = { response: buffered.response, context: this.openAiContext(model, startTime) };
 
-		return buffered.failed
-			? { response: buffered.response, context: this.errorContext(model, startTime) }
-			: { response: buffered.response, context: this.openAiContext(model, startTime) };
+		if (buffered.failed) {
+			result.context = this.errorContext(model, startTime);
+		}
+
+		return result;
 	}
 
 	/**
 	 * Converts the committed Codex SSE body to OpenAI chunks. Post-commit failures are never
 	 * replayed: `response.failed` / `error` reach the client as an error event without `[DONE]`,
-	 * and a stream ending without any terminal event is reported as an error, not success.
+	 * and a stream ending without any terminal event finishes with `length` and is recorded as an error.
 	 * Records exactly one analytics row with the terminal outcome when the stream ends.
 	 */
 	private static streamResponse(
@@ -260,81 +314,143 @@ export class OpenAiClient {
 	): Response {
 		const reader = response.body!.getReader();
 		const decoder = new TextDecoder();
+		const encoder = new TextEncoder();
+		const telemetry: StreamTelemetry = { state, context, recorded: false };
 		let cancelled = false;
-		let recorded = false;
+		let readerReleased = false;
+		let readerCancel: Promise<void> | undefined;
 
-		const recordOutcome = (error?: string) => {
-			if (recorded) return;
-			recorded = true;
-			Requests.record({
-				model: context.model,
-				source: error ? 'error' : context.source,
-				inputTokens: state.usage?.prompt_tokens ?? 0,
-				outputTokens: state.usage?.completion_tokens ?? 0,
-				stream: true,
-				latencyMs: Date.now() - context.startTime,
-				error: error?.slice(0, 500) ?? null
-			});
+		const cancelReader = (reason?: unknown): Promise<void> => {
+			if (readerReleased) {
+				return Promise.resolve();
+			}
+
+			readerCancel ??= reader
+				.cancel(reason)
+				.then(() => undefined)
+				.catch(() => undefined);
+
+			return readerCancel;
 		};
 
-		const streamBody = new ReadableStream<string>({
+		let keepalive: SseKeepalive | undefined;
+
+		const streamBody = new ReadableStream<Uint8Array>({
 			async start(controller) {
-				const emit = (text: string) => {
-					if (!cancelled) controller.enqueue(text);
+				const send = (data: unknown) => {
+					if (cancelled) {
+						return;
+					}
+
+					controller.enqueue(encoder.encode(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`));
+					keepalive?.touch();
 				};
+
+				// Tool deltas are withheld until response.completed, so keep Cursor's idle timer from firing meanwhile.
+				keepalive = new SseKeepalive(OpenAiClient.keepaliveIntervalMs, () => {
+					const delta: Record<string, unknown> = { content: '' };
+
+					if (!state.roleSent) {
+						delta.role = 'assistant';
+						state.roleSent = true;
+					}
+
+					send(StreamChunkMapper.chunk(state, delta, null));
+				});
+				keepalive.start();
 
 				try {
 					while (!cancelled && !state.terminal) {
 						const { done, value } = await reader.read();
-						if (done || cancelled) break;
+
+						if (cancelled || done) {
+							break;
+						}
 
 						for (const result of ResponsesSseProcessor.process(state, decoder.decode(value, { stream: true }))) {
-							if (result.type === 'chunk') {
-								emit(`data: ${JSON.stringify(result.data)}\n\n`);
-							} else if (result.type === 'done') {
-								emit('data: [DONE]\n\n');
+							if (result.type === 'done') {
+								send('[DONE]');
 							} else {
-								onStreamError(result.upstreamError);
-								emit(`data: ${JSON.stringify(result.data)}\n\n`);
+								if (result.type === 'error') {
+									onStreamError(result.upstreamError);
+								}
+
+								send(result.data);
 							}
 						}
 					}
 
-					if (cancelled) return;
+					if (cancelled) {
+						return;
+					}
+
 					if (state.terminal === 'failed') {
-						recordOutcome(state.failure?.message ?? 'ChatGPT stream failed');
+						OpenAiClient.recordOutcome(telemetry, state.failure?.message ?? 'ChatGPT stream failed');
 					} else if (!state.terminal) {
 						const message = 'ChatGPT stream ended before completion';
 						logger.error(`[Codex] ${message}`);
-						emit(`data: ${JSON.stringify({ error: { message, type: 'api_error', code: 'stream_incomplete' } })}\n\n`);
-						recordOutcome(message);
+						send(StreamChunkMapper.chunk(state, {}, 'length'));
+						send('[DONE]');
+						OpenAiClient.recordOutcome(telemetry, message);
 					} else {
-						recordOutcome();
+						OpenAiClient.recordOutcome(telemetry);
 					}
+
 					StreamDiagnostics.logFinished(state, 'stream');
 					controller.close();
 				} catch (error) {
-					if (cancelled) return;
+					if (cancelled) {
+						return;
+					}
+
 					logger.error(`[Codex] stream processing failed: ${String(error)}`);
-					recordOutcome(`Stream processing failed: ${String(error)}`);
+					OpenAiClient.recordOutcome(telemetry, `Stream processing failed: ${String(error)}`);
 					controller.error(error);
 				} finally {
-					// Stops the upstream body after a terminal event or failure (no-op when already done).
-					await reader.cancel().catch(() => undefined);
+					keepalive.stop();
+					// Not awaited: the client already has its terminal event, so upstream cancellation must not delay it.
+					void cancelReader();
+					readerReleased = true;
+					reader.releaseLock();
 				}
 			},
-			cancel(reason) {
+			async cancel(reason) {
 				cancelled = true;
+				keepalive?.stop();
 				logger.log(`[Codex] downstream cancelled stream: ${String(reason)}`);
-				recordOutcome('Client cancelled stream');
-
-				return reader.cancel(reason).catch(() => undefined);
+				OpenAiClient.recordOutcome(telemetry, 'Client cancelled stream');
+				await cancelReader(reason);
 			}
 		});
 
 		return new Response(streamBody, {
 			status: 200,
 			headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' }
+		});
+	}
+
+	/** Writes the stream's single analytics row; later calls for the same stream do nothing. */
+	private static recordOutcome(telemetry: StreamTelemetry, error?: string): void {
+		if (telemetry.recorded) {
+			return;
+		}
+
+		telemetry.recorded = true;
+		const { state, context } = telemetry;
+		let source = context.source;
+
+		if (error) {
+			source = 'error';
+		}
+
+		Requests.record({
+			model: context.model,
+			source,
+			inputTokens: state.usage?.prompt_tokens ?? 0,
+			outputTokens: state.usage?.completion_tokens ?? 0,
+			stream: true,
+			latencyMs: Date.now() - context.startTime,
+			error: error?.slice(0, 500) ?? null
 		});
 	}
 
@@ -349,7 +465,7 @@ export class OpenAiClient {
 		state: StreamState,
 		normalizedModel: string,
 		onStreamError: (error: Record<string, unknown> | undefined) => void
-	): Promise<{ response: Response; failed: boolean }> {
+	): Promise<BufferedResult> {
 		let fullContent = '';
 		let finishReason = 'stop';
 		const reader = response.body!.getReader();
@@ -368,11 +484,21 @@ export class OpenAiClient {
 						onStreamError(result.upstreamError);
 						continue;
 					}
-					if (result.type !== 'chunk') continue;
+
+					if (result.type !== 'chunk') {
+						continue;
+					}
+
 					const choice = (result.data as { choices?: { delta?: { content?: string | null }; finish_reason?: string | null }[] })
 						?.choices?.[0];
-					if (typeof choice?.delta?.content === 'string') fullContent += choice.delta.content;
-					if (typeof choice?.finish_reason === 'string') finishReason = choice.finish_reason;
+
+					if (typeof choice?.delta?.content === 'string') {
+						fullContent += choice.delta.content;
+					}
+
+					if (typeof choice?.finish_reason === 'string') {
+						finishReason = choice.finish_reason;
+					}
 				}
 			}
 		} finally {
@@ -387,22 +513,24 @@ export class OpenAiClient {
 				type: 'api_error',
 				code: 'stream_incomplete'
 			};
-			const limited =
-				UsageLimitClassifier.classifyStreamError('openai', response.headers, failure.upstream).kind === 'usage_limit';
-			const error = failure.code
-				? { message: failure.message, type: failure.type, code: failure.code }
-				: { message: failure.message, type: failure.type };
+			const limit = UsageLimitClassifier.classifyStreamError('openai', response.headers, failure.upstream);
+			// JSON.stringify drops an undefined code, so the client sees `code` only when upstream sent one.
+			const error: CodexError = { message: failure.message, type: failure.type, code: failure.code };
+			let status = 502;
 
-			return {
-				response: new Response(JSON.stringify({ error }), {
-					status: limited ? 429 : 502,
-					headers: { 'Content-Type': 'application/json' }
-				}),
+			if (limit.kind === 'usage_limit') {
+				status = 429;
+			}
+
+			const failed: BufferedResult = {
+				response: new Response(JSON.stringify({ error }), { status, headers: { 'Content-Type': 'application/json' } }),
 				failed: true
 			};
+
+			return failed;
 		}
 
-		return {
+		const completed: BufferedResult = {
 			response: new Response(
 				JSON.stringify({
 					id: state.id,
@@ -419,6 +547,8 @@ export class OpenAiClient {
 			),
 			failed: false
 		};
+
+		return completed;
 	}
 
 	private static errorContext(model: string, startTime: number): RequestContext {

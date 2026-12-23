@@ -114,6 +114,39 @@ describe('account-scoped tokens', () => {
 		expect(OAuthAccounts.view('claude').accounts[0].availability).toBe('needs_login');
 	});
 
+	it.each([
+		{ name: 'still valid', remainingMs: 60_000, expected: 'stored' },
+		{ name: 'expired', remainingMs: -1, expected: undefined }
+	])('transient refresh failure with a stored token that is $name', async ({ remainingMs, expected }) => {
+		const a = add('a');
+		OAuthAccounts.updateCredentials(a.id, a.credentialVersion, {
+			accessToken: 'stored',
+			refreshToken: 'refresh-a',
+			expiresAt: Date.now() + remainingMs
+		});
+		const fetchMock = vi.fn(() => Promise.resolve(new Response('{}', { status: 503 })));
+		vi.stubGlobal('fetch', fetchMock);
+
+		const token = await OAuth.getValidToken(a.id);
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(token?.accessToken).toBe(expected);
+		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(false);
+	});
+
+	it('marks needs-login when there is no refresh token to use', async () => {
+		const a = add('a');
+		OAuthAccounts.updateCredentials(a.id, a.credentialVersion, { accessToken: 'stored', refreshToken: null, expiresAt: 0 });
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+
+		const token = await OAuth.getValidToken(a.id);
+
+		expect(token).toBeNull();
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(true);
+	});
+
 	it('pins the Claude 401 retry to the account the request used', async () => {
 		const a = add('a');
 		const b = add('b');
@@ -206,6 +239,24 @@ describe('Claude login sessions', () => {
 		expect(OAuthAccounts.get(a.id)?.accessToken).toBe('fresh');
 	});
 
+	it('stays pending at 14 minutes and expires at 15 without exchanging the code', async () => {
+		const start = Date.now();
+		const now = vi.spyOn(Date, 'now').mockReturnValue(start);
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+		const login = await OAuth.startLogin();
+
+		now.mockReturnValue(start + 14 * 60_000);
+		expect(OAuth.getSession(login.sessionId)?.status).toBe('pending');
+
+		now.mockReturnValue(start + 15 * 60_000);
+		const completed = await OAuth.completeLogin(`code#${login.sessionId}`, login.sessionId);
+
+		expect(completed.ok).toBe(false);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(OAuth.getSession(login.sessionId)).toMatchObject({ status: 'failed', error: 'Login session expired' });
+	});
+
 	it('rejects reconnecting another identity', async () => {
 		const a = add('a');
 		const login = await OAuth.startLogin(a.id);
@@ -231,6 +282,96 @@ describe('OpenAI login sessions', () => {
 		expect(lateCompletion.ok).toBe(false);
 		const next = await OpenAIOAuthService.startLogin();
 		await OpenAIOAuthService.cancelLogin(next.sessionId);
+	});
+
+	it.each([
+		{
+			name: 'wrong path',
+			url: '/other?code=c&state=SESSION',
+			status: 404,
+			body: 'Not found',
+			session: { status: 'pending' },
+			saved: 0,
+			stops: 0
+		},
+		{
+			name: 'foreign state',
+			url: 'CALLBACK?code=c&state=other',
+			status: 400,
+			body: 'Invalid login session',
+			session: { status: 'pending' },
+			saved: 0,
+			stops: 0
+		},
+		{
+			name: 'provider denial',
+			url: 'CALLBACK?error=access_denied&state=SESSION',
+			status: 400,
+			body: '<h1>Error</h1>',
+			session: { status: 'failed', error: 'Provider denied authorization' },
+			saved: 0,
+			stops: 1
+		},
+		{
+			name: 'missing code',
+			url: 'CALLBACK?state=SESSION',
+			status: 400,
+			body: '<h1>Error</h1>',
+			session: { status: 'failed', error: 'Missing authorization code' },
+			saved: 0,
+			stops: 1
+		},
+		{
+			name: 'valid code',
+			url: 'CALLBACK?code=c&state=SESSION',
+			status: 200,
+			body: '<h1>Connected!</h1>',
+			session: { status: 'succeeded' },
+			saved: 1,
+			stops: 1
+		}
+	])('callback with $name → $status', async ({ url, status, body, session, saved, stops }) => {
+		vi.spyOn(OpenAIOAuthClient, 'exchangeCode').mockResolvedValue({
+			access_token: 'b-access',
+			refresh_token: 'b-refresh',
+			id_token: idToken('b'),
+			expires_in: 3600
+		});
+		const listen = vi.spyOn(OpenAICallbackServer, 'start').mockResolvedValue();
+		const stop = vi.spyOn(OpenAICallbackServer, 'stop').mockResolvedValue();
+		const login = await OpenAIOAuthService.startLogin();
+		const onCallback = listen.mock.calls[0][0];
+		stop.mockClear();
+		const response = { statusCode: 0, setHeader: vi.fn(), end: vi.fn() };
+		const callbackPath = '/auth/callback';
+
+		await onCallback(url.replace('CALLBACK', callbackPath).replace('SESSION', login.sessionId), callbackPath, response as never);
+
+		expect(response.statusCode).toBe(status);
+		expect(response.end).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(body));
+		expect(OpenAIOAuthService.getSession(login.sessionId)).toMatchObject(session);
+		expect(OAuthAccounts.list('openai')).toHaveLength(saved);
+		expect(stop).toHaveBeenCalledTimes(stops);
+	});
+
+	it('expires after 10 minutes, frees the login slot, and is forgotten 30 minutes later', async () => {
+		const start = Date.now();
+		const now = vi.spyOn(Date, 'now').mockReturnValue(start);
+		const login = await OpenAIOAuthService.startLogin();
+
+		now.mockReturnValue(start + 10 * 60_000 - 1);
+		await expect(OpenAIOAuthService.startLogin()).rejects.toMatchObject({ pendingSessionId: login.sessionId });
+
+		now.mockReturnValue(start + 10 * 60_000);
+		const next = await OpenAIOAuthService.startLogin();
+		expect(next.sessionId).not.toBe(login.sessionId);
+		expect(OpenAIOAuthService.getSession(login.sessionId)).toMatchObject({ status: 'failed', error: 'Login session expired' });
+
+		now.mockReturnValue(start + 40 * 60_000 - 1);
+		expect(OpenAIOAuthService.getSession(login.sessionId)).toBeDefined();
+
+		now.mockReturnValue(start + 40 * 60_000);
+		expect(OpenAIOAuthService.getSession(login.sessionId)).toBeUndefined();
 	});
 
 	it('completes a new login by session even when another account is already connected', async () => {

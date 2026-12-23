@@ -1,6 +1,6 @@
 import { logger } from 'src/utils/logger';
 
-import { OAuthAccounts, type OAuthAccountRow } from '../database/oauth-accounts';
+import { OAuthAccounts, PROVIDER_LABEL, type OAuthAccountRow } from '../database/oauth-accounts';
 
 import { UsageLimitClassifier, type UsageLimitClassification } from './usage-limit-classifier';
 
@@ -21,6 +21,12 @@ export interface InspectedAttempt {
 	limit?: UsageLimitClassification;
 }
 
+/** A final upstream response and the credentials it was sent with. */
+export interface PinnedAttempt<C extends PinnedCredentials> {
+	response: Response;
+	credentials: C;
+}
+
 export interface AccountFallbackOptions<C extends PinnedCredentials> {
 	provider: SubscriptionProvider;
 	/** Valid credentials for exactly this local account (refreshing if needed), or null. */
@@ -29,7 +35,7 @@ export interface AccountFallbackOptions<C extends PinnedCredentials> {
 	 * One upstream attempt pinned to `credentials`, including the same-account 401 refresh retry.
 	 * Returns the final response and the credentials it was sent with (refreshed ones after a retry).
 	 */
-	send: (credentials: C) => Promise<{ response: Response; credentials: C }>;
+	send: (credentials: C) => Promise<PinnedAttempt<C>>;
 	/**
 	 * Decides whether a response is a usage limit. Defaults to `AccountFallback.inspectHttp`
 	 * (HTTP status/headers/body). A streaming pre-commit gate can wrap it to also peek at early SSE
@@ -67,7 +73,7 @@ interface LimitRecord {
 	headers: Record<string, string>;
 }
 
-const PROVIDER_LABEL: Record<SubscriptionProvider, string> = { claude: 'Claude', openai: 'ChatGPT' };
+const NO_CREDENTIALS = { kind: 'no_credentials' } as const;
 
 /** Hop-by-hop / representation headers that are stale once a body has been read and re-wrapped. */
 const STALE_HEADERS = new Set(['content-length', 'content-encoding', 'transfer-encoding', 'connection', 'keep-alive']);
@@ -77,11 +83,6 @@ const ERROR_BODY_LIMIT = 64 * 1024;
 
 /** Upstream retry hints that are safe to forward to the client. */
 const SAFE_RETRY_HEADERS = ['retry-after', 'retry-after-ms', 'x-should-retry'];
-
-async function release(response: Response): Promise<void> {
-	if (response.bodyUsed || !response.body) return;
-	await response.body.cancel().catch(() => undefined);
-}
 
 export class AccountFallback {
 	/**
@@ -106,18 +107,29 @@ export class AccountFallback {
 
 			if (!fresh || !OAuthAccounts.isEligible(fresh)) {
 				const coolingDown = !!fresh && !fresh.needsLogin;
+
 				// Only usage limits rotate accounts: an unusable (needs-login / removed) first account keeps the legacy 401.
-				if (!coolingDown && !lastLimit) return { kind: 'no_credentials' };
-				if (coolingDown) lastLimit = { accountId: fresh.id, reason: fresh.cooldownReason ?? 'cooling_down', headers: {} };
-				const reason = coolingDown ? 'cooling_down' : fresh ? 'needs_login' : 'removed';
+				if (!coolingDown && !lastLimit) {
+					return NO_CREDENTIALS;
+				}
+
+				if (coolingDown) {
+					lastLimit = { accountId: fresh.id, reason: fresh.cooldownReason ?? 'cooling_down', headers: {} };
+				}
+
+				const reason = this.unavailableReason(fresh);
 				logger.log(`[accounts] ${provider} account ${account.id} unavailable (${reason}), skipping`);
 				current = this.advance(provider, revision, account.id, reason, attempted);
 				continue;
 			}
 
 			const credentials = await options.getCredentials(account.id);
+
 			if (!credentials || (credentials.localAccountId !== undefined && credentials.localAccountId !== account.id)) {
-				if (!lastLimit) return { kind: 'no_credentials' };
+				if (!lastLimit) {
+					return NO_CREDENTIALS;
+				}
+
 				logger.log(`[accounts] ${provider} account ${account.id} has no usable credentials, skipping`);
 				current = this.advance(provider, revision, account.id, 'no_credentials', attempted);
 				continue;
@@ -128,30 +140,60 @@ export class AccountFallback {
 			const inspected = await inspect(sent.response);
 
 			if (!inspected.limit) {
-				if (attempted.size > 1) logger.log(`[accounts] ${provider} request served by fallback account ${account.id}`);
+				if (attempted.size > 1) {
+					logger.log(`[accounts] ${provider} request served by fallback account ${account.id}`);
+				}
 
-				return {
+				const served: AccountFallbackOutcome<C> = {
 					kind: 'response',
 					response: inspected.response,
 					credentials: sent.credentials,
 					accountId: account.id,
 					attempts: attempted.size
 				};
+
+				return served;
 			}
 
 			const { limit } = inspected;
-			await release(sent.response);
-			await release(inspected.response);
+			await this.release(sent.response);
+			await this.release(inspected.response);
 			const until = limit.resetAt ?? Date.now();
 			OAuthAccounts.markCooldown(account.id, until, limit.reason, limit.estimated, sent.credentials.credentialVersion);
 			lastLimit = { accountId: account.id, reason: limit.reason, headers: this.safeRetryHeaders(sent.response.headers) };
 			logger.log(
-				`[accounts] ${provider} account ${account.id} usage limit (${limit.reason}); cooldown until ${new Date(until).toISOString()}${limit.estimated ? ' (estimated)' : ''}`
+				`[accounts] ${provider} account ${account.id} usage limit (${limit.reason}); cooldown until ${this.describeTime(until, limit.estimated)}`
 			);
 			current = this.advance(provider, revision, account.id, limit.reason, attempted);
 		}
 
-		return lastLimit ? this.limitedOutcome(provider, lastLimit) : { kind: 'no_credentials' };
+		if (lastLimit) {
+			return this.limitedOutcome(provider, lastLimit);
+		}
+
+		return NO_CREDENTIALS;
+	}
+
+	private static unavailableReason(account: OAuthAccountRow | undefined): string {
+		if (!account) {
+			return 'removed';
+		}
+
+		if (account.needsLogin) {
+			return 'needs_login';
+		}
+
+		return 'cooling_down';
+	}
+
+	private static describeTime(timestamp: number, estimated: boolean): string {
+		const time = new Date(timestamp).toISOString();
+
+		if (estimated) {
+			return `${time} (estimated)`;
+		}
+
+		return time;
 	}
 
 	/**
@@ -160,29 +202,52 @@ export class AccountFallback {
 	 * non-limit 429 is rebuilt with the same status/body and stale length/encoding headers removed.
 	 */
 	static async inspectHttp(provider: SubscriptionProvider, response: Response): Promise<InspectedAttempt> {
-		if (response.status !== 429) return { response };
+		const attempt: InspectedAttempt = { response };
+
+		if (response.status !== 429) {
+			return attempt;
+		}
+
 		const text = await this.readBounded(response);
 		let body: unknown;
+
 		try {
-			body = text ? JSON.parse(text) : undefined;
+			body = JSON.parse(text);
 		} catch {
 			body = undefined;
 		}
-		const classification = UsageLimitClassifier.classify(provider, { status: response.status, headers: response.headers, body });
-		if (classification.kind === 'usage_limit') return { response, limit: classification };
 
-		return {
-			response: new Response(text, {
-				status: response.status,
-				statusText: response.statusText,
-				headers: this.sanitizeHeaders(response.headers)
-			})
-		};
+		const classification = UsageLimitClassifier.classify(provider, { status: response.status, headers: response.headers, body });
+
+		if (classification.kind === 'usage_limit') {
+			attempt.limit = classification;
+
+			return attempt;
+		}
+
+		attempt.response = new Response(text, {
+			status: response.status,
+			statusText: response.statusText,
+			headers: this.sanitizeHeaders(response.headers)
+		});
+
+		return attempt;
+	}
+
+	private static async release(response: Response): Promise<void> {
+		if (response.bodyUsed || !response.body) {
+			return;
+		}
+
+		await response.body.cancel().catch(() => undefined);
 	}
 
 	/** Reads at most `ERROR_BODY_LIMIT` bytes of an error body, then cancels the rest. */
 	private static async readBounded(response: Response): Promise<string> {
-		if (!response.body) return '';
+		if (!response.body) {
+			return '';
+		}
+
 		const reader = response.body.getReader();
 		const decoder = new TextDecoder();
 		let text = '';
@@ -190,7 +255,11 @@ export class AccountFallback {
 		try {
 			while (size < ERROR_BODY_LIMIT) {
 				const { done, value } = await reader.read();
-				if (done) return text + decoder.decode();
+
+				if (done) {
+					return text + decoder.decode();
+				}
+
 				size += value.byteLength;
 				text += decoder.decode(value, { stream: true });
 			}
@@ -207,8 +276,11 @@ export class AccountFallback {
 	/** Copy of `headers` without hop-by-hop or stale representation headers. */
 	static sanitizeHeaders(headers: Headers): Headers {
 		const result = new Headers();
+
 		for (const [name, value] of headers.entries()) {
-			if (!STALE_HEADERS.has(name.toLowerCase())) result.append(name, value);
+			if (!STALE_HEADERS.has(name.toLowerCase())) {
+				result.append(name, value);
+			}
 		}
 
 		return result;
@@ -217,9 +289,13 @@ export class AccountFallback {
 	/** Retry hints from an upstream error response that are safe to forward downstream. */
 	static safeRetryHeaders(headers: Headers): Record<string, string> {
 		const result: Record<string, string> = {};
+
 		for (const name of SAFE_RETRY_HEADERS) {
 			const value = headers.get(name);
-			if (value !== null && /^[\w .,:+-]{1,64}$/.test(value)) result[name] = value;
+
+			if (value !== null && /^[\w .,:+-]{1,64}$/.test(value)) {
+				result[name] = value;
+			}
 		}
 
 		return result;
@@ -227,15 +303,34 @@ export class AccountFallback {
 
 	private static initialCandidate(provider: SubscriptionProvider): Candidate | undefined {
 		const { policy, account } = OAuthAccounts.selection(provider);
-		if (account) return { account, revision: policy.revision };
-		if (!policy.autoSwitch || policy.activeAccountId) return undefined;
+
+		if (account) {
+			const active: Candidate = { account, revision: policy.revision };
+
+			return active;
+		}
+
+		if (!policy.autoSwitch || policy.activeAccountId) {
+			return undefined;
+		}
+
 		// Nothing active (e.g. the last active account was removed while others were cooling down):
 		// adopt the first eligible saved account, CAS-guarded so a concurrent manual pick wins.
 		const first = OAuthAccounts.nextEligible(provider, null);
-		if (!first || !OAuthAccounts.compareAndSelect(provider, policy.revision, null, first.id, 'auto_recover')) return undefined;
+
+		if (!first || !OAuthAccounts.compareAndSelect(provider, policy.revision, null, first.id, 'auto_recover')) {
+			return undefined;
+		}
+
 		const after = OAuthAccounts.selection(provider);
 
-		return after.account?.id === first.id ? { account: after.account, revision: after.policy.revision } : undefined;
+		if (after.account?.id !== first.id) {
+			return undefined;
+		}
+
+		const recovered: Candidate = { account: after.account, revision: after.policy.revision };
+
+		return recovered;
 	}
 
 	/**
@@ -250,19 +345,31 @@ export class AccountFallback {
 		reason: string,
 		attempted: Set<string>
 	): Candidate | undefined {
-		if (!OAuthAccounts.policy(provider).autoSwitch) return undefined;
+		if (!OAuthAccounts.policy(provider).autoSwitch) {
+			return undefined;
+		}
+
 		const next = OAuthAccounts.switchToNextEligible(provider, revision, failedId, reason, attempted);
 		const after = OAuthAccounts.selection(provider);
 
 		if (next) {
 			logger.log(`[accounts] ${provider} switched active account ${failedId} → ${next.id} (${reason})`);
 
-			return { account: next, revision: after.account?.id === next.id ? after.policy.revision : revision + 1 };
+			const switched: Candidate = { account: next, revision: revision + 1 };
+
+			if (after.account?.id === next.id) {
+				switched.revision = after.policy.revision;
+			}
+
+			return switched;
 		}
+
 		if (after.account && !attempted.has(after.account.id) && OAuthAccounts.isEligible(after.account)) {
 			logger.log(`[accounts] ${provider} following concurrent selection ${after.account.id} after ${failedId} (${reason})`);
 
-			return { account: after.account, revision: after.policy.revision };
+			const followed: Candidate = { account: after.account, revision: after.policy.revision };
+
+			return followed;
 		}
 
 		return undefined;
@@ -273,26 +380,47 @@ export class AccountFallback {
 		const label = PROVIDER_LABEL[provider];
 		const autoSwitch = OAuthAccounts.policy(provider).autoSwitch;
 		const failed = OAuthAccounts.get(last.accountId, provider);
-		let retryAt: number | null;
+		let retryAt: number | null = null;
 		let estimated = false;
+		let message: string;
 
 		if (autoSwitch) {
 			retryAt = OAuthAccounts.earliestCooldownEnd(provider, now);
 			estimated = OAuthAccounts.list(provider).some((row) => row.cooldownUntil === retryAt && row.cooldownEstimated);
+			message = `All saved ${label} subscription accounts have reached their usage limit.`;
+
+			if (retryAt) {
+				message += ` Earliest retry: ${this.describeTime(retryAt, estimated)}.`;
+			} else {
+				message += ' Reconnect or add another account in Ungate.';
+			}
 		} else {
-			retryAt = failed?.cooldownUntil && failed.cooldownUntil > now ? failed.cooldownUntil : null;
 			estimated = !!failed?.cooldownEstimated;
+			message = `The active ${label} account`;
+
+			if (failed) {
+				message = `${label} account "${failed.label}"`;
+			}
+
+			message += ' has reached its usage limit and automatic account switching is off.';
+
+			if (failed?.cooldownUntil && failed.cooldownUntil > now) {
+				retryAt = failed.cooldownUntil;
+				message += ` Retry after ${this.describeTime(retryAt, estimated)}, or select another account in Ungate.`;
+			} else {
+				message += ' Select another account in Ungate.';
+			}
 		}
 
-		const when = retryAt ? `${new Date(retryAt).toISOString()}${estimated ? ' (estimated)' : ''}` : null;
-		const name = failed ? `"${failed.label}"` : 'The active account';
-		const message = autoSwitch
-			? `All saved ${label} subscription accounts have reached their usage limit.${when ? ` Earliest retry: ${when}.` : ' Reconnect or add another account in Ungate.'}`
-			: `${label} account ${name} has reached its usage limit and automatic account switching is off.${when ? ` Retry after ${when},` : ''} or select another account in Ungate.`;
 		// Upstream hints are kept, but retry-after reflects the earliest *account-wide* retry time when known.
 		const headers: Record<string, string> = { ...last.headers };
-		if (retryAt) headers['retry-after'] = String(Math.max(1, Math.ceil((retryAt - now) / 1000)));
 
-		return { kind: 'limited', message, reason: last.reason, retryAt, estimated, headers };
+		if (retryAt) {
+			headers['retry-after'] = String(Math.max(1, Math.ceil((retryAt - now) / 1000)));
+		}
+
+		const outcome: AccountFallbackOutcome<C> = { kind: 'limited', message, reason: last.reason, retryAt, estimated, headers };
+
+		return outcome;
 	}
 }

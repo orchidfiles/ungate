@@ -1,5 +1,7 @@
 import { OAuthAccounts, type OAuthAccountRow } from '../database/oauth-accounts';
 
+import { AccountAuthError } from './account-auth-error';
+
 import type { OAuthCredentials } from './base-provider';
 import type { SubscriptionProvider } from '@ungate/shared';
 
@@ -8,14 +10,15 @@ export interface RefreshResult {
 	refreshToken?: string | null;
 	expiresAt: number;
 }
-export class AccountRefreshRejected extends Error {}
+
+type RefreshExchange = (token: string) => Promise<RefreshResult | null>;
 
 /** Refresh deduplication and credential-generation CAS shared by both OAuth providers. */
 export class AccountTokenService {
 	private static inFlight = new Map<string, Promise<OAuthCredentials | null>>();
 
 	static credentials(row: OAuthAccountRow): OAuthCredentials {
-		return {
+		const credentials: OAuthCredentials = {
 			localAccountId: row.id,
 			credentialVersion: row.credentialVersion,
 			accessToken: row.accessToken,
@@ -25,6 +28,16 @@ export class AccountTokenService {
 			accountId: row.providerAccountId,
 			providerUserId: row.providerUserId
 		};
+
+		return credentials;
+	}
+
+	private static row(provider: SubscriptionProvider, id: string | undefined): OAuthAccountRow | undefined {
+		if (id) {
+			return OAuthAccounts.get(id, provider);
+		}
+
+		return OAuthAccounts.active(provider);
 	}
 
 	/**
@@ -35,16 +48,31 @@ export class AccountTokenService {
 		provider: SubscriptionProvider,
 		id: string | undefined,
 		buffer: number,
-		refresh: (token: string) => Promise<RefreshResult | null>
+		refresh: RefreshExchange
 	): Promise<OAuthCredentials | null> {
-		const row = id ? OAuthAccounts.get(id, provider) : OAuthAccounts.active(provider);
-		if (!row || row.needsLogin) return null;
-		if (Date.now() < (row.expiresAt ?? 0) - buffer) return this.credentials(row);
+		const row = this.row(provider, id);
+
+		if (!row || row.needsLogin) {
+			return null;
+		}
+
+		if (Date.now() < (row.expiresAt ?? 0) - buffer) {
+			return this.credentials(row);
+		}
+
 		const refreshed = await this.refresh(provider, row.id, refresh, row.credentialVersion);
-		if (refreshed) return refreshed;
+
+		if (refreshed) {
+			return refreshed;
+		}
+
 		const current = OAuthAccounts.get(row.id, provider);
 
-		return current && !current.needsLogin && Date.now() < (current.expiresAt ?? 0) ? this.credentials(current) : null;
+		if (!current || current.needsLogin || Date.now() >= (current.expiresAt ?? 0)) {
+			return null;
+		}
+
+		return this.credentials(current);
 	}
 
 	/**
@@ -56,33 +84,46 @@ export class AccountTokenService {
 	static async refresh(
 		provider: SubscriptionProvider,
 		id: string,
-		refresh: (token: string) => Promise<RefreshResult | null>,
+		refresh: RefreshExchange,
 		expectedVersion?: number
 	): Promise<OAuthCredentials | null> {
 		const row = OAuthAccounts.get(id, provider);
-		if (!row || row.needsLogin) return null;
-		if (expectedVersion !== undefined && row.credentialVersion !== expectedVersion) return this.credentials(row);
+
+		if (!row || row.needsLogin) {
+			return null;
+		}
+
+		if (expectedVersion !== undefined && row.credentialVersion !== expectedVersion) {
+			return this.credentials(row);
+		}
+
 		const key = `${provider}:${id}:${row.credentialVersion}`;
 		const existing = this.inFlight.get(key);
-		if (existing) return existing;
+
+		if (existing) {
+			return existing;
+		}
+
 		const promise = this.performRefresh(row, refresh).finally(() => this.inFlight.delete(key));
 		this.inFlight.set(key, promise);
 
 		return promise;
 	}
 
-	private static async performRefresh(
-		row: OAuthAccountRow,
-		refresh: (token: string) => Promise<RefreshResult | null>
-	): Promise<OAuthCredentials | null> {
+	private static async performRefresh(row: OAuthAccountRow, refresh: RefreshExchange): Promise<OAuthCredentials | null> {
 		if (!row.refreshToken) {
 			OAuthAccounts.markNeedsLogin(row.id, row.credentialVersion);
 
 			return null;
 		}
+
 		try {
 			const result = await refresh(row.refreshToken);
-			if (!result) return null;
+
+			if (!result) {
+				return null;
+			}
+
 			const updated = OAuthAccounts.updateCredentials(row.id, row.credentialVersion, {
 				...result,
 				refreshToken: result.refreshToken ?? row.refreshToken
@@ -90,9 +131,15 @@ export class AccountTokenService {
 			// A deleted account is never reinserted; a newer reconnect/refresh wins.
 			const current = updated ?? OAuthAccounts.get(row.id);
 
-			return current && !current.needsLogin ? this.credentials(current) : null;
+			if (!current || current.needsLogin) {
+				return null;
+			}
+
+			return this.credentials(current);
 		} catch (error) {
-			if (error instanceof AccountRefreshRejected) OAuthAccounts.markNeedsLogin(row.id, row.credentialVersion);
+			if (error instanceof AccountAuthError && error.code === 'refresh_rejected') {
+				OAuthAccounts.markNeedsLogin(row.id, row.credentialVersion);
+			}
 
 			return null;
 		}

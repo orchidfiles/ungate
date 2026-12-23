@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ESTIMATED_COOLDOWN_MS, UsageLimitClassifier, parseRetryAfter } from 'src/proxy/usage-limit-classifier';
+import { ESTIMATED_COOLDOWN_MS, UsageLimitClassifier } from 'src/proxy/usage-limit-classifier';
 
 const NOW = 1_800_000_000_000;
 const SEC = Math.floor(NOW / 1000);
@@ -150,6 +150,34 @@ describe('UsageLimitClassifier — Anthropic Claude Code OAuth', () => {
 		expect(classify(429, { 'anthropic-ratelimit-unified-status': 'allowed_warning' }).kind).toBe('other');
 	});
 
+	it('does not treat a rejected overage status as an exhausted plan window', () => {
+		const overage = {
+			'anthropic-ratelimit-unified-overage-status': 'rejected',
+			'anthropic-ratelimit-unified-overage-reset': String(SEC + 30 * 86400),
+			'anthropic-ratelimit-unified-reset': String(SEC + 4 * 3600)
+		};
+		const throttled = classify(429, {
+			...overage,
+			'anthropic-ratelimit-unified-status': 'allowed',
+			'anthropic-ratelimit-unified-5h-status': 'allowed',
+			'anthropic-ratelimit-unified-7d-status': 'allowed',
+			'retry-after': '5'
+		});
+		expect(throttled).toMatchObject({ kind: 'other', reason: 'anthropic_rate_limited' });
+
+		const exhausted = classify(429, {
+			'anthropic-ratelimit-unified-overage-status': 'rejected',
+			'anthropic-ratelimit-unified-overage-reset': String(SEC + 30 * 86400),
+			'anthropic-ratelimit-unified-5h-status': 'rejected',
+			'anthropic-ratelimit-unified-5h-reset': String(SEC + 3600)
+		});
+		expect(exhausted).toMatchObject({
+			kind: 'usage_limit',
+			resetAt: NOW + 3_600_000,
+			reason: 'anthropic_usage_limit_5h'
+		});
+	});
+
 	it('never rotates on non-429 statuses', () => {
 		const headers = { 'anthropic-ratelimit-unified-status': 'rejected' };
 		for (const status of [400, 401, 403, 500, 503, 529]) expect(classify(status, headers).kind).toBe('other');
@@ -158,10 +186,10 @@ describe('UsageLimitClassifier — Anthropic Claude Code OAuth', () => {
 
 describe('parseRetryAfter', () => {
 	it('parses delta seconds, ms and HTTP dates', () => {
-		expect(parseRetryAfter(new Headers({ 'retry-after': '3' }), NOW)).toBe(NOW + 3000);
-		expect(parseRetryAfter(new Headers({ 'retry-after-ms': '1500' }), NOW)).toBe(NOW + 1500);
+		expect(UsageLimitClassifier.parseRetryAfter(new Headers({ 'retry-after': '3' }), NOW)).toBe(NOW + 3000);
+		expect(UsageLimitClassifier.parseRetryAfter(new Headers({ 'retry-after-ms': '1500' }), NOW)).toBe(NOW + 1500);
 		const date = new Date(NOW + 60_000).toUTCString();
-		expect(parseRetryAfter(new Headers({ 'retry-after': date }), NOW)).toBe(Math.floor((NOW + 60_000) / 1000) * 1000);
-		expect(parseRetryAfter(new Headers({ 'retry-after': 'soon' }), NOW)).toBeUndefined();
+		expect(UsageLimitClassifier.parseRetryAfter(new Headers({ 'retry-after': date }), NOW)).toBe(Math.floor((NOW + 60_000) / 1000) * 1000);
+		expect(UsageLimitClassifier.parseRetryAfter(new Headers({ 'retry-after': 'soon' }), NOW)).toBeUndefined();
 	});
 });

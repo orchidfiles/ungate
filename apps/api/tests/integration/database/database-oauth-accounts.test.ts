@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import BetterSqlite3 from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 
-import { adoptLegacyOAuthRows, getSqlite } from 'src/database/index';
+import { getSqlite } from 'src/database/index';
+import { LegacyOAuthAdoption } from 'src/database/legacy-oauth-adoption';
 import { OAuthAccounts } from 'src/database/oauth-accounts';
 
 const add = (user: string, workspace = 'workspace') =>
@@ -94,7 +95,7 @@ describe('OAuth account repository', () => {
 				personal.id
 			)
 		).toThrow(/does not match/);
-		// Reconnecting one row with an identity already saved as another row is rejected rather than merged.
+		// Another workspace of the same user is a different identity, even when it is saved as its own row.
 		expect(() =>
 			OAuthAccounts.saveLogin(
 				'openai',
@@ -103,8 +104,35 @@ describe('OAuth account repository', () => {
 				OAuthAccounts.list('openai'),
 				personal.id
 			)
-		).toThrow(/does not match|already saved/);
+		).toThrow(/does not match/);
 		expect(OAuthAccounts.get(personal.id)?.accessToken).toBe('secret-u');
+	});
+
+	it('rejects reconnecting an anonymous legacy row as an account that is already saved', () => {
+		const legacy = OAuthAccounts.upsertActiveCredentials('claude', {
+			accessToken: 'legacy-access',
+			refreshToken: 'r',
+			expiresAt: 1
+		});
+		const saved = OAuthAccounts.saveLogin(
+			'claude',
+			{ accessToken: 'saved-access' },
+			{ providerUserId: 'uuid', email: 'me@example.com' },
+			OAuthAccounts.list('claude')
+		);
+		const before = OAuthAccounts.list('claude');
+		expect(before.map((row) => row.id).sort()).toEqual([legacy.id, saved.id].sort());
+
+		expect(() =>
+			OAuthAccounts.saveLogin(
+				'claude',
+				{ accessToken: 'new' },
+				{ providerUserId: 'uuid', email: 'me@example.com' },
+				before,
+				legacy.id
+			)
+		).toThrow(/already saved/);
+		expect(OAuthAccounts.list('claude')).toEqual(before);
 	});
 
 	it('adopts identity-less legacy rows only on explicit reconnect and keeps saved label', () => {
@@ -135,6 +163,37 @@ describe('OAuth account repository', () => {
 			OAuthAccounts.list('claude')
 		);
 		expect(other.id).not.toBe(legacy.id);
+	});
+
+	it('matches a legacy row without a provider user ID by email and workspace', () => {
+		const legacy = OAuthAccounts.upsertActiveCredentials(
+			'openai',
+			{ accessToken: 'legacy-access', refreshToken: 'legacy-refresh', expiresAt: 1 },
+			{ email: 'a@example.com', providerAccountId: 'workspace' }
+		);
+		expect(legacy.providerUserId).toBeNull();
+
+		// Same email in another workspace is a different account.
+		const otherWorkspace = add('a', 'other-workspace');
+		expect(otherWorkspace.id).not.toBe(legacy.id);
+		expect(OAuthAccounts.get(legacy.id)?.providerUserId).toBeNull();
+
+		// Reconnecting the legacy row with another email is rejected and changes nothing.
+		expect(() =>
+			OAuthAccounts.saveLogin(
+				'openai',
+				{ accessToken: 'x' },
+				{ providerUserId: 'b', providerAccountId: 'workspace', email: 'b@example.com' },
+				OAuthAccounts.list('openai'),
+				legacy.id
+			)
+		).toThrow(/does not match/);
+		expect(OAuthAccounts.get(legacy.id)?.accessToken).toBe('legacy-access');
+
+		// A plain login with the same email and workspace verifies the legacy row instead of duplicating it.
+		const verified = add('a');
+		expect(verified).toMatchObject({ id: legacy.id, providerUserId: 'a', accessToken: 'secret-a' });
+		expect(OAuthAccounts.list('openai')).toHaveLength(2);
 	});
 
 	it('provides fallback selection, cooldown and CAS primitives', () => {
@@ -183,6 +242,19 @@ describe('OAuth account repository', () => {
 		expect(OAuthAccounts.select('openai', b.id)).toBe(true);
 	});
 
+	it('clears the cooldown on a repeated login but keeps it across a token refresh', () => {
+		const a = add('a');
+		const until = Date.now() + 60_000;
+		OAuthAccounts.markCooldown(a.id, until, 'usage_limit', true, a.credentialVersion);
+
+		const refreshed = OAuthAccounts.updateCredentials(a.id, a.credentialVersion, { accessToken: 'refreshed' });
+		expect(refreshed).toMatchObject({ cooldownUntil: until, cooldownReason: 'usage_limit', cooldownEstimated: true });
+
+		expect(add('a')).toMatchObject({ id: a.id, cooldownUntil: null, cooldownReason: null, cooldownEstimated: false });
+		// A request still running on the old credentials cannot bring the cooldown back.
+		expect(OAuthAccounts.markCooldown(a.id, until, 'usage_limit', true, a.credentialVersion)).toBe(false);
+	});
+
 	it('selects the next account in saved order when the active one is removed, or none', () => {
 		const a = add('a');
 		const b = add('b');
@@ -203,15 +275,15 @@ describe('OAuth account repository', () => {
 			'INSERT OR REPLACE INTO provider_settings (provider, access_token, refresh_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)'
 		);
 		legacyRow.run('claude', 'legacy-access', 'legacy-refresh', Date.now() + 60_000, 1);
-		adoptLegacyOAuthRows(sqlite);
+		LegacyOAuthAdoption.adopt(sqlite);
 		const adopted = OAuthAccounts.active('claude');
 		expect(adopted?.id).toBe('legacy-claude');
 
 		OAuthAccounts.remove('claude', adopted!.id);
 		// Restart: the older build's row is still there, and it may have refreshed since.
-		adoptLegacyOAuthRows(sqlite);
+		LegacyOAuthAdoption.adopt(sqlite);
 		legacyRow.run('claude', 'legacy-access-2', 'legacy-refresh-2', Date.now() + 120_000, 1);
-		adoptLegacyOAuthRows(sqlite);
+		LegacyOAuthAdoption.adopt(sqlite);
 
 		expect(OAuthAccounts.list('claude')).toHaveLength(0);
 		expect(OAuthAccounts.active('claude')).toBeUndefined();
@@ -226,7 +298,7 @@ describe('OAuth account repository', () => {
 		sqlite.prepare("UPDATE oauth_policies SET active_account_id = NULL WHERE provider = 'openai'").run();
 
 		OAuthAccounts.remove('openai', only.id);
-		adoptLegacyOAuthRows(sqlite);
+		LegacyOAuthAdoption.adopt(sqlite);
 
 		expect(OAuthAccounts.list('openai')).toHaveLength(0);
 	});
@@ -261,8 +333,8 @@ describe('OAuth account repository', () => {
 
 			// An older Ungate sharing the file later rewrites provider_settings with a newer token.
 			insert.run('claude', 'claude-access-2', 'claude-refresh-2', 9999, null, null, 12, null);
-			adoptLegacyOAuthRows(db);
-			adoptLegacyOAuthRows(db);
+			LegacyOAuthAdoption.adopt(db);
+			LegacyOAuthAdoption.adopt(db);
 			expect(
 				db
 					.prepare('SELECT access_token, refresh_token, expires_at, email, credential_version FROM oauth_accounts WHERE id = ?')
@@ -286,7 +358,7 @@ describe('OAuth account repository', () => {
 				"UPDATE provider_settings SET access_token = 'claude-access-3', expires_at = 99999 WHERE provider = 'claude'"
 			).run();
 			insert.run('openai', 'openai-older', null, 1, null, null, 13, null);
-			adoptLegacyOAuthRows(db);
+			LegacyOAuthAdoption.adopt(db);
 			expect(db.prepare("SELECT access_token FROM oauth_accounts WHERE id = 'legacy-claude'").get()).toEqual({
 				access_token: 'claude-access-2'
 			});
@@ -298,7 +370,7 @@ describe('OAuth account repository', () => {
 			db.exec(
 				"DELETE FROM oauth_accounts WHERE provider = 'openai'; UPDATE oauth_policies SET active_account_id = NULL WHERE provider = 'openai'"
 			);
-			adoptLegacyOAuthRows(db);
+			LegacyOAuthAdoption.adopt(db);
 			expect(db.prepare("SELECT active_account_id FROM oauth_policies WHERE provider = 'openai'").get()).toEqual({
 				active_account_id: 'legacy-openai'
 			});

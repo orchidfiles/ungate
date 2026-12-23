@@ -1,25 +1,38 @@
 import type { CodexAuthInfo } from './types';
 
-export class OpenAIOAuthUtils {
-	public static parseIdToken(idToken: string): { email: string | null; authInfo: CodexAuthInfo | null; userId: string | null } {
-		try {
-			const parts = idToken.split('.');
+export interface IdTokenIdentity {
+	email: string | null;
+	authInfo: CodexAuthInfo | null;
+	userId: string | null;
+}
 
-			if (parts.length !== 3) {
-				return { email: null, authInfo: null, userId: null };
+export class OpenAIOAuthUtils {
+	public static parseIdToken(idToken: string): IdTokenIdentity {
+		const identity: IdTokenIdentity = { email: null, authInfo: null, userId: null };
+		const parts = idToken.split('.');
+
+		if (parts.length !== 3) {
+			return identity;
+		}
+
+		try {
+			const decoded = JSON.parse(this.decodeBase64(parts[1])) as Record<string, unknown>;
+			const authInfo = decoded['https://api.openai.com/auth'] as CodexAuthInfo | undefined;
+			identity.userId = authInfo?.chatgpt_user_id ?? authInfo?.user_id ?? null;
+			identity.authInfo = authInfo ?? null;
+
+			if (typeof decoded.email === 'string') {
+				identity.email = decoded.email;
 			}
 
-			const decoded = JSON.parse(this.decodeBase64(parts[1])) as Record<string, unknown>;
-			const email = typeof decoded.email === 'string' ? decoded.email : null;
-			const authInfoRecord = decoded['https://api.openai.com/auth'] as CodexAuthInfo | undefined;
-
-			const userId =
-				typeof decoded.sub === 'string' ? decoded.sub : (authInfoRecord?.chatgpt_user_id ?? authInfoRecord?.user_id ?? null);
-
-			return { email, authInfo: authInfoRecord ?? null, userId };
+			if (typeof decoded.sub === 'string') {
+				identity.userId = decoded.sub;
+			}
 		} catch {
-			return { email: null, authInfo: null, userId: null };
+			return identity;
 		}
+
+		return identity;
 	}
 
 	/** Callback page. The error text is HTML-escaped; full status is also available via the session API. */
@@ -27,6 +40,7 @@ export class OpenAIOAuthUtils {
 		if (ok) {
 			return '<html><body><h1>Connected!</h1><p>You can close this window.</p><script>window.close()</script></body></html>';
 		}
+
 		const detail = this.escapeHtml(error ?? 'Login failed. Return to Ungate for details.');
 
 		return `<html><body><h1>Error</h1><p>${detail}</p></body></html>`;

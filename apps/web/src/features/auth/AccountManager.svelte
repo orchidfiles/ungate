@@ -6,6 +6,7 @@ import IconCopy from 'virtual:icons/lucide/copy';
 import IconLoader from 'virtual:icons/lucide/loader-circle';
 import IconPencil from 'virtual:icons/lucide/pencil';
 import IconRefreshCw from 'virtual:icons/lucide/refresh-cw';
+import IconTimerReset from 'virtual:icons/lucide/timer-reset';
 import IconTrash2 from 'virtual:icons/lucide/trash-2';
 import IconTriangleAlert from 'virtual:icons/lucide/triangle-alert';
 import IconUserPlus from 'virtual:icons/lucide/user-plus';
@@ -13,7 +14,7 @@ import IconUserRoundCheck from 'virtual:icons/lucide/user-round-check';
 
 import InfoTooltip from '$shared/InfoTooltip.svelte';
 
-import { accountSubtitle, formatCooldown, formatCooldownReason, formatSwitchReason } from './account-format';
+import { AccountFormat } from './account-format';
 
 import type { AccountStore } from './account-store.svelte';
 import type { SubscriptionAccount } from '@ungate/shared/frontend';
@@ -29,6 +30,11 @@ interface Props {
 	loginPanel: Snippet;
 }
 
+interface AvailabilityBadge {
+	label: string;
+	class: string;
+}
+
 let { store, providerName, providerSite, loginPanel }: Props = $props();
 
 let editingId = $state<string | null>(null);
@@ -39,24 +45,14 @@ let copiedLink = $state(false);
 $effect(() => store.attach());
 
 const loginBusy = $derived(store.login.phase === 'starting' || store.login.phase === 'completing');
-const reconnectTarget = $derived(
-	store.login.reconnectAccountId ? store.accounts.find((account) => account.id === store.login.reconnectAccountId) : undefined
-);
+const reconnectTarget = $derived(store.accounts.find((account) => account.id === store.login.reconnectAccountId));
 const editValid = $derived(editLabel.trim().length >= 1 && editLabel.trim().length <= 100);
 
-function availabilityBadge(account: SubscriptionAccount): { label: string; class: string } {
-	const availability = store.availability(account);
-
-	if (availability === 'needs_login') {
-		return { label: 'Needs login', class: 'preset-tonal-error' };
-	}
-
-	if (availability === 'cooling_down') {
-		return { label: 'Cooling down', class: 'preset-tonal-warning' };
-	}
-
-	return { label: 'Available', class: 'preset-tonal-success' };
-}
+const availabilityBadges: Record<SubscriptionAccount['availability'], AvailabilityBadge> = {
+	needs_login: { label: 'Needs login', class: 'preset-tonal-error' },
+	cooling_down: { label: 'Cooling down', class: 'preset-tonal-warning' },
+	available: { label: 'Available', class: 'preset-tonal-success' }
+};
 
 function useDisabledReason(account: SubscriptionAccount): string | null {
 	const availability = store.availability(account);
@@ -197,7 +193,7 @@ async function copyLoginLink(): Promise<void> {
 			</p>
 			{#if store.policy?.lastSwitchReason}
 				<p class="text-xs text-surface-400">
-					Last switch: <span class="text-surface-200">{formatSwitchReason(store.policy.lastSwitchReason)}</span>
+					Last switch: <span class="text-surface-200">{AccountFormat.switchReason(store.policy.lastSwitchReason)}</span>
 				</p>
 			{/if}
 		</div>
@@ -270,7 +266,11 @@ async function copyLoginLink(): Promise<void> {
 						type="button"
 						onclick={() => void copyLoginLink()}>
 						<IconCopy class="size-3.5" />
-						{copiedLink ? 'Copied' : 'Copy link'}
+						{#if copiedLink}
+							Copied
+						{:else}
+							Copy link
+						{/if}
 					</button>
 				</div>
 			{/if}
@@ -313,14 +313,16 @@ async function copyLoginLink(): Promise<void> {
 	{:else}
 		<ul class="space-y-2">
 			{#each store.accounts as account (account.id)}
-				{@const badge = availabilityBadge(account)}
-				{@const cooldown = store.availability(account) === 'cooling_down' ? formatCooldown(account, store.now) : null}
+				{@const badge = availabilityBadges[store.availability(account)]}
+				{@const cooldown = AccountFormat.cooldown(account, store.now)}
 				{@const disabledReason = useDisabledReason(account)}
-				{@const subtitle = accountSubtitle(account)}
+				{@const subtitle = AccountFormat.subtitle(account)}
 				<li
-					class="card border p-3 space-y-2 {account.active
-						? 'preset-tonal-primary border-primary-500/40'
-						: 'preset-tonal-surface border-surface-700/30'}">
+					class={[
+						'card border p-3 space-y-2',
+						account.active && 'preset-tonal-primary border-primary-500/40',
+						!account.active && 'preset-tonal-surface border-surface-700/30'
+					]}>
 					<div class="flex flex-wrap items-start justify-between gap-3">
 						<div class="min-w-0 flex-1 space-y-1">
 							{#if editingId === account.id}
@@ -365,10 +367,10 @@ async function copyLoginLink(): Promise<void> {
 							{#if subtitle}
 								<p class="text-xs text-surface-400 truncate">{subtitle}</p>
 							{/if}
-							{#if cooldown}
+							{#if cooldown && store.availability(account) === 'cooling_down'}
 								<p class="flex items-center gap-1 text-xs text-warning-400">
 									<IconClock class="size-3.5" />
-									{cooldown}{account.cooldownReason ? ` · ${formatCooldownReason(account.cooldownReason)}` : ''}
+									{cooldown}{#if account.cooldownReason}{` · ${AccountFormat.cooldownReason(account.cooldownReason)}`}{/if}
 								</p>
 							{:else if store.availability(account) === 'needs_login'}
 								<p class="text-xs text-error-400">The saved login expired or was revoked. Reconnect to use this account.</p>
@@ -392,6 +394,21 @@ async function copyLoginLink(): Promise<void> {
 										Use account
 									</button>
 								{/if}
+								{#if store.availability(account) === 'cooling_down'}
+									<button
+										class="btn btn-sm preset-outlined-warning-500"
+										type="button"
+										title="Make this account available now, e.g. after upgrading its plan"
+										disabled={store.busy !== null}
+										onclick={() => void store.clearCooldown(account)}>
+										{#if isBusy('clear-cooldown', account)}
+											<IconLoader class="size-4 animate-spin" />
+										{:else}
+											<IconTimerReset class="size-4" />
+										{/if}
+										Clear cooldown
+									</button>
+								{/if}
 								<button
 									class="btn btn-sm preset-outlined-surface-700 hover:preset-filled-surface-500"
 									type="button"
@@ -402,9 +419,11 @@ async function copyLoginLink(): Promise<void> {
 									Rename
 								</button>
 								<button
-									class="btn btn-sm {store.availability(account) === 'needs_login'
-										? 'preset-filled-primary-500'
-										: 'preset-outlined-surface-700 hover:preset-filled-surface-500'}"
+									class={[
+										'btn btn-sm',
+										store.availability(account) === 'needs_login' && 'preset-filled-primary-500',
+										store.availability(account) !== 'needs_login' && 'preset-outlined-surface-700 hover:preset-filled-surface-500'
+									]}
 									type="button"
 									title="Sign in again to refresh this account's login"
 									disabled={store.loginActive || loginBusy}

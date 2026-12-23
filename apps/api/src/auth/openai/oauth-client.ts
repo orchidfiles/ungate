@@ -1,7 +1,7 @@
 import { config } from 'src/config';
 import { logger } from 'src/utils/logger';
 
-import { AccountRefreshRejected } from '../account-token-service';
+import { AccountAuthError } from '../account-auth-error';
 
 export class OpenAIOAuthClient {
 	public static async exchangeCode(code: string, codeVerifier: string): Promise<Record<string, unknown>> {
@@ -21,16 +21,31 @@ export class OpenAIOAuthClient {
 			});
 		} catch (error) {
 			logger.error('Token exchange request failed:', error);
-			const cause = error instanceof Error ? (error.cause as { code?: string } | undefined)?.code : undefined;
-			const host = new URL(oauthConfig.tokenUrl).host;
-			throw new Error(`Could not reach ${host}${cause ? ` (${cause})` : ''}. Check your connection and sign in again.`);
+			let target = new URL(oauthConfig.tokenUrl).host;
+
+			if (error instanceof Error) {
+				const cause = error.cause as { code?: string } | undefined;
+
+				if (cause?.code) {
+					target = `${target} (${cause.code})`;
+				}
+			}
+
+			throw new Error(`Could not reach ${target}. Check your connection and sign in again.`);
 		}
 
 		const body: unknown = await response.json().catch(() => null);
+
 		if (!response.ok) {
 			const reason = (body as { error?: { message?: unknown } } | null)?.error?.message;
 			logger.error('Token exchange failed:', response.status, body);
-			throw new Error(`OpenAI rejected the sign-in (${response.status})${typeof reason === 'string' ? `: ${reason}` : ''}`);
+			let message = `OpenAI rejected the sign-in (${response.status})`;
+
+			if (typeof reason === 'string') {
+				message = `${message}: ${reason}`;
+			}
+
+			throw new Error(message);
 		}
 
 		return (body ?? {}) as Record<string, unknown>;
@@ -52,7 +67,11 @@ export class OpenAIOAuthClient {
 
 			if (!response.ok) {
 				const body: { error?: string } | null = await response.json().catch(() => null);
-				if (response.status === 401 || body?.error === 'invalid_grant') throw new AccountRefreshRejected('Refresh rejected');
+
+				if (response.status === 401 || body?.error === 'invalid_grant') {
+					throw new AccountAuthError('refresh_rejected', 'Refresh rejected');
+				}
+
 				logger.error('Token refresh failed:', response.status);
 
 				return null;
@@ -63,7 +82,10 @@ export class OpenAIOAuthClient {
 
 			return tokens;
 		} catch (error) {
-			if (error instanceof AccountRefreshRejected) throw error;
+			if (error instanceof AccountAuthError) {
+				throw error;
+			}
+
 			logger.error('Failed to refresh token');
 
 			return null;
