@@ -175,7 +175,9 @@ export function parseCodexUsageBody(body: unknown, now = Date.now()): UsageEndpo
 		if (!window || used === undefined) continue;
 		const seconds = finiteNumber(window.limit_window_seconds);
 		const resetAfter = finiteNumber(window.reset_after_seconds);
-		const resetsAt = UsageLimitClassifier.parseResetTimestamp(window.reset_at) ?? (resetAfter !== undefined ? now + resetAfter * 1000 : undefined);
+		const resetsAt =
+			UsageLimitClassifier.parseResetTimestamp(window.reset_at) ??
+			(resetAfter !== undefined ? now + resetAfter * 1000 : undefined);
 		windows.push(codexWindow(id, used, seconds !== undefined ? Math.round(seconds / 60) : undefined, resetsAt));
 	}
 

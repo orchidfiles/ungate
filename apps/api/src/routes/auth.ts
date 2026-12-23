@@ -146,9 +146,17 @@ const plugin: FastifyPluginCallback = (app) => {
 
 		app.post(`${base}/usage/refresh`, async (request, reply) => {
 			const parsed = usageRefreshSchema.safeParse(request.body ?? {});
-			if (!parsed.success) return fail(reply, 400, 'invalid_request', 'Invalid usage refresh request');
+
+			if (!parsed.success) {
+				return AccountRoutes.fail(reply, 400, 'invalid_request', 'Invalid usage refresh request');
+			}
+
 			const { accountId } = parsed.data;
-			if (accountId && !OAuthAccounts.get(accountId, provider)) return fail(reply, 404, 'account_not_found', 'Account not found');
+
+			if (accountId && !OAuthAccounts.get(accountId, provider)) {
+				return AccountRoutes.fail(reply, 404, 'account_not_found', 'Account not found');
+			}
+
 			await UsageFetcher.refresh(provider, accountId);
 
 			return reply.send(OAuthAccounts.view(provider));

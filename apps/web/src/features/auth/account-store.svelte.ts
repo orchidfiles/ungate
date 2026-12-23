@@ -179,7 +179,7 @@ export class AccountStore {
 			}
 		} catch (e) {
 			if (seq === this.listSeq) {
-				this.loadError = `Cannot refresh usage: ${errorMessage(e)}`;
+				this.loadError = `Cannot refresh usage: ${Api.errorMessage(e)}`;
 			}
 		} finally {
 			this.usageBusy = false;
