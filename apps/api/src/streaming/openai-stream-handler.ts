@@ -43,6 +43,12 @@ interface StreamUsage {
 	cache_creation_input_tokens: number;
 }
 
+interface StreamError {
+	message: string;
+	type: string;
+	code: string;
+}
+
 export class OpenAIStreamHandler {
 	static createStreamResponse(
 		response: Response,
@@ -62,6 +68,7 @@ export class OpenAIStreamHandler {
 		};
 
 		const reader = response.body?.getReader();
+
 		if (!reader) {
 			throw new Error('No response body');
 		}
@@ -69,6 +76,33 @@ export class OpenAIStreamHandler {
 		const stream = this.createStream({ reader, streamId, modelName, context, ...DEFAULT_STREAM_TIMING, ...timing });
 
 		return { stream, headers };
+	}
+
+	private static parseStreamError(upstreamError: Record<string, unknown> | undefined): StreamError {
+		const error: StreamError = { message: 'Upstream stream error', type: 'api_error', code: 'api_error' };
+
+		if (typeof upstreamError?.type === 'string' && upstreamError.type) {
+			error.type = upstreamError.type;
+			error.code = upstreamError.type;
+		}
+
+		if (typeof upstreamError?.message === 'string' && upstreamError.message) {
+			error.message = upstreamError.message;
+		}
+
+		return error;
+	}
+
+	private static recordStreamError(context: RequestContext, usage: StreamUsage | null, message: string): void {
+		Requests.record({
+			model: context.model,
+			source: 'error',
+			inputTokens: usage?.input_tokens ?? 0,
+			outputTokens: usage?.output_tokens ?? 0,
+			stream: true,
+			latencyMs: Date.now() - context.startTime,
+			error: message.slice(0, 500)
+		});
 	}
 
 	private static createStream(options: StreamHandlerOptions): ReadableStream {
@@ -123,6 +157,7 @@ export class OpenAIStreamHandler {
 					logger.error(`Aborting upstream stream id=${streamId} reason=${reason} ${describeOpenTools()}`);
 					reader.cancel(new Error(reason)).catch(() => {});
 				};
+				let failed = false;
 
 				const safeEnqueue = (data: Uint8Array) => {
 					try {
@@ -192,6 +227,7 @@ export class OpenAIStreamHandler {
 							input: ToolArgumentCoercer.coerce(toolCall.name, toolUse.input, context.toolSchemas?.[toolCall.name])
 						};
 						const normalized = ToolNormalizer.normalize(coerced);
+
 						if (ToolNormalizer.hasChanged(toolUse, normalized)) {
 							finalJson = JSON.stringify(normalized.input);
 						}
@@ -286,11 +322,16 @@ export class OpenAIStreamHandler {
 
 				try {
 					while (true) {
-						if (cancelled) break;
+						if (cancelled) {
+							break;
+						}
 
 						const { done, value } = await reader.read();
 
-						if (cancelled) break;
+						if (cancelled) {
+							break;
+						}
+
 						if (done) {
 							finalizeStream(true);
 							break;
@@ -304,10 +345,16 @@ export class OpenAIStreamHandler {
 						buffer = lines.pop() ?? '';
 
 						for (const line of lines) {
-							if (cancelled) break;
-							if (!line.startsWith('data: ')) continue;
+							if (cancelled) {
+								break;
+							}
+
+							if (!line.startsWith('data: ')) {
+								continue;
+							}
 
 							const data = line.slice(6);
+
 							if (data === '[DONE]') {
 								finalizeStream(false);
 								continue;
@@ -315,6 +362,31 @@ export class OpenAIStreamHandler {
 
 							try {
 								const event = JSON.parse(data) as AnthropicStreamEvent;
+
+								// Upstream `event: error` after HTTP 200 (post-commit) is never replayed. The client gets an
+								// OpenAI-style error event instead of a synthetic finish_reason/[DONE], and the request is
+								// recorded once as failed.
+								if (event.type === 'error') {
+									if (!finalized && !cancelled) {
+										finalized = true;
+										const upstreamError = event.error as Record<string, unknown> | undefined;
+										const error = OpenAIStreamHandler.parseStreamError(upstreamError);
+										logger.error(`Upstream stream error type=${error.type} id=${streamId} ${describeOpenTools()}`);
+										activeToolCalls.clear();
+
+										try {
+											context.onStreamError?.(upstreamError);
+										} catch (hookError) {
+											logger.error(`Stream error hook failed: ${String(hookError)}`);
+										}
+
+										safeEnqueue(new TextEncoder().encode(`data: ${JSON.stringify({ error })}\n\n`));
+										OpenAIStreamHandler.recordStreamError(context, finalUsage, error.message);
+									}
+
+									failed = true;
+									break;
+								}
 
 								if (event.type === 'message_start' && !sentStart) {
 									safeEnqueue(new TextEncoder().encode(AnthropicToOpenai.streamStart(streamId, modelName)));
@@ -359,6 +431,7 @@ export class OpenAIStreamHandler {
 
 								if (event.type === 'content_block_stop') {
 									const toolCall = activeToolCalls.get(event.index);
+
 									if (toolCall) {
 										flushToolCall(toolCall, 'complete');
 									}
@@ -366,6 +439,7 @@ export class OpenAIStreamHandler {
 
 								if (event.type === 'content_block_delta' && event.delta?.type === 'input_json_delta') {
 									const toolCall = activeToolCalls.get(event.index);
+
 									if (toolCall) {
 										toolCall.inputJson += event.delta.partial_json ?? '';
 										continue;
@@ -435,17 +509,35 @@ export class OpenAIStreamHandler {
 								}
 							}
 						}
+
+						if (failed) {
+							break;
+						}
 					}
 				} catch (streamError) {
 					if (!cancelled) {
 						logger.error(`Stream processing failed: ${String(streamError)}`);
 
 						const errorStr = String(streamError);
+
 						if (errorStr.includes('illegal') || errorStr.includes('invalid') || errorStr.includes('argument')) {
 							logger.rareError(`Stream error: ${errorStr}`, {
 								error: streamError,
 								streamId: options.streamId,
 								model: options.modelName
+							});
+						}
+
+						if (!finalized) {
+							finalized = true;
+							Requests.record({
+								model: context.model,
+								source: 'error',
+								inputTokens: finalUsage?.input_tokens ?? 0,
+								outputTokens: finalUsage?.output_tokens ?? 0,
+								stream: true,
+								latencyMs: Date.now() - context.startTime,
+								error: `Stream processing failed: ${errorStr}`.slice(0, 500)
 							});
 						}
 
@@ -459,13 +551,17 @@ export class OpenAIStreamHandler {
 					stopKeepalive();
 
 					try {
-						if (!cancelled) reader.cancel().catch(() => {});
+						if (!cancelled) {
+							reader.cancel().catch(() => {});
+						}
 					} catch {
 						// Reader already released
 					}
 
 					try {
-						if (!cancelled) controller.close();
+						if (!cancelled) {
+							controller.close();
+						}
 					} catch {
 						// Controller already closed
 					}

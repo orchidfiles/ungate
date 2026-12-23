@@ -1,4 +1,4 @@
-import cors from '@fastify/cors';
+import cors, { type FastifyCorsOptions } from '@fastify/cors';
 import Fastify from 'fastify';
 
 import { logger, setQuietMode } from 'src/utils/logger';
@@ -13,6 +13,9 @@ import { ApiRoutes } from './routes/api-routes';
 
 /** Addresses that accept connections from `127.0.0.1`, where the dashboard and the extension connect. */
 const IPV4_LOOPBACK_HOSTS = new Set(['0.0.0.0', '::', '127.0.0.1']);
+
+/** Dashboard webviews call account routes cross-origin; PATCH/DELETE must pass the preflight. */
+export const CORS_OPTIONS: FastifyCorsOptions = { origin: '*', methods: ['GET', 'HEAD', 'POST', 'PATCH', 'DELETE'] };
 
 export async function startServer(): Promise<void> {
 	globalThis.console.log('[startup] getDb...');
@@ -39,7 +42,7 @@ export async function startServer(): Promise<void> {
 	});
 
 	globalThis.console.log('[startup] register cors...');
-	await app.register(cors, { origin: '*' });
+	await app.register(cors, CORS_OPTIONS);
 
 	globalThis.console.log('[startup] register plugins...');
 	await ApiRoutes.register(app);

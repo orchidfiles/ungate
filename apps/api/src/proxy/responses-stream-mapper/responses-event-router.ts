@@ -4,12 +4,21 @@ import { AssistantTextExtractor } from './stream-assistant-text';
 import { StreamDiagnostics } from './stream-diagnostics';
 import { StreamChunkMapper } from './stream-openai-chunks';
 
-import type { StreamProcessResult, StreamState } from './stream-state';
+import type { StreamFailurePayload, StreamProcessResult, StreamState } from './stream-state';
 
 export class ResponsesEventRouter {
 	static route(state: StreamState, payload: Record<string, unknown>, results: StreamProcessResult[]): void {
 		const kind = payload?.type as string | undefined;
 		StreamDiagnostics.noteKind(state, kind);
+
+		// A terminal event ends the logical response: anything after it is ignored.
+		if (state.terminal) {
+			return;
+		}
+
+		if (this.handleFailureEvent(state, payload, kind, results)) {
+			return;
+		}
 
 		if (this.handleCreatedEvent(state, payload, kind)) {
 			return;
@@ -36,6 +45,86 @@ export class ResponsesEventRouter {
 		}
 
 		this.handleCompletedEvent(state, payload, kind, results);
+	}
+
+	/**
+	 * Upstream failures must never look like a successful completion:
+	 * - `response.failed` (`response.error: { code, message, resets_at?, ... }`) and the bare `error`
+	 *   event (`{ code, message }` or `{ error: { type, code, message, resets_at, resets_in_seconds } }`)
+	 *   emit an `error` result and no `[DONE]`;
+	 * - `response.incomplete` finishes with `length` (`max_output_tokens`) / `content_filter`, never
+	 *   a plain `stop`.
+	 * Matches openai/codex `codex-rs/codex-api/src/sse/responses.rs`, which turns these into errors.
+	 */
+	private static handleFailureEvent(
+		state: StreamState,
+		payload: Record<string, unknown>,
+		kind: string | undefined,
+		results: StreamProcessResult[]
+	): boolean {
+		if (kind === 'response.incomplete') {
+			const resp = this.record(payload.response);
+			const reason = this.record(resp?.incomplete_details)?.reason;
+			let finish = 'length';
+
+			if (reason === 'content_filter') {
+				finish = 'content_filter';
+			}
+
+			state.terminal = 'incomplete';
+			state.usage = StreamDiagnostics.mapUsage(resp?.usage as Record<string, number> | undefined);
+			logger.warn(`[Codex] response.incomplete reason=${this.firstString(reason) ?? 'unknown'}`);
+			results.push({ type: 'chunk', data: StreamChunkMapper.chunk(state, {}, finish, state.usage) });
+			results.push({ type: 'done' });
+
+			return true;
+		}
+
+		if (kind !== 'response.failed' && kind !== 'error') {
+			return false;
+		}
+
+		let upstream = this.record(this.record(payload.response)?.error);
+
+		if (kind === 'error') {
+			upstream = this.record(payload.error) ?? this.withoutType(payload);
+		}
+
+		const code = this.firstString(upstream?.code, upstream?.type);
+		const failure: StreamFailurePayload = {
+			message: this.firstString(upstream?.message) ?? `ChatGPT stream failed (${kind})`,
+			type: this.firstString(upstream?.type, upstream?.code) ?? 'api_error'
+		};
+
+		if (code) {
+			failure.code = code;
+		}
+
+		state.terminal = 'failed';
+		state.failure = { ...failure, upstream };
+		logger.warn(`[Codex] ${kind} type=${failure.type} code=${code ?? 'none'}`);
+		results.push({ type: 'error', data: { error: failure }, upstreamError: upstream });
+
+		return true;
+	}
+
+	private static record(value: unknown): Record<string, unknown> | undefined {
+		if (!value || typeof value !== 'object' || Array.isArray(value)) {
+			return undefined;
+		}
+
+		return value as Record<string, unknown>;
+	}
+
+	private static withoutType(payload: Record<string, unknown>): Record<string, unknown> {
+		const rest: Record<string, unknown> = { ...payload };
+		delete rest.type;
+
+		return rest;
+	}
+
+	private static firstString(...values: unknown[]): string | undefined {
+		return values.find((value): value is string => typeof value === 'string' && value.length > 0);
 	}
 
 	private static handleCreatedEvent(state: StreamState, payload: Record<string, unknown>, kind: string | undefined): boolean {
@@ -290,11 +379,10 @@ export class ResponsesEventRouter {
 		kind: string | undefined,
 		results: StreamProcessResult[]
 	): void {
-		if (kind !== 'response.completed' || state.completed) {
+		if (kind !== 'response.completed') {
 			return;
 		}
 
-		state.completed = true;
 		const resp = payload.response as Record<string, unknown> | undefined;
 
 		if (!state.sawTextDelta && !state.toolCallsSeen) {
@@ -319,6 +407,8 @@ export class ResponsesEventRouter {
 		}
 
 		const mappedUsage = StreamDiagnostics.mapUsage(usage);
+		state.terminal = 'completed';
+		state.usage = mappedUsage;
 
 		results.push({ type: 'chunk', data: StreamChunkMapper.chunk(state, {}, finish, mappedUsage) });
 		results.push({ type: 'done' });

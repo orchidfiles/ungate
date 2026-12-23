@@ -20,7 +20,8 @@ export class ClaudeChatHandler {
 
 		const anthropicBody = CompletionModelRouting.toAnthropicRequest(openaiBody, resolvedModel);
 		const headers = HeadersExtractor.extractAnthropicHeaders(request.headers);
-		const { response, context } = await proxyRequest('/v1/messages', anthropicBody, headers);
+		const signal = CompletionStreamingGateway.clientAbortSignal(reply);
+		const { response, context } = await proxyRequest('/v1/messages', anthropicBody, headers, signal);
 
 		if (!response.ok) {
 			const errorJson = await response.json().catch(() => ({ error: { message: `HTTP ${response.status}`, type: 'api_error' } }));
@@ -44,6 +45,8 @@ export class ClaudeChatHandler {
 			if (payload.type) {
 				body.error.type = payload.type;
 			}
+
+			CompletionErrorMapper.applySafeRetryHeaders(reply, response);
 
 			return reply.code(response.status).send(body);
 		}

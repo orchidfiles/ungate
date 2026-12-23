@@ -1,7 +1,25 @@
-import { StaticTokenProvider } from './static-token-provider';
+import { OpenAIOAuthService } from './openai/openai-oauth-service';
 
-export class OpenAIProvider extends StaticTokenProvider {
-	public constructor() {
-		super('openai');
+import type { AIProvider } from './base-provider';
+
+export class OpenAIProvider implements AIProvider {
+	readonly name = 'openai' as const;
+
+	async getAuthHeader(): Promise<string | null> {
+		const token = await OpenAIOAuthService.getValidToken();
+
+		if (!token) {
+			return null;
+		}
+
+		return `Bearer ${token.accessToken}`;
+	}
+
+	isAuthenticated(): boolean {
+		return OpenAIOAuthService.getAuthStatus().authenticated;
+	}
+
+	logout(): void {
+		OpenAIOAuthService.logout();
 	}
 }

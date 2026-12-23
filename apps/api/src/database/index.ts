@@ -6,6 +6,7 @@ import BetterSqlite3, { type Database as DatabaseType } from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 
+import { LegacyOAuthAdoption } from './legacy-oauth-adoption';
 import { schema } from './schema';
 
 export type DrizzleDb = BetterSQLite3Database<typeof schema>;
@@ -39,6 +40,7 @@ export function getDb(): DrizzleDb {
 		_dbPath = dbPath;
 
 		migrate(_db, { migrationsFolder: MIGRATIONS_PATH });
+		LegacyOAuthAdoption.adopt(_sqlite);
 	} else if (_dbPath !== dbPath) {
 		throw new Error(
 			`Database already initialized with "${_dbPath}", but current DB_PATH is "${dbPath}". Restart process to switch database.`

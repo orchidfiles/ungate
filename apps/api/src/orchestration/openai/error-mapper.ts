@@ -4,7 +4,54 @@ interface MiniMaxErrorContext {
 	bodyJson?: unknown;
 }
 
+interface UpstreamErrorPayload {
+	message: string;
+	type: string;
+	code?: string;
+}
+
+interface HeaderReply {
+	header(name: string, value: string): unknown;
+}
+
+/** Upstream retry hints that are safe to forward on a chat-completions error (never length/encoding). */
+const SAFE_RETRY_HEADERS = ['retry-after', 'retry-after-ms', 'x-should-retry'];
+
 export class CompletionErrorMapper {
+	static applySafeRetryHeaders(reply: HeaderReply, response: Response): void {
+		for (const name of SAFE_RETRY_HEADERS) {
+			const value = response.headers.get(name);
+
+			if (value !== null && /^[\w .,:+-]{1,64}$/.test(value)) {
+				reply.header(name, value);
+			}
+		}
+	}
+
+	/** OpenAI-style error payload: message plus upstream type/code when the proxy client preserved them. */
+	static async openAiUpstreamErrorPayload(response: Response): Promise<UpstreamErrorPayload> {
+		const parsed: unknown = await response.json().catch(() => undefined);
+		const errBody = parsed as { error?: { message?: unknown; type?: unknown; code?: unknown } } | undefined;
+		const error = errBody?.error;
+		const payload: UpstreamErrorPayload = { message: `HTTP ${response.status}`, type: 'api_error' };
+
+		if (typeof error?.message === 'string' && error.message) {
+			payload.message = error.message;
+		} else if (errBody) {
+			payload.message = openaiChatErrorMessages.unknownUpstream;
+		}
+
+		if (typeof error?.type === 'string' && error.type) {
+			payload.type = error.type;
+		}
+
+		if (typeof error?.code === 'string' && error.code) {
+			payload.code = error.code;
+		}
+
+		return payload;
+	}
+
 	static miniMaxErrorMessage(response: Response, context: MiniMaxErrorContext): string {
 		if (context.bodyJson && typeof context.bodyJson === 'object') {
 			const err = (context.bodyJson as { error?: { message?: string } }).error;

@@ -162,7 +162,8 @@ describe('routes-openai', () => {
 				reasoning: { effort: 'high' },
 				service_tier: 'priority'
 			}),
-			'openai'
+			'openai',
+			expect.any(AbortSignal)
 		);
 		await app.close();
 	});
@@ -344,6 +345,55 @@ describe('routes-openai', () => {
 
 		expect(response.statusCode).toBe(200);
 		expect(response.headers['content-type']).toContain('text/event-stream');
+		await app.close();
+	});
+
+	it('forwards type, code and retry-after of an OpenAI usage-limit error', async () => {
+		resolveForChatCompletionMock.mockReturnValueOnce({ provider: 'openai', upstreamModel: 'gpt-up' });
+		const error = { message: 'Limit reached', type: 'usage_limit_reached', code: 'usage_limit_reached' };
+		proxyOpenAIRequestMock.mockResolvedValueOnce({
+			response: new Response(JSON.stringify({ error }), {
+				status: 429,
+				headers: { 'content-type': 'application/json', 'retry-after': '42' }
+			}),
+			context: { startTime: Date.now(), model: 'gpt-up', source: 'error', reverseToolMapping: {} }
+		});
+
+		const app = await withPlugin(openaiPlugin, { apiKey: 'secret' });
+		const response = await app.inject({
+			method: 'POST',
+			url: '/v1/chat/completions',
+			headers: { 'x-api-key': 'secret' },
+			payload: { model: 'gpt-5.4', messages: [{ role: 'user', content: 'hi' }], stream: true }
+		});
+
+		expect(response.statusCode).toBe(429);
+		expect(response.json()).toEqual({ error });
+		expect(response.headers['retry-after']).toBe('42');
+		await app.close();
+	});
+
+	it.each([
+		{ telemetryDeferred: true, records: 0 },
+		{ telemetryDeferred: undefined, records: 1 }
+	])('OpenAI stream with telemetryDeferred=$telemetryDeferred records $records rows', async ({ telemetryDeferred, records }) => {
+		resolveForChatCompletionMock.mockReturnValueOnce({ provider: 'openai', upstreamModel: 'gpt-up' });
+		proxyOpenAIRequestMock.mockResolvedValueOnce({
+			response: new Response('data: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+			context: { startTime: Date.now(), model: 'gpt-up', source: 'openai', reverseToolMapping: {}, telemetryDeferred }
+		});
+
+		const app = await withPlugin(openaiPlugin, { apiKey: 'secret' });
+		const response = await app.inject({
+			method: 'POST',
+			url: '/v1/chat/completions',
+			headers: { 'x-api-key': 'secret' },
+			payload: { model: 'gpt-5.4', messages: [{ role: 'user', content: 'hi' }], stream: true }
+		});
+
+		expect(response.statusCode).toBe(200);
+		expect(response.body).toContain('[DONE]');
+		expect(requestsRecordMock).toHaveBeenCalledTimes(records);
 		await app.close();
 	});
 

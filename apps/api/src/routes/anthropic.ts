@@ -1,6 +1,7 @@
 import { logger } from 'src/utils/logger';
 
 import { HeadersExtractor } from '../handlers/headers-extractor';
+import { CompletionStreamingGateway } from '../orchestration/openai';
 import { apiKeyAuth } from '../plugins/auth';
 import { proxyRequest } from '../proxy/anthropic-client';
 
@@ -19,7 +20,8 @@ const plugin: FastifyPluginCallback = (app) => {
 
 			logger.log(`→ Model: "${body.model}" | ${body.stream ? 'stream' : 'sync'} | max_tokens=${body.max_tokens}`);
 
-			const { response } = await proxyRequest('/v1/messages', body, headers);
+			const signal = CompletionStreamingGateway.clientAbortSignal(reply);
+			const { response, context } = await proxyRequest('/v1/messages', body, headers, signal);
 
 			for (const [key, value] of response.headers.entries()) {
 				if (key.toLowerCase() !== 'content-encoding') {
@@ -30,6 +32,13 @@ const plugin: FastifyPluginCallback = (app) => {
 			reply.code(response.status);
 
 			if (response.body) {
+				// Passthrough is byte-for-byte; a post-commit in-stream usage limit still cools the account down.
+				const isStream = (response.headers.get('content-type') ?? '').includes('text/event-stream');
+
+				if (isStream && context.onStreamError) {
+					return reply.send(CompletionStreamingGateway.observeStreamErrors(response.body, context.onStreamError));
+				}
+
 				return reply.send(response.body);
 			}
 

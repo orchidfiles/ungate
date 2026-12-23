@@ -64,6 +64,31 @@ describe('LocalRequestGuard and admin route isolation', () => {
 		}
 	});
 
+	it('rejects browser pages on admin routes and accepts the dashboard webview', async () => {
+		app = createTestApp();
+		await ApiRoutes.register(app);
+		await app.ready();
+
+		for (const origin of ['https://example.com', 'http://localhost:3000', 'null']) {
+			for (const [method, url] of [
+				['GET', '/auth/claude/accounts'],
+				['DELETE', '/auth/claude/accounts/some-id'],
+				['POST', '/settings']
+			] as const) {
+				const res = await app.inject({ method, url, headers: { origin } });
+				expect(res.statusCode).toBe(403);
+				expect(res.json()).toMatchObject({ code: 'forbidden' });
+			}
+		}
+
+		const dashboard = await app.inject({
+			method: 'GET',
+			url: '/auth/claude/accounts',
+			headers: { origin: 'vscode-webview://0abc' }
+		});
+		expect(dashboard.statusCode).toBe(200);
+	});
+
 	it('keeps /health and /v1/models reachable from non-loopback peers', async () => {
 		app = createTestApp({ apiKey: 'secret' });
 		await ApiRoutes.register(app);

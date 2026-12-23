@@ -1,14 +1,12 @@
 import Fastify from 'fastify';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('src/database/app-settings', () => ({
 	Settings: { get: () => ({ extraInstruction: '' }) }
 }));
 
-vi.mock('src/database/provider-settings', () => ({
-	ProviderSettings: { get: () => ({ accessToken: 'fixture-token', accountId: 'fixture-account' }) }
-}));
-
+import { OAuthAccounts } from 'src/database/oauth-accounts';
+import { Requests } from 'src/database/requests';
 import { CompletionStreamingGateway } from 'src/orchestration/openai/streaming-gateway';
 import { OpenAiClient } from 'src/proxy/openai-client';
 
@@ -55,7 +53,45 @@ async function proxy(events: object[]): Promise<string> {
 }
 
 describe('OpenAiClient streamed responses', () => {
-	afterEach(() => vi.unstubAllGlobals());
+	beforeEach(() => {
+		OAuthAccounts.saveLogin(
+			'openai',
+			{ accessToken: 'fixture-token', refreshToken: 'fixture-refresh', expiresAt: Date.now() + 3_600_000 },
+			{ providerUserId: 'fixture-user', providerAccountId: 'fixture-account' },
+			[]
+		);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+	});
+
+	it('records one successful request with the terminal usage', async () => {
+		const record = vi.spyOn(Requests, 'record');
+		await proxy([
+			{ type: 'response.output_text.delta', delta: 'hello' },
+			{ type: 'response.completed', response: { usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 } } }
+		]);
+
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(record.mock.calls[0][0]).toMatchObject({
+			model: 'gpt-test',
+			source: 'openai',
+			inputTokens: 3,
+			outputTokens: 4,
+			stream: true,
+			error: null
+		});
+	});
+
+	it('records one failed request when the stream ends before completion', async () => {
+		const record = vi.spyOn(Requests, 'record');
+		await proxy([{ type: 'response.output_text.delta', delta: 'cut' }]);
+
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(record.mock.calls[0][0]).toMatchObject({ source: 'error', error: 'ChatGPT stream ended before completion' });
+	});
 
 	it.each(['function_call', 'custom_tool_call'] as const)(
 		'marks an interrupted %s incomplete and withholds its arguments',
@@ -462,11 +498,14 @@ describe('OpenAiClient streamed responses', () => {
 		);
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
 		const result = await OpenAiClient.proxy({ model: 'gpt-test', messages: [], stream: true });
+		const record = vi.spyOn(Requests, 'record');
 		const reader = result.response.body!.getReader();
 		await reader.read();
 		await reader.cancel('client abort');
 
 		expect(upstreamCancel).toHaveBeenCalledWith('client abort');
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(record.mock.calls[0][0]).toMatchObject({ source: 'error', error: 'Client cancelled stream' });
 	});
 
 	it('allows downstream cancellation after upstream completion without cancelling a released reader', async () => {
@@ -489,10 +528,14 @@ describe('OpenAiClient streamed responses', () => {
 			})
 		);
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
+		const record = vi.spyOn(Requests, 'record');
 		const result = await OpenAiClient.proxy({ model: 'gpt-test', messages: [], stream: true });
 		await upstreamCancelled;
 		const reader = result.response.body!.getReader();
 		await reader.read();
 		await expect(reader.cancel('client closed after completion')).resolves.toBeUndefined();
+		// The late cancel must not add a second, failed row to an already recorded success.
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(record.mock.calls[0][0]).toMatchObject({ source: 'openai', error: null });
 	});
 });

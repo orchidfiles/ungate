@@ -10,11 +10,13 @@ Fastify v5, spawned by the extension as a child Node.js process. Bundled with `t
 ## Server
 
 - The extension finds the port by matching `localhost:(\d+)` in stdout. Keep the `[ungate] listening on localhost:<port>` line in `src/server.ts`, and keep it outside quiet mode.
-- Admin routes (`/auth/*`, `/analytics*`, `/settings*`) must stay unreachable through the tunnel. Register new ones inside the `LocalRequestGuard` scope in `src/routes/api-routes.ts`.
+- Admin routes (`/auth/*`, `/analytics*`, `/settings*`) must stay unreachable through the tunnel. Register new ones inside the `LocalRequestGuard` scope in `src/routes/api-routes.ts`. The guard also rejects any `Origin` other than `vscode-webview://`, so websites open in the user's browser cannot call them.
 
 ## Tests
 
 `pnpm run test:unit` / `pnpm run test:integration`. The `src/...` alias exists only in the vitest configs, so a single file needs one: `pnpm exec vitest run --config tests/unit/vitest.config.ts <file> [-t <name>]`. `pnpm run test:unit -- <file>` ignores the filter and runs the whole suite.
+
+`pnpm run lint` covers only `src/`; lint a test file with `pnpm exec eslint <file>`. Types of `@ungate/shared` come from `packages/shared/lib`, which is a gitignored build output: after switching branches, type and lint errors about its exports can mean a stale build.
 
 ## Model routing
 
@@ -25,8 +27,19 @@ Fastify v5, spawned by the extension as a child Node.js process. Bundled with `t
 ## Database
 
 - SQLite through Drizzle and better-sqlite3. `~/.ungate/data.db` is the default, `~/.ungate/data-dev.db` is used in dev through `DB_PATH`. Check which one the running process uses before debugging auth or analytics.
+- Claude and ChatGPT logins live in `oauth_accounts` (tokens, cooldown, needs-login state, one row per account); `oauth_policies` holds the active account and auto-switch per provider. `provider_settings` holds the MiniMax key; Claude/OpenAI rows there come only from older builds and are adopted at startup.
 - Generate migrations with `pnpm drizzle-kit generate --name <index>`; files are named `_0000.sql`, `_0001.sql`, …
 - Default models are seeded only by migrations, with `INSERT OR IGNORE`. There are no runtime defaults in code.
+
+## Account rotation
+
+`AccountFallback.run` in `src/proxy/account-fallback.ts` sends a request through the saved Claude or ChatGPT accounts; `UsageLimitClassifier` decides what counts as a limit.
+
+- Only an exhausted subscription limit, or an active account still in cooldown from one, starts rotation, and only with auto-switch on. Ordinary 429 throttling, `overloaded_error`, `server_error` and a rejected `overage` window alone do not rotate or set a cooldown.
+- An active account that needs login returns 401 and does not rotate.
+- `SsePrecommitGate` can retry on another account only before output starts. Once text or a tool call has started, a limit sets the cooldown but the request is not replayed.
+- Account switches compare the policy revision, so a manual selection made during a request wins over the automatic one.
+- `telemetryDeferred` on the request context means the stream records its own analytics row; the route must not record a second one.
 
 ## Claude
 
