@@ -3,7 +3,7 @@
  * Used for SSE parsing in openai-stream-handler.ts.
  */
 
-import type { AnthropicStopReason } from './anthropic';
+import type { AnthropicRefusalDetails, AnthropicStopReason } from './anthropic';
 
 export type { AnthropicStopReason };
 
@@ -65,7 +65,7 @@ export type AnthropicStreamEvent =
 	| { type: 'content_block_stop'; index: number }
 	| {
 			type: 'message_delta';
-			delta?: { stop_reason?: AnthropicStopReason | null };
+			delta?: { stop_reason?: AnthropicStopReason | null; stop_details?: AnthropicRefusalDetails | null };
 			usage?: { output_tokens: number };
 	  }
 	| { type: 'message_stop' }
