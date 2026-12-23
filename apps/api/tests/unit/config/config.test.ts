@@ -55,8 +55,8 @@ describe('config', () => {
 		expect(cfg).toEqual({ port: 4123, apiKey: undefined, quietMode: false, hosts: ['0.0.0.0'] });
 	});
 
-	it('listens on each HOST address, trimmed, in order', () => {
-		vi.stubEnv('HOST', ' 127.0.0.1, 10.233.1.1 ,');
+	it('listens on each UNGATE_HOST address, trimmed, in order', () => {
+		vi.stubEnv('UNGATE_HOST', ' 127.0.0.1, 10.233.1.1 ,');
 
 		const cfg = getConfig({
 			port: 4123,
@@ -69,5 +69,21 @@ describe('config', () => {
 		});
 
 		expect(cfg.hosts).toEqual(['127.0.0.1', '10.233.1.1']);
+	});
+
+	it('ignores the shell HOST variable', () => {
+		vi.stubEnv('HOST', 'my-laptop.local');
+
+		const cfg = getConfig({
+			port: 4123,
+			apiKey: null,
+			quiet: false,
+			extraInstruction: null,
+			claudeCliVersionMode: 'stable',
+			claudeCliVersionCustom: null,
+			models: []
+		});
+
+		expect(cfg.hosts).toEqual(['0.0.0.0']);
 	});
 });

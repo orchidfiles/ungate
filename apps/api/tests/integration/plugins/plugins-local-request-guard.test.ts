@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { registerRoutes } from 'src/server';
+import { ApiRoutes } from 'src/routes/api-routes';
 
 import { createTestApp } from '../test-harness';
 
@@ -18,7 +18,7 @@ describe('LocalRequestGuard and admin route isolation', () => {
 
 	it('allows direct loopback peers on admin routes', async () => {
 		app = createTestApp({ apiKey: 'secret' });
-		await registerRoutes(app);
+		await ApiRoutes.register(app);
 		await app.ready();
 
 		for (const remoteAddress of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
@@ -35,7 +35,7 @@ describe('LocalRequestGuard and admin route isolation', () => {
 
 	it('rejects non-loopback peers on admin routes even with a valid API key', async () => {
 		app = createTestApp({ apiKey: 'secret' });
-		await registerRoutes(app);
+		await ApiRoutes.register(app);
 		await app.ready();
 
 		const headers = { authorization: 'Bearer secret' };
@@ -49,7 +49,7 @@ describe('LocalRequestGuard and admin route isolation', () => {
 
 	it('rejects proxied loopback requests on admin routes', async () => {
 		app = createTestApp({ apiKey: 'secret' });
-		await registerRoutes(app);
+		await ApiRoutes.register(app);
 		await app.ready();
 
 		for (const header of ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'forwarded']) {
@@ -66,7 +66,7 @@ describe('LocalRequestGuard and admin route isolation', () => {
 
 	it('keeps /health and /v1/models reachable from non-loopback peers', async () => {
 		app = createTestApp({ apiKey: 'secret' });
-		await registerRoutes(app);
+		await ApiRoutes.register(app);
 		await app.ready();
 
 		const health = await app.inject({ method: 'GET', url: '/health', remoteAddress: '10.233.1.2' });

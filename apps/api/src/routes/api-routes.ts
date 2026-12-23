@@ -1,0 +1,32 @@
+import { LocalRequestGuard } from '../plugins/local-request-guard';
+
+import analyticsPlugin from './analytics';
+import anthropicPlugin from './anthropic';
+import authPlugin from './auth';
+import healthPlugin from './health';
+import modelsPlugin from './models';
+import openaiPlugin from './openai';
+import settingsPlugin from './settings';
+
+import type { FastifyInstance } from 'fastify';
+
+/**
+ * `/health`, `/v1/models`, and the API-key-protected model routes serve on every configured
+ * `UNGATE_HOST` address; admin routes (`/auth/*`, `/analytics*`, `/settings*`) accept only direct
+ * loopback requests (no non-loopback peers and no reverse-proxy headers).
+ */
+export class ApiRoutes {
+	public static async register(app: FastifyInstance): Promise<void> {
+		await app.register(healthPlugin);
+		await app.register(anthropicPlugin);
+		await app.register(openaiPlugin);
+		await app.register(modelsPlugin);
+
+		await app.register(async (admin) => {
+			admin.addHook('onRequest', LocalRequestGuard.directLocalOnly);
+			await admin.register(authPlugin);
+			await admin.register(analyticsPlugin);
+			await admin.register(settingsPlugin);
+		});
+	}
+}

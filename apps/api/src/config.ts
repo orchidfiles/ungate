@@ -54,7 +54,7 @@ export function getConfig(settings: AppSettings): ProxyConfig {
 		}
 	}
 
-	const hosts = (process.env.HOST ?? '')
+	const hosts = (process.env.UNGATE_HOST ?? '')
 		.split(',')
 		.map((host) => host.trim())
 		.filter((host) => host !== '');

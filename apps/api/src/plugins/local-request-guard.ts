@@ -6,7 +6,7 @@ const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'forward
 
 /**
  * Restricts admin routes (`/auth/*`, `/analytics*`, `/settings*`) to direct loopback peers so
- * binding extra non-loopback `HOST` addresses or exposing the server through a tunnel never
+ * binding extra non-loopback `UNGATE_HOST` addresses or exposing the server through a tunnel never
  * opens account, analytics, or settings endpoints.
  */
 export class LocalRequestGuard {
