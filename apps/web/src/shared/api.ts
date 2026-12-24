@@ -11,6 +11,7 @@ import {
 	type AccountPolicyRequest,
 	type AccountRenameRequest,
 	type AccountSelectRequest,
+	type AccountUsageRefreshRequest,
 	type AnalyticsSummary,
 	type AppSettings,
 	type Period,
@@ -229,6 +230,11 @@ export class Api {
 		const body: AccountPolicyRequest = { autoSwitch };
 
 		return this.patch(`/auth/${provider}/policy`, body);
+	}
+
+	/** Fetches live subscription usage (all accounts, or one); the server throttles per account unless forced. */
+	static accountUsageRefresh(provider: SubscriptionProvider, request: AccountUsageRefreshRequest): Promise<AccountListResponse> {
+		return this.post(`/auth/${provider}/usage/refresh`, request);
 	}
 
 	static authMinimaxStatus(): Promise<{ authenticated: boolean; baseUrl?: string }> {

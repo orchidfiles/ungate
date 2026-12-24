@@ -4,7 +4,13 @@ import { Api } from '$shared/api';
 import { ApiError } from '$shared/api-error';
 import { postExtensionMessage } from '$shared/vscode';
 
-import type { AccountListResponse, AccountPolicy, SubscriptionAccount, SubscriptionProvider } from '@ungate/shared/frontend';
+import type {
+	AccountListResponse,
+	AccountPolicy,
+	AccountUsageRefreshRequest,
+	SubscriptionAccount,
+	SubscriptionProvider
+} from '@ungate/shared/frontend';
 
 /**
  * - `starting`: start request in flight.
@@ -34,6 +40,8 @@ interface MutationMessages {
 }
 
 const LIST_POLL_MS = 5000;
+/** Live usage fetch interval; proxied responses update usage between fetches via the list poll. */
+const USAGE_POLL_MS = 5 * 60_000;
 const SESSION_POLL_MS = 1000;
 const NOTICE_MS = 6000;
 
@@ -65,9 +73,11 @@ export class AccountStore {
 	/** Clock used to expire cooldowns client-side between polls. */
 	now = $state(Date.now());
 	login = $state<LoginState>({ ...idleLogin });
+	private usagePending = $state(0);
 
 	private attachments = 0;
 	private listTimer: ReturnType<typeof setTimeout> | null = null;
+	private usageTimer: ReturnType<typeof setTimeout> | null = null;
 	private sessionTimer: ReturnType<typeof setTimeout> | null = null;
 	private noticeTimer: ReturnType<typeof setTimeout> | null = null;
 	/** Bumped by every list write; stale responses with an older sequence are dropped. */
@@ -78,6 +88,9 @@ export class AccountStore {
 		if (document.visibilityState === 'visible' && this.attachments > 0) {
 			void this.refresh();
 			this.scheduleListPoll();
+			// The server skips accounts fetched within the last minute, so focus changes stay cheap.
+			void this.refreshUsage();
+			this.scheduleUsagePoll();
 		}
 	};
 
@@ -98,6 +111,11 @@ export class AccountStore {
 		const active = this.activeAccount;
 
 		return !!active && active.availability !== 'needs_login';
+	}
+
+	/** True while a live usage fetch is in flight. */
+	get usageBusy(): boolean {
+		return this.usagePending > 0;
 	}
 
 	get loginActive(): boolean {
@@ -129,6 +147,8 @@ export class AccountStore {
 				void this.refresh();
 				this.scheduleListPoll();
 				this.ensureSessionPolling();
+				void this.refreshUsage();
+				this.scheduleUsagePoll();
 			});
 		}
 
@@ -146,9 +166,36 @@ export class AccountStore {
 				document.removeEventListener('visibilitychange', this.onVisibilityChange);
 				window.removeEventListener('focus', this.onVisibilityChange);
 				this.clearListTimer();
+				this.clearUsageTimer();
 				this.stopSessionPolling();
 			}
 		};
+	}
+
+	/**
+	 * Fetches live usage from the provider (all accounts, or one). Provider errors are shown per
+	 * account. The provider can take seconds, so this never takes a `listSeq`: list loads and polls
+	 * continue meanwhile, and the list is re-read once usage is stored.
+	 */
+	async refreshUsage(request: AccountUsageRefreshRequest = {}): Promise<void> {
+		if (this.usageBusy && !request.accountId) {
+			return;
+		}
+
+		this.usagePending++;
+
+		try {
+			await Api.accountUsageRefresh(this.provider, request);
+
+			// A mutation in flight returns the full list itself; a refresh here would discard its result.
+			if (this.busy === null) {
+				await this.refresh();
+			}
+		} catch (e) {
+			this.loadError = `Cannot refresh usage: ${Api.errorMessage(e)}`;
+		} finally {
+			this.usagePending--;
+		}
 	}
 
 	async refresh(): Promise<void> {
@@ -371,6 +418,10 @@ export class AccountStore {
 		const saved = this.accounts.find((account) => account.id === accountId);
 		const name = saved?.label ?? 'Account';
 
+		if (accountId) {
+			void this.refreshUsage({ accountId, force: true });
+		}
+
 		if (reconnectAccountId) {
 			this.showNotice(`${name} reconnected`);
 		} else if (existed) {
@@ -467,6 +518,30 @@ export class AccountStore {
 		if (this.listTimer) {
 			clearTimeout(this.listTimer);
 			this.listTimer = null;
+		}
+	}
+
+	private scheduleUsagePoll(): void {
+		this.clearUsageTimer();
+		this.usageTimer = setTimeout(() => {
+			this.usageTimer = null;
+
+			if (this.attachments === 0) {
+				return;
+			}
+
+			if (document.visibilityState === 'visible') {
+				void this.refreshUsage();
+			}
+
+			this.scheduleUsagePoll();
+		}, USAGE_POLL_MS);
+	}
+
+	private clearUsageTimer(): void {
+		if (this.usageTimer) {
+			clearTimeout(this.usageTimer);
+			this.usageTimer = null;
 		}
 	}
 

@@ -9,6 +9,7 @@ import { OpenAIOAuthUtils } from '../auth/openai/openai-oauth-utils';
 import { config } from '../config';
 import { OAuthAccounts } from '../database/oauth-accounts';
 import { ProviderSettings } from '../database/provider-settings';
+import { UsageFetcher } from '../usage/usage-fetcher';
 
 import type { AccountErrorCode, AccountErrorResponse, SubscriptionProvider } from '@ungate/shared';
 import type { FastifyPluginCallback, FastifyReply } from 'fastify';
@@ -18,6 +19,7 @@ const startSchema = z.object({ accountId: idSchema.optional() });
 const completeSchema = z.object({ code: z.string().trim().min(1).max(16384), sessionId: idSchema });
 const renameSchema = z.object({ label: z.string().trim().min(1).max(100) });
 const selectSchema = z.object({ revision: z.number().int().nonnegative().optional() });
+const usageRefreshSchema = z.object({ accountId: idSchema.optional(), force: z.boolean().optional() });
 const policySchema = z.object({ autoSwitch: z.boolean(), revision: z.number().int().nonnegative().optional() });
 
 interface IdParams {
@@ -138,6 +140,24 @@ const plugin: FastifyPluginCallback = (app) => {
 			if (!OAuthAccounts.remove(provider, request.params.id)) {
 				return AccountRoutes.fail(reply, 404, 'account_not_found', 'Account not found');
 			}
+
+			return reply.send(OAuthAccounts.view(provider));
+		});
+
+		app.post(`${base}/usage/refresh`, async (request, reply) => {
+			const parsed = usageRefreshSchema.safeParse(request.body ?? {});
+
+			if (!parsed.success) {
+				return AccountRoutes.fail(reply, 400, 'invalid_request', 'Invalid usage refresh request');
+			}
+
+			const { accountId } = parsed.data;
+
+			if (accountId && !OAuthAccounts.get(accountId, provider)) {
+				return AccountRoutes.fail(reply, 404, 'account_not_found', 'Account not found');
+			}
+
+			await UsageFetcher.refresh(provider, accountId, parsed.data.force);
 
 			return reply.send(OAuthAccounts.view(provider));
 		});
