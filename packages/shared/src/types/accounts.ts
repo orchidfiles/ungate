@@ -46,6 +46,8 @@ export interface AccountUsage {
 
 export interface AccountUsageRefreshRequest {
 	accountId?: string;
+	/** Skips the per-account throttle; for explicit user actions, not background polling. */
+	force?: boolean;
 }
 
 export interface AccountPolicy {

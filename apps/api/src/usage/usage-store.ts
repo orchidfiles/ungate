@@ -1,21 +1,6 @@
-import { parseClaudeUsageHeaders, parseCodexPlanHeader, parseCodexUsageHeaders, type UsageEndpointResult } from './usage-parsers';
+import { UsageParser, type UsageEndpointResult } from './usage-parsers';
 
 import type { AccountUsage, SubscriptionProvider, UsageWindow } from '@ungate/shared';
-
-/** Stable display order: short windows first, then weekly, then model-specific variants. */
-function sortWindows(windows: UsageWindow[]): UsageWindow[] {
-	return [...windows].sort(
-		(a, b) =>
-			(a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity) || a.id.length - b.id.length || a.id.localeCompare(b.id)
-	);
-}
-
-function merge(existing: UsageWindow[], updates: UsageWindow[]): UsageWindow[] {
-	const byId = new Map(existing.map((window) => [window.id, window]));
-	for (const update of updates) byId.set(update.id, update);
-
-	return sortWindows([...byId.values()]);
-}
 
 /**
  * In-memory per-account usage cache (not persisted; refilled by the next fetch or proxied response).
@@ -25,18 +10,47 @@ function merge(existing: UsageWindow[], updates: UsageWindow[]): UsageWindow[] {
 export class AccountUsageStore {
 	private static entries = new Map<string, AccountUsage>();
 
+	/** Stable display order: short windows first, then weekly, then model-specific variants. */
+	private static sortWindows(windows: UsageWindow[]): UsageWindow[] {
+		return [...windows].sort(
+			(a, b) =>
+				(a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity) || a.id.length - b.id.length || a.id.localeCompare(b.id)
+		);
+	}
+
+	private static merge(existing: UsageWindow[], updates: UsageWindow[]): UsageWindow[] {
+		const byId = new Map(existing.map((window) => [window.id, window]));
+
+		for (const update of updates) {
+			byId.set(update.id, update);
+		}
+
+		return this.sortWindows([...byId.values()]);
+	}
+
 	static get(accountId: string): AccountUsage | undefined {
 		return this.entries.get(accountId);
 	}
 
 	/** Records rate-limit headers from a proxied response; ignored when the response carries none. */
 	static recordHeaders(provider: SubscriptionProvider, accountId: string, headers: Headers, now = Date.now()): void {
-		const windows = provider === 'claude' ? parseClaudeUsageHeaders(headers) : parseCodexUsageHeaders(headers, now);
-		if (!windows.length) return;
+		let windows: UsageWindow[];
+		let planType: string | null = null;
+
+		if (provider === 'claude') {
+			windows = UsageParser.getClaudeHeaderWindows(headers);
+		} else {
+			windows = UsageParser.getCodexHeaderWindows(headers, now);
+			planType = UsageParser.getCodexPlanType(headers);
+		}
+
+		if (windows.length === 0) {
+			return;
+		}
+
 		const existing = this.entries.get(accountId);
-		const planType = provider === 'openai' ? parseCodexPlanHeader(headers) : null;
 		this.entries.set(accountId, {
-			windows: merge(existing?.windows ?? [], windows),
+			windows: this.merge(existing?.windows ?? [], windows),
 			planType: planType ?? existing?.planType ?? null,
 			source: 'headers',
 			updatedAt: now,
@@ -52,7 +66,7 @@ export class AccountUsageStore {
 		const existing = this.entries.get(accountId);
 		const kept = (existing?.windows ?? []).filter((window) => !result.cleared.includes(window.id));
 		this.entries.set(accountId, {
-			windows: merge(kept, result.windows),
+			windows: this.merge(kept, result.windows),
 			planType: result.planType ?? existing?.planType ?? null,
 			source: 'endpoint',
 			updatedAt: now,

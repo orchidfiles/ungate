@@ -13,7 +13,11 @@ let { usage, now }: Props = $props();
 
 /** A window whose reset time has passed is shown as reset, not as its stale percentage. */
 function effectivePercent(window: UsageWindow): number {
-	return window.resetsAt !== null && window.resetsAt <= now ? 0 : window.usedPercent;
+	if (window.resetsAt !== null && window.resetsAt <= now) {
+		return 0;
+	}
+
+	return window.usedPercent;
 }
 
 function barClass(percent: number): string {
@@ -37,7 +41,7 @@ function barClass(percent: number): string {
 			<div class="flex flex-wrap items-baseline justify-between gap-x-3 text-xs">
 				<span class="text-surface-200">{window.label}</span>
 				<span class="text-surface-400">
-					{Math.round(percent)}% used{reset ? ` · ${reset}` : ''}
+					{Math.round(percent)}% used{#if reset}{` · ${reset}`}{/if}
 				</span>
 			</div>
 			<div
@@ -55,8 +59,12 @@ function barClass(percent: number): string {
 		</div>
 	{/each}
 	<p class="text-xs text-surface-500">
-		{#if usage.planType}{AccountFormat.planType(usage.planType)} plan ·
-		{/if}{usage.windows.length ? `Updated ${AccountFormat.age(usage.updatedAt, now)}` : 'No usage reported yet'}
+		{#if usage.planType}{`${AccountFormat.planType(usage.planType)} plan · `}{/if}
+		{#if usage.windows.length > 0}
+			Updated {AccountFormat.age(usage.updatedAt, now)}
+		{:else}
+			No usage reported yet
+		{/if}
 	</p>
 	{#if usage.error}
 		<p class="text-xs text-warning-400">Usage refresh failed: {usage.error}</p>

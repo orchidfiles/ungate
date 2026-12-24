@@ -58,6 +58,20 @@ describe('AccountUsageStore', () => {
 		expect(AccountUsageStore.get('a')).toBeUndefined();
 	});
 
+	it('keeps the fetch error and the plan when later headers do not mention them', () => {
+		AccountUsageStore.recordEndpoint('a', { windows: [], planType: 'pro', cleared: [] }, NOW);
+		AccountUsageStore.recordError('a', 'boom', NOW + 1);
+		AccountUsageStore.recordHeaders('openai', 'a', new Headers({ 'x-codex-primary-used-percent': '20' }), NOW + 2);
+
+		expect(AccountUsageStore.get('a')).toMatchObject({
+			error: 'boom',
+			planType: 'pro',
+			source: 'headers',
+			updatedAt: NOW + 2,
+			windows: [{ id: 'primary', usedPercent: 20 }]
+		});
+	});
+
 	it('drops a window the usage endpoint now reports as null, keeping unmentioned ones', () => {
 		AccountUsageStore.recordHeaders(
 			'claude',

@@ -281,7 +281,7 @@ export class UsageLimitClassifier {
 		return classification;
 	}
 
-	private static header(headers: Headers, name: string): string | undefined {
+	static header(headers: Headers, name: string): string | undefined {
 		const value = headers.get(name)?.trim();
 
 		if (!value) {
@@ -299,7 +299,7 @@ export class UsageLimitClassifier {
 		return value as Record<string, unknown>;
 	}
 
-	private static finiteNumber(value: unknown): number | undefined {
+	static finiteNumber(value: unknown): number | undefined {
 		if (typeof value === 'number' && Number.isFinite(value)) {
 			return value;
 		}

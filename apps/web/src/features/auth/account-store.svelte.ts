@@ -4,7 +4,13 @@ import { Api } from '$shared/api';
 import { ApiError } from '$shared/api-error';
 import { postExtensionMessage } from '$shared/vscode';
 
-import type { AccountListResponse, AccountPolicy, SubscriptionAccount, SubscriptionProvider } from '@ungate/shared/frontend';
+import type {
+	AccountListResponse,
+	AccountPolicy,
+	AccountUsageRefreshRequest,
+	SubscriptionAccount,
+	SubscriptionProvider
+} from '@ungate/shared/frontend';
 
 /**
  * - `starting`: start request in flight.
@@ -67,8 +73,7 @@ export class AccountStore {
 	/** Clock used to expire cooldowns client-side between polls. */
 	now = $state(Date.now());
 	login = $state<LoginState>({ ...idleLogin });
-	/** True while a live usage fetch is in flight. */
-	usageBusy = $state(false);
+	private usagePending = $state(0);
 
 	private attachments = 0;
 	private listTimer: ReturnType<typeof setTimeout> | null = null;
@@ -106,6 +111,11 @@ export class AccountStore {
 		const active = this.activeAccount;
 
 		return !!active && active.availability !== 'needs_login';
+	}
+
+	/** True while a live usage fetch is in flight. */
+	get usageBusy(): boolean {
+		return this.usagePending > 0;
 	}
 
 	get loginActive(): boolean {
@@ -162,27 +172,29 @@ export class AccountStore {
 		};
 	}
 
-	/** Fetches live usage from the provider (all accounts, or one). Errors are shown per account. */
-	async refreshUsage(accountId?: string): Promise<void> {
-		if (this.usageBusy) {
+	/**
+	 * Fetches live usage from the provider (all accounts, or one). Provider errors are shown per
+	 * account. The provider can take seconds, so this never takes a `listSeq`: list loads and polls
+	 * continue meanwhile, and the list is re-read once usage is stored.
+	 */
+	async refreshUsage(request: AccountUsageRefreshRequest = {}): Promise<void> {
+		if (this.usageBusy && !request.accountId) {
 			return;
 		}
 
-		this.usageBusy = true;
-		const seq = ++this.listSeq;
+		this.usagePending++;
 
 		try {
-			const data = await Api.accountUsageRefresh(this.provider, accountId);
+			await Api.accountUsageRefresh(this.provider, request);
 
-			if (seq === this.listSeq) {
-				this.apply(data);
+			// A mutation in flight returns the full list itself; a refresh here would discard its result.
+			if (this.busy === null) {
+				await this.refresh();
 			}
 		} catch (e) {
-			if (seq === this.listSeq) {
-				this.loadError = `Cannot refresh usage: ${Api.errorMessage(e)}`;
-			}
+			this.loadError = `Cannot refresh usage: ${Api.errorMessage(e)}`;
 		} finally {
-			this.usageBusy = false;
+			this.usagePending--;
 		}
 	}
 
@@ -406,6 +418,10 @@ export class AccountStore {
 		const saved = this.accounts.find((account) => account.id === accountId);
 		const name = saved?.label ?? 'Account';
 
+		if (accountId) {
+			void this.refreshUsage({ accountId, force: true });
+		}
+
 		if (reconnectAccountId) {
 			this.showNotice(`${name} reconnected`);
 		} else if (existed) {
@@ -490,8 +506,7 @@ export class AccountStore {
 			this.now = Date.now();
 
 			// Skip network work while the webview is hidden; refresh resumes on visibility.
-			// A usage refresh returns the full list itself; polling meanwhile would discard its result.
-			if (document.visibilityState === 'visible' && this.busy === null && !this.usageBusy) {
+			if (document.visibilityState === 'visible' && this.busy === null) {
 				void this.refresh();
 			}
 

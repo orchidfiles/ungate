@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OAuthAccounts, type OAuthAccountRow } from 'src/database/oauth-accounts';
 import { proxyRequest } from 'src/proxy/anthropic-client';
 import { OpenAiClient } from 'src/proxy/openai-client';
+import { AccountUsageStore } from 'src/usage/usage-store';
 
 import type { SubscriptionProvider } from '@ungate/shared';
 
@@ -78,6 +79,7 @@ const claudeBody = { model: 'claude-sonnet', messages: [{ role: 'user', content:
 const openAiBody = { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], stream: false } as never;
 
 afterEach(() => {
+	AccountUsageStore.clear();
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });
@@ -113,6 +115,30 @@ describe('Claude account fallback (proxyRequest)', () => {
 		expect(cooled.cooldownUntil).toBe(reset * 1000);
 		expect(cooled.cooldownEstimated).toBe(false);
 		expect(cooled.cooldownReason).toBe('anthropic_usage_limit');
+	});
+
+	it('records usage headers for the limited account and for the one that served the request', async () => {
+		const a = add('claude', 'a');
+		const b = add('claude', 'b');
+		const limited = claudeUsageLimit();
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(
+				new Response(limited.body, {
+					...limited.init,
+					headers: { ...limited.init.headers, 'anthropic-ratelimit-unified-5h-utilization': '1' }
+				})
+			)
+			.mockResolvedValueOnce(
+				new Response('{"usage":{}}', { status: 200, headers: { 'anthropic-ratelimit-unified-5h-utilization': '0.2' } })
+			);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await proxyRequest('/v1/messages', claudeBody, {});
+
+		expect(result.response.status).toBe(200);
+		expect(AccountUsageStore.get(a.id)?.windows).toMatchObject([{ id: '5h', usedPercent: 100 }]);
+		expect(AccountUsageStore.get(b.id)?.windows).toMatchObject([{ id: '5h', usedPercent: 20 }]);
 	});
 
 	it('all accounts limited → provider-compatible 429 with earliest retry time and safe retry-after', async () => {
@@ -474,6 +500,23 @@ describe('ChatGPT Codex account fallback (OpenAiClient.proxy)', () => {
 			cooldownUntil: reset * 1000,
 			cooldownEstimated: false,
 			cooldownReason: 'codex_usage_limit_reached'
+		});
+	});
+
+	it('records Codex usage headers and the plan type', async () => {
+		const a = add('openai', 'a');
+		const upstream = codexSse('hello');
+		upstream.headers.set('x-codex-primary-used-percent', '42');
+		upstream.headers.set('x-codex-plan-type', 'plus');
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
+
+		const result = await OpenAiClient.proxy(openAiBody);
+
+		expect(result.response.status).toBe(200);
+		expect(AccountUsageStore.get(a.id)).toMatchObject({
+			source: 'headers',
+			planType: 'plus',
+			windows: [{ id: 'primary', usedPercent: 42 }]
 		});
 	});
 

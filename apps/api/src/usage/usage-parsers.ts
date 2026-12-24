@@ -19,58 +19,8 @@ import type { UsageWindow } from '@ungate/shared';
 const MINUTES_PER_DAY = 24 * 60;
 const MINUTES_PER_WEEK = 7 * MINUTES_PER_DAY;
 
-function record(value: unknown): Record<string, unknown> | undefined {
-	return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
-function finiteNumber(value: unknown): number | undefined {
-	if (typeof value === 'number' && Number.isFinite(value)) return value;
-	if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
-
-	return undefined;
-}
-
-function clampPercent(value: number): number {
-	return Math.min(100, Math.max(0, value));
-}
-
-function header(headers: Headers, name: string): string | undefined {
-	const value = headers.get(name);
-
-	return value === null || value.trim() === '' ? undefined : value.trim();
-}
-
-function titleCase(value: string): string {
-	return value
-		.split(/[_\s-]+/)
-		.filter(Boolean)
-		.map((word) => word[0].toUpperCase() + word.slice(1))
-		.join(' ');
-}
-
-/** "5-hour", "Weekly", "Daily", otherwise "N-hour" / "N-day" / "N-minute". */
-export function labelForMinutes(minutes: number | null | undefined): string | undefined {
-	if (!minutes || minutes <= 0) return undefined;
-	if (minutes === MINUTES_PER_WEEK) return 'Weekly';
-	if (minutes === MINUTES_PER_DAY) return 'Daily';
-	if (minutes % MINUTES_PER_DAY === 0) return `${minutes / MINUTES_PER_DAY}-day`;
-	if (minutes % 60 === 0) return `${minutes / 60}-hour`;
-
-	return `${minutes}-minute`;
-}
-
-/** `5h` / `7d` / `7d_opus` → minutes and label ("5-hour", "Weekly (Opus)"). */
-function describeClaudeWindow(id: string): { label: string; windowMinutes: number | null } {
-	const match = /^(\d+)([hd])(?:_(.+))?$/.exec(id);
-	if (!match) return { label: titleCase(id), windowMinutes: null };
-	const amount = Number(match[1]);
-	const minutes = match[2] === 'h' ? amount * 60 : amount * MINUTES_PER_DAY;
-	const base = labelForMinutes(minutes) ?? id;
-
-	return { label: match[3] ? `${base} (${titleCase(match[3])})` : base, windowMinutes: minutes };
-}
-
 const CLAUDE_BODY_PREFIXES: Record<string, string> = { five_hour: '5h', seven_day: '7d' };
+const CLAUDE_UTILIZATION_HEADER = /^anthropic-ratelimit-unified-([a-z0-9_]+)-utilization$/;
 
 /**
  * What a usage-endpoint body says: windows it reports, and window ids it explicitly reports as
@@ -83,126 +33,288 @@ export interface UsageEndpointResult {
 	cleared: string[];
 }
 
-/** Claude `/api/oauth/usage` body → windows; `null` windows (or null utilization) are cleared. */
-export function parseClaudeUsageBody(body: unknown): Omit<UsageEndpointResult, 'planType'> {
-	const root = record(body);
-	if (!root) return { windows: [], cleared: [] };
-	const windows: UsageWindow[] = [];
-	const cleared: string[] = [];
+interface ClaudeWindowDescription {
+	label: string;
+	windowMinutes: number | null;
+}
 
-	for (const [key, value] of Object.entries(root)) {
+type CodexWindowId = 'primary' | 'secondary';
+
+interface CodexWindowInput {
+	id: CodexWindowId;
+	usedPercent: number;
+	windowMinutes?: number;
+	resetsAt?: number;
+}
+
+const CODEX_WINDOW_IDS: CodexWindowId[] = ['primary', 'secondary'];
+const CODEX_FALLBACK_LABELS: Record<CodexWindowId, string> = { primary: 'Short window', secondary: 'Long window' };
+
+export class UsageParser {
+	private static clampPercent(value: number): number {
+		return Math.min(100, Math.max(0, value));
+	}
+
+	private static titleCase(value: string): string {
+		return value
+			.split(/[_\s-]+/)
+			.filter(Boolean)
+			.map((word) => word[0].toUpperCase() + word.slice(1))
+			.join(' ');
+	}
+
+	/** "5-hour", "Weekly", "Daily", otherwise "N-hour" / "N-day" / "N-minute". */
+	static getWindowLabel(minutes: number | null | undefined): string | undefined {
+		if (!minutes || minutes <= 0) {
+			return undefined;
+		}
+
+		if (minutes === MINUTES_PER_WEEK) {
+			return 'Weekly';
+		}
+
+		if (minutes === MINUTES_PER_DAY) {
+			return 'Daily';
+		}
+
+		if (minutes % MINUTES_PER_DAY === 0) {
+			return `${minutes / MINUTES_PER_DAY}-day`;
+		}
+
+		if (minutes % 60 === 0) {
+			return `${minutes / 60}-hour`;
+		}
+
+		return `${minutes}-minute`;
+	}
+
+	/** `5h` / `7d` / `7d_opus` → minutes and label ("5-hour", "Weekly (Opus)"). */
+	private static getClaudeWindowDescription(id: string): ClaudeWindowDescription {
+		const description: ClaudeWindowDescription = { label: this.titleCase(id), windowMinutes: null };
+		const match = /^(\d+)([hd])(?:_(.+))?$/.exec(id);
+
+		if (!match) {
+			return description;
+		}
+
+		const [, amount, unit, variant] = match;
+		let minutes = Number(amount) * 60;
+
+		if (unit === 'd') {
+			minutes = Number(amount) * MINUTES_PER_DAY;
+		}
+
+		description.windowMinutes = minutes;
+		description.label = this.getWindowLabel(minutes) ?? id;
+
+		if (variant) {
+			description.label = `${description.label} (${this.titleCase(variant)})`;
+		}
+
+		return description;
+	}
+
+	private static getClaudeWindow(id: string, usedPercent: number, reset: unknown): UsageWindow {
+		const window: UsageWindow = {
+			id,
+			...this.getClaudeWindowDescription(id),
+			usedPercent: this.clampPercent(usedPercent),
+			resetsAt: UsageLimitClassifier.parseResetTimestamp(reset) ?? null
+		};
+
+		return window;
+	}
+
+	/** `five_hour` → `5h`, `seven_day_opus` → `7d_opus`; undefined for keys that are not windows. */
+	private static getClaudeWindowId(key: string): string | undefined {
 		const match = /^(five_hour|seven_day)(?:_(.+))?$/.exec(key);
-		if (!match) continue;
-		const id = match[2] ? `${CLAUDE_BODY_PREFIXES[match[1]]}_${match[2]}` : CLAUDE_BODY_PREFIXES[match[1]];
-		const window = record(value);
-		if (value === null || window?.utilization === null) {
-			cleared.push(id);
-			continue;
+
+		if (!match) {
+			return undefined;
 		}
-		if (!window) continue;
-		const utilization = finiteNumber(window.utilization);
-		if (utilization === undefined) continue;
-		const { label, windowMinutes } = describeClaudeWindow(id);
-		windows.push({
-			id,
-			label,
-			usedPercent: clampPercent(utilization),
-			resetsAt: UsageLimitClassifier.parseResetTimestamp(window.resets_at) ?? null,
-			windowMinutes
-		});
-	}
 
-	return { windows, cleared };
-}
+		const prefix = CLAUDE_BODY_PREFIXES[match[1]];
 
-const CLAUDE_UTILIZATION_HEADER = /^anthropic-ratelimit-unified-([a-z0-9_]+)-utilization$/;
-
-/** Claude `anthropic-ratelimit-unified-<window>-utilization` headers (0–1 fraction) → windows. */
-export function parseClaudeUsageHeaders(headers: Headers): UsageWindow[] {
-	const windows: UsageWindow[] = [];
-
-	for (const [name, value] of headers.entries()) {
-		const id = CLAUDE_UTILIZATION_HEADER.exec(name.toLowerCase())?.[1];
-		const fraction = finiteNumber(value);
-		if (!id || fraction === undefined) continue;
-		const { label, windowMinutes } = describeClaudeWindow(id);
-		windows.push({
-			id,
-			label,
-			usedPercent: clampPercent(fraction * 100),
-			resetsAt: UsageLimitClassifier.parseResetTimestamp(header(headers, `anthropic-ratelimit-unified-${id}-reset`)) ?? null,
-			windowMinutes
-		});
-	}
-
-	return windows;
-}
-
-function codexWindow(
-	id: 'primary' | 'secondary',
-	usedPercent: number,
-	windowMinutes: number | undefined,
-	resetsAt: number | undefined
-): UsageWindow {
-	const fallback = id === 'primary' ? 'Short window' : 'Long window';
-
-	return {
-		id,
-		label: labelForMinutes(windowMinutes) ?? fallback,
-		usedPercent: clampPercent(usedPercent),
-		resetsAt: resetsAt ?? null,
-		windowMinutes: windowMinutes ?? null
-	};
-}
-
-/** ChatGPT `/backend-api/wham/usage` body → plan type and windows; null windows are cleared. */
-export function parseCodexUsageBody(body: unknown, now = Date.now()): UsageEndpointResult {
-	const root = record(body);
-	if (!root) return { planType: null, windows: [], cleared: [] };
-	const planType = typeof root.plan_type === 'string' && root.plan_type ? root.plan_type : null;
-	const rateLimit = record(root.rate_limit);
-	const windows: UsageWindow[] = [];
-	const cleared: string[] = [];
-
-	for (const id of ['primary', 'secondary'] as const) {
-		const raw = root.rate_limit === null ? null : rateLimit?.[`${id}_window`];
-		const window = record(raw);
-		if (raw === null || window?.used_percent === null) {
-			cleared.push(id);
-			continue;
+		if (!match[2]) {
+			return prefix;
 		}
-		const used = finiteNumber(window?.used_percent);
-		if (!window || used === undefined) continue;
-		const seconds = finiteNumber(window.limit_window_seconds);
-		const resetAfter = finiteNumber(window.reset_after_seconds);
-		const resetsAt =
-			UsageLimitClassifier.parseResetTimestamp(window.reset_at) ??
-			(resetAfter !== undefined ? now + resetAfter * 1000 : undefined);
-		windows.push(codexWindow(id, used, seconds !== undefined ? Math.round(seconds / 60) : undefined, resetsAt));
+
+		return `${prefix}_${match[2]}`;
 	}
 
-	return { planType, windows, cleared };
-}
+	/** Claude `/api/oauth/usage` body → windows; `null` windows (or null utilization) are cleared. */
+	static getClaudeEndpointUsage(body: unknown): UsageEndpointResult {
+		const result: UsageEndpointResult = { planType: null, windows: [], cleared: [] };
+		const root = UsageLimitClassifier.record(body) ?? {};
 
-/** ChatGPT `x-codex-{primary,secondary}-*` response headers → windows. */
-export function parseCodexUsageHeaders(headers: Headers, now = Date.now()): UsageWindow[] {
-	const windows: UsageWindow[] = [];
+		for (const [key, value] of Object.entries(root)) {
+			const id = this.getClaudeWindowId(key);
 
-	for (const id of ['primary', 'secondary'] as const) {
-		const used = finiteNumber(header(headers, `x-codex-${id}-used-percent`));
-		if (used === undefined) continue;
-		const minutes = finiteNumber(header(headers, `x-codex-${id}-window-minutes`));
-		const resetAfter = finiteNumber(header(headers, `x-codex-${id}-reset-after-seconds`));
-		const resetsAt =
-			UsageLimitClassifier.parseResetTimestamp(header(headers, `x-codex-${id}-reset-at`)) ??
-			(resetAfter !== undefined ? now + resetAfter * 1000 : undefined);
-		windows.push(codexWindow(id, used, minutes, resetsAt));
+			if (!id) {
+				continue;
+			}
+
+			const window = UsageLimitClassifier.record(value);
+
+			if (value === null || window?.utilization === null) {
+				result.cleared.push(id);
+				continue;
+			}
+
+			const utilization = UsageLimitClassifier.finiteNumber(window?.utilization);
+
+			if (utilization !== undefined) {
+				result.windows.push(this.getClaudeWindow(id, utilization, window?.resets_at));
+			}
+		}
+
+		return result;
 	}
 
-	return windows;
-}
+	/**
+	 * Claude `anthropic-ratelimit-unified-<window>-utilization` headers (0–1 fraction) → windows.
+	 * `overage` is paid extra usage, not a plan window, so it is skipped.
+	 */
+	static getClaudeHeaderWindows(headers: Headers): UsageWindow[] {
+		const windows: UsageWindow[] = [];
 
-/** Plan type reported on Codex responses (`x-codex-plan-type`), when present. */
-export function parseCodexPlanHeader(headers: Headers): string | null {
-	return header(headers, 'x-codex-plan-type') ?? null;
+		for (const [name, value] of headers.entries()) {
+			const id = CLAUDE_UTILIZATION_HEADER.exec(name.toLowerCase())?.[1];
+			const fraction = UsageLimitClassifier.finiteNumber(value);
+
+			if (!id || id === 'overage' || fraction === undefined) {
+				continue;
+			}
+
+			const reset = UsageLimitClassifier.header(headers, `anthropic-ratelimit-unified-${id}-reset`);
+			windows.push(this.getClaudeWindow(id, fraction * 100, reset));
+		}
+
+		return windows;
+	}
+
+	private static getCodexWindow(input: CodexWindowInput): UsageWindow {
+		const window: UsageWindow = {
+			id: input.id,
+			label: this.getWindowLabel(input.windowMinutes) ?? CODEX_FALLBACK_LABELS[input.id],
+			usedPercent: this.clampPercent(input.usedPercent),
+			resetsAt: input.resetsAt ?? null,
+			windowMinutes: input.windowMinutes ?? null
+		};
+
+		return window;
+	}
+
+	/** Prefers the absolute reset time over the relative one. */
+	private static getCodexReset(resetAt: unknown, resetAfterSeconds: unknown, now: number): number | undefined {
+		const absolute = UsageLimitClassifier.parseResetTimestamp(resetAt);
+
+		if (absolute !== undefined) {
+			return absolute;
+		}
+
+		const seconds = UsageLimitClassifier.finiteNumber(resetAfterSeconds);
+
+		if (seconds === undefined) {
+			return undefined;
+		}
+
+		return now + seconds * 1000;
+	}
+
+	private static getCodexEndpointWindow(
+		id: CodexWindowId,
+		window: Record<string, unknown> | undefined,
+		now: number
+	): UsageWindow | undefined {
+		const usedPercent = UsageLimitClassifier.finiteNumber(window?.used_percent);
+
+		if (!window || usedPercent === undefined) {
+			return undefined;
+		}
+
+		const input: CodexWindowInput = {
+			id,
+			usedPercent,
+			resetsAt: this.getCodexReset(window.reset_at, window.reset_after_seconds, now)
+		};
+		const seconds = UsageLimitClassifier.finiteNumber(window.limit_window_seconds);
+
+		if (seconds !== undefined) {
+			input.windowMinutes = Math.round(seconds / 60);
+		}
+
+		return this.getCodexWindow(input);
+	}
+
+	/** ChatGPT `/backend-api/wham/usage` body → plan type and windows; null windows are cleared. */
+	static getCodexEndpointUsage(body: unknown, now = Date.now()): UsageEndpointResult {
+		const result: UsageEndpointResult = { planType: null, windows: [], cleared: [] };
+		const root = UsageLimitClassifier.record(body);
+
+		if (!root) {
+			return result;
+		}
+
+		if (typeof root.plan_type === 'string' && root.plan_type) {
+			result.planType = root.plan_type;
+		}
+
+		if (root.rate_limit === null) {
+			result.cleared.push(...CODEX_WINDOW_IDS);
+
+			return result;
+		}
+
+		const rateLimit = UsageLimitClassifier.record(root.rate_limit);
+
+		for (const id of CODEX_WINDOW_IDS) {
+			const raw = rateLimit?.[`${id}_window`];
+			const window = UsageLimitClassifier.record(raw);
+
+			if (raw === null || window?.used_percent === null) {
+				result.cleared.push(id);
+				continue;
+			}
+
+			const parsed = this.getCodexEndpointWindow(id, window, now);
+
+			if (parsed) {
+				result.windows.push(parsed);
+			}
+		}
+
+		return result;
+	}
+
+	/** ChatGPT `x-codex-{primary,secondary}-*` response headers → windows. */
+	static getCodexHeaderWindows(headers: Headers, now = Date.now()): UsageWindow[] {
+		const windows: UsageWindow[] = [];
+
+		for (const id of CODEX_WINDOW_IDS) {
+			const prefix = `x-codex-${id}`;
+			const usedPercent = UsageLimitClassifier.finiteNumber(headers.get(`${prefix}-used-percent`));
+
+			if (usedPercent === undefined) {
+				continue;
+			}
+
+			const resetAt = UsageLimitClassifier.header(headers, `${prefix}-reset-at`);
+			const resetAfterSeconds = headers.get(`${prefix}-reset-after-seconds`);
+			const input: CodexWindowInput = {
+				id,
+				usedPercent,
+				windowMinutes: UsageLimitClassifier.finiteNumber(headers.get(`${prefix}-window-minutes`)),
+				resetsAt: this.getCodexReset(resetAt, resetAfterSeconds, now)
+			};
+			windows.push(this.getCodexWindow(input));
+		}
+
+		return windows;
+	}
+
+	/** Plan type reported on Codex responses (`x-codex-plan-type`), when present. */
+	static getCodexPlanType(headers: Headers): string | null {
+		return UsageLimitClassifier.header(headers, 'x-codex-plan-type') ?? null;
+	}
 }

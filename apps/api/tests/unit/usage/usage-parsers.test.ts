@@ -1,32 +1,25 @@
 import { describe, expect, it } from 'vitest';
 
-import {
-	labelForMinutes,
-	parseClaudeUsageBody,
-	parseClaudeUsageHeaders,
-	parseCodexPlanHeader,
-	parseCodexUsageBody,
-	parseCodexUsageHeaders
-} from 'src/usage/usage-parsers';
+import { UsageParser } from 'src/usage/usage-parsers';
 
 const NOW = 1_800_000_000_000;
 const SEC = Math.floor(NOW / 1000);
 
-describe('labelForMinutes', () => {
+describe('getWindowLabel', () => {
 	it('names common windows', () => {
-		expect(labelForMinutes(300)).toBe('5-hour');
-		expect(labelForMinutes(10080)).toBe('Weekly');
-		expect(labelForMinutes(1440)).toBe('Daily');
-		expect(labelForMinutes(2880)).toBe('2-day');
-		expect(labelForMinutes(90)).toBe('90-minute');
-		expect(labelForMinutes(0)).toBeUndefined();
-		expect(labelForMinutes(null)).toBeUndefined();
+		expect(UsageParser.getWindowLabel(300)).toBe('5-hour');
+		expect(UsageParser.getWindowLabel(10080)).toBe('Weekly');
+		expect(UsageParser.getWindowLabel(1440)).toBe('Daily');
+		expect(UsageParser.getWindowLabel(2880)).toBe('2-day');
+		expect(UsageParser.getWindowLabel(90)).toBe('90-minute');
+		expect(UsageParser.getWindowLabel(0)).toBeUndefined();
+		expect(UsageParser.getWindowLabel(null)).toBeUndefined();
 	});
 });
 
 describe('Claude usage', () => {
 	it('parses the /api/oauth/usage body (percent scale, ISO resets, null windows skipped)', () => {
-		const { windows, cleared } = parseClaudeUsageBody({
+		const { windows, cleared } = UsageParser.getClaudeEndpointUsage({
 			five_hour: { utilization: 42.5, resets_at: '2027-01-15T12:00:00Z' },
 			seven_day: { utilization: 120, resets_at: null },
 			seven_day_opus: { utilization: 7, resets_at: '2027-01-20T00:00:00Z' },
@@ -49,12 +42,12 @@ describe('Claude usage', () => {
 	});
 
 	it('ignores non-object bodies', () => {
-		expect(parseClaudeUsageBody(null)).toEqual({ windows: [], cleared: [] });
-		expect(parseClaudeUsageBody([1])).toEqual({ windows: [], cleared: [] });
+		expect(UsageParser.getClaudeEndpointUsage(null)).toEqual({ planType: null, windows: [], cleared: [] });
+		expect(UsageParser.getClaudeEndpointUsage([1])).toEqual({ planType: null, windows: [], cleared: [] });
 	});
 
 	it('parses unified rate-limit headers (fraction scale, unix-second resets)', () => {
-		const windows = parseClaudeUsageHeaders(
+		const windows = UsageParser.getClaudeHeaderWindows(
 			new Headers({
 				'anthropic-ratelimit-unified-5h-utilization': '0.25',
 				'anthropic-ratelimit-unified-5h-reset': String(SEC + 3600),
@@ -70,11 +63,17 @@ describe('Claude usage', () => {
 		);
 		expect(windows).toHaveLength(2);
 	});
+
+	it('ignores overage, which is paid extra usage and not a plan window', () => {
+		expect(UsageParser.getClaudeHeaderWindows(new Headers({ 'anthropic-ratelimit-unified-overage-utilization': '0.4' }))).toEqual(
+			[]
+		);
+	});
 });
 
 describe('ChatGPT usage', () => {
 	it('parses the /wham/usage body with reset_at and reset_after_seconds', () => {
-		const result = parseCodexUsageBody(
+		const result = UsageParser.getCodexEndpointUsage(
 			{
 				plan_type: 'plus',
 				rate_limit: {
@@ -94,19 +93,29 @@ describe('ChatGPT usage', () => {
 		});
 	});
 
+	it('prefers the absolute reset time when both are reported', () => {
+		const { windows } = UsageParser.getCodexEndpointUsage(
+			{ rate_limit: { primary_window: { used_percent: 1, reset_at: SEC + 600, reset_after_seconds: 7200 } } },
+			NOW
+		);
+		expect(windows[0].resetsAt).toBe((SEC + 600) * 1000);
+	});
+
 	it('handles missing rate limits', () => {
-		expect(parseCodexUsageBody({ plan_type: 'free', rate_limit: null })).toEqual({
+		expect(UsageParser.getCodexEndpointUsage({ plan_type: 'free', rate_limit: null })).toEqual({
 			planType: 'free',
 			windows: [],
 			cleared: ['primary', 'secondary']
 		});
-		expect(parseCodexUsageBody({ rate_limit: { primary_window: { used_percent: 3 }, secondary_window: null } })).toEqual({
+		expect(
+			UsageParser.getCodexEndpointUsage({ rate_limit: { primary_window: { used_percent: 3 }, secondary_window: null } })
+		).toEqual({
 			planType: null,
 			windows: [expect.objectContaining({ id: 'primary', usedPercent: 3 })],
 			cleared: ['secondary']
 		});
-		expect(parseCodexUsageBody({ plan_type: 'plus' })).toEqual({ planType: 'plus', windows: [], cleared: [] });
-		expect(parseCodexUsageBody('nope')).toEqual({ planType: null, windows: [], cleared: [] });
+		expect(UsageParser.getCodexEndpointUsage({ plan_type: 'plus' })).toEqual({ planType: 'plus', windows: [], cleared: [] });
+		expect(UsageParser.getCodexEndpointUsage('nope')).toEqual({ planType: null, windows: [], cleared: [] });
 	});
 
 	it('parses x-codex-* headers', () => {
@@ -117,11 +126,11 @@ describe('ChatGPT usage', () => {
 			'x-codex-secondary-used-percent': '3',
 			'x-codex-plan-type': 'pro'
 		});
-		expect(parseCodexUsageHeaders(headers, NOW)).toEqual([
+		expect(UsageParser.getCodexHeaderWindows(headers, NOW)).toEqual([
 			{ id: 'primary', label: '5-hour', usedPercent: 100, resetsAt: NOW + 60_000, windowMinutes: 300 },
 			{ id: 'secondary', label: 'Long window', usedPercent: 3, resetsAt: null, windowMinutes: null }
 		]);
-		expect(parseCodexPlanHeader(headers)).toBe('pro');
-		expect(parseCodexUsageHeaders(new Headers(), NOW)).toEqual([]);
+		expect(UsageParser.getCodexPlanType(headers)).toBe('pro');
+		expect(UsageParser.getCodexHeaderWindows(new Headers(), NOW)).toEqual([]);
 	});
 });

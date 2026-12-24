@@ -76,7 +76,7 @@ ESLint and Prettier configs live in `packages/dev-kit`. The pre-commit hook runs
 
 ## Testing
 
-- API and extension tests live in `apps/api/tests/` and `apps/extension/tests/`. API tests are split into `unit/` and `integration/`; extension tests are in `unit/`.
+- Tests live in `apps/api/tests/`, `apps/extension/tests/` and `apps/web/tests/`. API tests are split into `unit/` and `integration/`; extension and web tests are in `unit/`.
 - Run them with `pnpm test`. CI runs the same command on Node 22 and 24, and runs on pushes to your fork too, so you can see the result before opening a pull request. The API server is testable in isolation via `apps/api/dist/main.js` on a custom `PORT` and `DB_PATH`.
 - Changes in streaming code (`src/streaming/`, `src/proxy/responses-stream-mapper/`) should include tests for both `function_call` and `custom_tool_call` Codex variants.
 - Automated tests cover OAuth lifecycle and tunnel-manager behavior with mocks. End-to-end checks against real provider accounts and Cloudflare tunnels are performed manually.

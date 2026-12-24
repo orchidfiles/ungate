@@ -168,7 +168,7 @@ async function copyLoginLink(): Promise<void> {
 					class="btn btn-sm preset-outlined-surface-700 hover:preset-filled-surface-500"
 					type="button"
 					title="Fetch current usage limits from {providerName}"
-					onclick={() => void store.refreshUsage()}
+					onclick={() => void store.refreshUsage({ force: true })}
 					disabled={store.usageBusy}>
 					{#if store.usageBusy}
 						<IconLoader class="size-4 animate-spin" />
