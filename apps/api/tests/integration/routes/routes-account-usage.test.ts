@@ -150,6 +150,13 @@ describe('account usage', () => {
 			}
 
 			const auth = headerOf(init, 'authorization');
+
+			if (urlOf(input) === config.anthropic.profileUrl) {
+				calls.push(`profile ${auth}`);
+
+				return Promise.resolve(json({ organization: {} }));
+			}
+
 			calls.push(auth);
 
 			if (auth === 'Bearer token-a') {
@@ -162,7 +169,7 @@ describe('account usage', () => {
 
 		try {
 			const response = await app.inject({ method: 'POST', url: '/auth/claude/usage/refresh', payload: { accountId: a.id } });
-			expect(calls).toEqual(['Bearer token-a', 'refresh', 'Bearer token-a2']);
+			expect(calls).toEqual(['Bearer token-a', 'refresh', 'Bearer token-a2', 'profile Bearer token-a2']);
 			expect(response.json<AccountListResponse>().accounts[0].usage).toMatchObject({
 				error: null,
 				windows: [{ id: '5h', usedPercent: 15 }, { id: '7d' }]
@@ -262,7 +269,7 @@ describe('account usage', () => {
 		const app = await withPlugin(authPlugin);
 		try {
 			await app.inject({ method: 'POST', url: '/auth/claude/usage/refresh' });
-			fetchMock.mockResolvedValueOnce(json(claudeUsageBody(25)));
+			fetchMock.mockResolvedValueOnce(json(claudeUsageBody(25))).mockResolvedValueOnce(json({ organization: {} }));
 
 			const throttled = await app.inject({ method: 'POST', url: '/auth/claude/usage/refresh' });
 			expect(throttled.json<AccountListResponse>().accounts[0].usage?.error).toBe('Usage request failed (HTTP 500)');
@@ -273,7 +280,8 @@ describe('account usage', () => {
 				error: null,
 				windows: [{ id: '5h', usedPercent: 25 }, { id: '7d' }]
 			});
-			expect(fetchMock).toHaveBeenCalledTimes(2);
+			// Failed usage, then usage + profile.
+			expect(fetchMock).toHaveBeenCalledTimes(3);
 		} finally {
 			await app.close();
 		}
@@ -307,7 +315,8 @@ describe('account usage', () => {
 
 		await UsageFetcher.refresh('claude');
 
-		expect(seen).toEqual(['Bearer token-b']);
+		// Usage + profile.
+		expect(seen).toEqual(['Bearer token-b', 'Bearer token-b']);
 		expect(AccountUsageStore.get(a.id)).toBeUndefined();
 		expect(AccountUsageStore.get(b.id)?.error).toBeNull();
 	});
@@ -356,11 +365,12 @@ describe('account usage', () => {
 		await UsageFetcher.refresh('claude');
 		now.mockReturnValue(start + 59_999);
 		await UsageFetcher.refresh('claude');
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		// Usage + profile per refresh.
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 
 		now.mockReturnValue(start + 60_000);
 		await UsageFetcher.refresh('claude');
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
 	});
 
 	it('shares a fetch in flight even between forced refreshes', async () => {
@@ -374,7 +384,8 @@ describe('account usage', () => {
 		respond(json(claudeUsageBody(10)));
 		await Promise.all([first, second]);
 
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		// One shared usage + profile pair.
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 		expect(AccountUsageStore.get(a.id)?.windows[0]).toMatchObject({ id: '5h', usedPercent: 10 });
 	});
 

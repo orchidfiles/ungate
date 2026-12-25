@@ -3,10 +3,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { CursorRequestError, openaiToCursor } from 'src/adapter/openai-to-cursor';
 import { CompletionRequestTelemetry } from 'src/metrics';
 import { CompletionErrorMapper } from 'src/orchestration/openai/error-mapper';
+import { CompletionStreamingGateway } from 'src/orchestration/openai/streaming-gateway';
 import { cursorBridgeClient, type CursorBridgeClient } from 'src/proxy/cursor-bridge-client';
 import { CursorStreamHandler, type CursorStreamOptions, type RepairRound } from 'src/streaming/cursor-stream-handler';
 import { logger } from 'src/utils/logger';
-import { clientAbortSignal } from 'src/utils/request-abort';
 
 import type {
 	CursorBridgeError,
@@ -135,7 +135,7 @@ export class CursorChatHandler {
 
 		built.request.conversationId = conversationId(requestTelemetry.sessionKey);
 
-		const signal = clientAbortSignal(reply);
+		const signal = CompletionStreamingGateway.clientAbortSignal(reply);
 		const iterator = client.invoke(built.request, signal)[Symbol.asyncIterator]();
 
 		// Read up to the first output event so pre-output failures (auth, tool schema, bad model)

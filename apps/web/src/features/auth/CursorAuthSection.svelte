@@ -7,7 +7,7 @@ import IconPlug from 'virtual:icons/lucide/plug';
 import IconRefresh from 'virtual:icons/lucide/refresh-cw';
 import IconUnplug from 'virtual:icons/lucide/unplug';
 
-import { Api, type CursorModelListItem, errorMessage } from '$shared/api';
+import { Api, type CursorModelListItem } from '$shared/api';
 import { postExtensionMessage } from '$shared/vscode';
 
 import { getSettingsStore } from '../settings/settings-store.svelte';
@@ -44,7 +44,7 @@ async function loadStatus(): Promise<void> {
 		status = await Api.cursorStatus();
 		error = null;
 	} catch (e) {
-		error = errorMessage(e);
+		error = Api.errorMessage(e);
 	}
 
 	loading = false;
@@ -58,7 +58,7 @@ async function loadModels(): Promise<void> {
 		models = result.models;
 		error = result.error ? result.error.message : null;
 	} catch (e) {
-		error = errorMessage(e);
+		error = Api.errorMessage(e);
 	}
 
 	modelsLoading = false;
@@ -91,7 +91,7 @@ async function importModel(model: CursorModelListItem): Promise<void> {
 		models = models.map((item) => (item.id === model.id ? { ...item, imported: true } : item));
 		await settingsStore.load();
 	} catch (e) {
-		error = errorMessage(e);
+		error = Api.errorMessage(e);
 	}
 
 	importing = null;
