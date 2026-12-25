@@ -1,7 +1,7 @@
 {
 	"name": "ungate",
 	"displayName": "Ungate",
-	"description": "Use Claude, GPT, or MiniMax subscriptions in Cursor instead of paying for API tokens",
+	"description": "Use Claude, GPT, or MiniMax subscriptions in Cursor (Grok Build) instead of paying for API tokens",
 	"version": "1.7.18",
 	"publisher": "orchidfiles",
 	"license": "MIT",
@@ -26,6 +26,8 @@
 		"gpt",
 		"minimax",
 		"cursor",
+		"grok build",
+		"grok-build",
 		"proxy",
 		"openai",
 		"ai"

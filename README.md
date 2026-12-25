@@ -5,7 +5,7 @@
 <h1 align="center">Ungate</h1>
 
 <p align="center">
-  Use Claude and ChatGPT subscriptions in Cursor's native chat.<br/>
+  Use Claude and ChatGPT subscriptions in the native chat of Cursor (Grok Build).<br/>
   Keep Cursor's tools, context, model picker, and diff review.
 </p>
 
@@ -15,7 +15,9 @@
   <a href="https://github.com/orchidfiles/ungate"><img src="https://img.shields.io/github/last-commit/orchidfiles/ungate" alt="Last commit" /></a>
 </p>
 
-Ungate is an open-source Cursor extension that lets you work with Claude and ChatGPT in Cursor through the subscriptions you already pay for, instead of paying for API tokens on top. You sign in to both providers with OAuth in the browser, and setup takes about a minute.
+Ungate is an open-source extension for Cursor (now Grok Build) that lets you work with Claude and ChatGPT in Cursor through the subscriptions you already pay for, instead of paying for API tokens on top. You sign in to both providers with OAuth in the browser, and setup takes about a minute.
+
+In November 2026, Cursor [was renamed to Grok Build](https://grok.com/news/cursor-is-now-grok-build). This README keeps the name Cursor, meaning the editor in the Grok Build desktop app.
 
 Use GPT and Claude in the same Cursor chat: ask GPT to draft a solution, then switch to Claude for a review. When it's time to implement, turn off proxying with the button below the chat and select Composer. Turn proxying back on to continue with GPT or Claude. The entire workflow stays in one chat, with no need to move between separate provider panels.
 
@@ -23,11 +25,11 @@ Under the hood, Ungate takes the custom OpenAI Base URL that Cursor supports and
 
 Everything is managed from a dashboard that opens from the `Ungate` item in the status bar: providers, models, the tunnel, and the proxy API key.
 
-Ungate is an unofficial project and is not affiliated with Cursor, Anthropic, or OpenAI. Your subscription limits still apply, and using a subscription through a third-party client may conflict with the provider's terms.
+Ungate is an unofficial project and is not affiliated with Cursor (now Grok Build), its owner SpaceX, Anthropic, or OpenAI. Your subscription limits still apply, and using a subscription through a third-party client may conflict with the provider's terms.
 
 ## Install and connect
 
-Before installing, make sure you have Cursor Pro 3.7 or newer with custom OpenAI provider settings enabled, an account with access to the models you want to use, and Node.js 22, 24, 25, or 26. Node 20 and 23 are not supported.
+Before installing, make sure you have Cursor (now Grok Build) 3.7 or newer on the Pro plan with custom OpenAI provider settings enabled, an account with access to the models you want to use, and Node.js 22, 24, 25, or 26. Node 20 and 23 are not supported.
 
 Install the extension from [Open VSX](https://open-vsx.org/extension/orchidfiles/ungate), find it in Cursor's Extensions panel by searching for `@id:orchidfiles.ungate`, or run:
 
