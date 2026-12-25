@@ -1,7 +1,6 @@
 import { CompletionRequestTelemetry } from 'src/metrics';
 import { CompletionErrorMapper, CompletionStreamingGateway } from 'src/orchestration/openai';
 import { GeminiClient } from 'src/proxy/gemini-client';
-import { clientAbortSignal } from 'src/utils/request-abort';
 
 import type { ModelMappingConfig, RequestTelemetry } from '@ungate/shared';
 import type { FastifyReply } from 'fastify';
@@ -14,7 +13,8 @@ export class GeminiChatHandler {
 		reply: FastifyReply,
 		requestTelemetry: RequestTelemetry = {}
 	): Promise<FastifyReply> {
-		const { response, context } = await GeminiClient.proxy(openaiBody, resolvedModel, clientAbortSignal(reply));
+		const signal = CompletionStreamingGateway.clientAbortSignal(reply);
+		const { response, context } = await GeminiClient.proxy(openaiBody, resolvedModel, signal);
 		context.telemetry = { ...requestTelemetry, ...context.telemetry };
 
 		if (!response.ok) {
