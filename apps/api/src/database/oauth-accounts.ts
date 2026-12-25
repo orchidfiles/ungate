@@ -33,7 +33,7 @@ export interface AccountSelection {
 	account: OAuthAccountRow | undefined;
 }
 
-export const PROVIDER_LABEL: Record<SubscriptionProvider, string> = { claude: 'Claude', openai: 'ChatGPT' };
+export const PROVIDER_LABEL: Record<SubscriptionProvider, string> = { claude: 'Claude', openai: 'ChatGPT', gemini: 'Gemini' };
 
 /** All mutations are synchronous SQLite transactions; no transaction spans a network call. */
 export class OAuthAccounts {

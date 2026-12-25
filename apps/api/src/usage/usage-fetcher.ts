@@ -1,5 +1,6 @@
 import { logger } from 'src/utils/logger';
 
+import { GeminiOAuthService } from '../auth/gemini/gemini-oauth-service';
 import { OAuth } from '../auth/oauth';
 import { OpenAIOAuthService } from '../auth/openai/openai-oauth-service';
 import { config } from '../config';
@@ -21,7 +22,7 @@ const USAGE_FETCH_TIMEOUT_MS = 10_000;
 interface Token {
 	accessToken: string;
 	credentialVersion?: number;
-	/** ChatGPT workspace id (`chatgpt-account-id`). */
+	/** ChatGPT workspace id (`chatgpt-account-id`), or the Gemini Code Assist project id. */
 	workspaceId?: string | null;
 }
 
@@ -206,7 +207,8 @@ export class UsageFetcher {
 			return claudeCredentials;
 		}
 
-		const credentials = await OpenAIOAuthService.getValidToken(accountId);
+		const services = { openai: OpenAIOAuthService, gemini: GeminiOAuthService };
+		const credentials = await services[provider].getValidToken(accountId);
 
 		if (credentials?.localAccountId !== accountId) {
 			return null;
@@ -215,7 +217,7 @@ export class UsageFetcher {
 		return this.workspaceToken(credentials);
 	}
 
-	/** ChatGPT usage is reported per workspace, so credentials without one cannot be used. */
+	/** ChatGPT usage is per workspace and Gemini quota per project, so credentials without one cannot be used. */
 	private static workspaceToken(credentials: OAuthCredentials | null): Token | null {
 		if (!credentials?.accountId) {
 			return null;
@@ -239,7 +241,8 @@ export class UsageFetcher {
 			return OAuth.refreshAccountToken(accountId, credentialVersion);
 		}
 
-		const credentials = await OpenAIOAuthService.refreshAccountToken(accountId, credentialVersion);
+		const services = { openai: OpenAIOAuthService, gemini: GeminiOAuthService };
+		const credentials = await services[provider].refreshAccountToken(accountId, credentialVersion);
 
 		return this.workspaceToken(credentials);
 	}
@@ -253,6 +256,9 @@ export class UsageFetcher {
 		if (provider === 'claude') {
 			headers['anthropic-beta'] = config.anthropic.usageBeta;
 			headers['User-Agent'] = RequestBuilder.getClaudeOAuthUserAgent();
+		} else if (provider === 'gemini') {
+			headers['Content-Type'] = 'application/json';
+			headers['User-Agent'] = config.gemini.userAgent;
 		} else {
 			headers['chatgpt-account-id'] = token.workspaceId ?? '';
 			headers.originator = 'codex_cli_rs';
@@ -264,15 +270,23 @@ export class UsageFetcher {
 	private static async send(provider: SubscriptionProvider, token: Token): Promise<Response> {
 		const urls: Record<SubscriptionProvider, string> = {
 			claude: config.anthropic.usageUrl,
-			openai: config.openai.usageUrl
+			openai: config.openai.usageUrl,
+			gemini: `${config.gemini.codeAssistUrl}:retrieveUserQuota`
+		};
+		const init: RequestInit = {
+			method: 'GET',
+			headers: this.headers(provider, token),
+			signal: AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS)
 		};
 
+		// Code Assist reports quota for the account's managed project.
+		if (provider === 'gemini') {
+			init.method = 'POST';
+			init.body = JSON.stringify({ project: token.workspaceId });
+		}
+
 		try {
-			return await fetch(urls[provider], {
-				method: 'GET',
-				headers: this.headers(provider, token),
-				signal: AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS)
-			});
+			return await fetch(urls[provider], init);
 		} catch (error) {
 			if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
 				throw new UsageFetchError('Usage request timed out');
@@ -316,6 +330,13 @@ export class UsageFetcher {
 	private static parse(provider: SubscriptionProvider, body: unknown): UsageEndpointResult {
 		if (provider === 'claude') {
 			return UsageParser.getClaudeEndpointUsage(body);
+		}
+
+		if (provider === 'gemini') {
+			// The tier comes from `loadCodeAssist` at login; quota buckets do not report it.
+			const usage: UsageEndpointResult = { planType: null, windows: UsageParser.getGeminiQuotaBuckets(body), cleared: [] };
+
+			return usage;
 		}
 
 		return UsageParser.getCodexEndpointUsage(body);
