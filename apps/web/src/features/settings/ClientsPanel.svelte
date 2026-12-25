@@ -2,7 +2,7 @@
 import IconCopy from 'virtual:icons/lucide/copy';
 import IconKeyRound from 'virtual:icons/lucide/key-round';
 
-import { Api, errorMessage } from '$shared/api';
+import { Api } from '$shared/api';
 import { Formatter } from '$shared/formatter';
 
 import type { ClientKeyView } from '@ungate/shared/frontend';
@@ -19,7 +19,7 @@ async function run(action: () => Promise<{ clients: ClientKeyView[] }>): Promise
 	try {
 		clients = (await action()).clients;
 	} catch (e) {
-		error = errorMessage(e);
+		error = Api.errorMessage(e);
 	} finally {
 		busy = false;
 	}
