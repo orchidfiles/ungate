@@ -9,10 +9,6 @@ export const SQLITE_CLI_UNAVAILABLE_REASON = 'SQLite CLI could not be prepared';
 
 type InstallLogger = (message: string) => void;
 
-function isMissingBinary(error: unknown): boolean {
-	return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT';
-}
-
 /**
  * Reads Cursor's `state.vscdb` through the sqlite3 CLI. The CLI path is never frozen: an
  * unresolved path is retried on the next read, and a path whose binary disappeared (`ENOENT`,
@@ -46,7 +42,7 @@ export class CursorStateDbReader {
 		try {
 			return await this.query(cliPath, dbPath, key);
 		} catch (error) {
-			if (!isMissingBinary(error)) throw error;
+			if (!this.isMissingBinary(error)) throw error;
 			this.cliPath = null;
 			this.lastFailedResolveAt = null;
 			const retryPath = await this.ensureCliPath();
@@ -54,6 +50,10 @@ export class CursorStateDbReader {
 
 			return await this.query(retryPath, dbPath, key);
 		}
+	}
+
+	private isMissingBinary(error: unknown): boolean {
+		return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT';
 	}
 
 	private async ensureCliPath(): Promise<string | null> {

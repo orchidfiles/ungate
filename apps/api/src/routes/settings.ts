@@ -2,8 +2,8 @@ import { z } from 'zod';
 
 import {
 	ClaudeCliVersion,
+	CursorBridgeProtocol,
 	isClaudeCliVersionMode,
-	isCursorToolMode,
 	isModelMappingProvider,
 	isModelServiceTier,
 	isReasoningBudgetTier,
@@ -33,7 +33,7 @@ const ModelMappingUpdateSchema = z
 			.union([z.null(), z.string().refine((value) => isModelServiceTier(value), { message: 'Invalid serviceTier' })])
 			.default(null),
 		toolMode: z
-			.union([z.null(), z.string().refine((value) => isCursorToolMode(value), { message: 'Invalid toolMode' })])
+			.union([z.null(), z.string().refine((value) => CursorBridgeProtocol.isToolMode(value), { message: 'Invalid toolMode' })])
 			.default(null)
 	})
 	.strip();

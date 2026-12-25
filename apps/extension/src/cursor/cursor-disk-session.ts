@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 
+import { CursorSessionCodec } from './cursor-session-codec';
+
 /**
  * Cursor ≥ 3.29 rejects every `vscode.cursor` call from non-builtin extensions, so the session
  * is read from the same files Cursor persists it to: `state.vscdb` (token, privacy, backend)
@@ -41,53 +43,6 @@ export interface CursorDiskSessionOptions {
 	readFile?: (filePath: string) => string;
 }
 
-/** Seconds-since-epoch `exp` of a JWT, or null when it cannot be read. */
-export function jwtExpiryMs(token: string): number | null {
-	const payload = token.split('.')[1];
-	if (!payload) return null;
-
-	try {
-		const parsed: unknown = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-		const exp = (parsed as { exp?: unknown }).exp;
-
-		return typeof exp === 'number' ? exp * 1000 : null;
-	} catch {
-		return null;
-	}
-}
-
-/** Cursor's `x-cursor-checksum`: an obfuscated coarse timestamp followed by the machine ids. */
-export function cursorChecksum(machineId: string, macMachineId: string | undefined, nowMs: number): string {
-	const t = Math.floor(nowMs / 1e6);
-	// Bit-for-bit copy of Cursor's code: JS masks shift counts to 5 bits, so `>> 40` is `>> 8`
-	// and `>> 32` is `>> 0`. The server validates this exact quirk, so do not "fix" it.
-
-	const bytes = new Uint8Array([(t >> 40) & 255, (t >> 32) & 255, (t >> 24) & 255, (t >> 16) & 255, (t >> 8) & 255, t & 255]);
-
-	let key = 165;
-	for (let i = 0; i < bytes.length; i++) {
-		bytes[i] = ((bytes[i] ^ key) + (i % 256)) & 255;
-		key = bytes[i];
-	}
-	const prefix = Buffer.from(bytes).toString('base64url');
-
-	return macMachineId === undefined ? `${prefix}${machineId}` : `${prefix}${machineId}/${macMachineId}`;
-}
-
-function ghostMode(privacyMode: boolean | undefined): string {
-	if (privacyMode === undefined) return 'implicit-false';
-
-	return privacyMode ? 'true' : 'false';
-}
-
-function timezone(): string | undefined {
-	try {
-		return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 export class CursorDiskSession {
 	private snapshot: CursorDiskSnapshot | null = null;
 	private readAt = 0;
@@ -106,7 +61,7 @@ export class CursorDiskSession {
 	current(): CursorDiskSnapshot | null {
 		const snap = this.snapshot;
 		if (!snap) return null;
-		const exp = jwtExpiryMs(snap.token);
+		const exp = CursorSessionCodec.getTokenExpiryMs(snap.token);
 		if (exp !== null && exp - EXPIRY_SKEW_MS <= this.now()) return null;
 
 		return snap;
@@ -128,7 +83,7 @@ export class CursorDiskSession {
 
 	headers(snap: CursorDiskSnapshot, requestId: string): Record<string, string> {
 		const headers: Record<string, string> = {
-			'x-cursor-checksum': cursorChecksum(snap.machineId, snap.macMachineId, this.now()),
+			'x-cursor-checksum': CursorSessionCodec.getChecksum(snap.machineId, snap.macMachineId, this.now()),
 			'x-cursor-client-version': this.options.cursorVersion,
 			'x-cursor-client-type': 'ide',
 			'x-cursor-client-layout': 'editor',
@@ -137,14 +92,28 @@ export class CursorDiskSession {
 			'x-cursor-client-device-type': 'desktop',
 			'x-session-id': this.sessionId,
 			'x-new-onboarding-completed': 'false',
-			'x-ghost-mode': ghostMode(snap.privacyMode),
+			'x-ghost-mode': this.getGhostMode(snap.privacyMode),
 			'x-request-id': requestId,
 			'x-amzn-trace-id': `Root=${requestId}`
 		};
-		const tz = timezone();
+		const tz = this.getTimezone();
 		if (tz) headers['x-cursor-timezone'] = tz;
 
 		return headers;
+	}
+
+	private getGhostMode(privacyMode: boolean | undefined): string {
+		if (privacyMode === undefined) return 'implicit-false';
+
+		return privacyMode ? 'true' : 'false';
+	}
+
+	private getTimezone(): string | undefined {
+		try {
+			return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+		} catch {
+			return undefined;
+		}
 	}
 
 	private async load(): Promise<void> {

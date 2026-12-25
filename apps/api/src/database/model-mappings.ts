@@ -1,7 +1,7 @@
 import { cloneDeep, orderBy, trim } from 'lodash-es';
 
 import {
-	isCursorToolMode,
+	CursorBridgeProtocol,
 	isModelMappingProvider,
 	isModelServiceTier,
 	isReasoningBudgetTier,
@@ -68,7 +68,7 @@ export class ModelMappings {
 			}
 
 			// Tool mode only matters for Cursor rows; `auto` is stored as null.
-			if (provider === 'cursor' && isCursorToolMode(model.toolMode) && model.toolMode !== 'auto') {
+			if (provider === 'cursor' && CursorBridgeProtocol.isToolMode(model.toolMode) && model.toolMode !== 'auto') {
 				toolMode = model.toolMode;
 			}
 
@@ -104,7 +104,7 @@ export class ModelMappings {
 				sortOrder: row.sortOrder,
 				reasoningBudget: isReasoningBudgetTier(row.reasoningBudget) ? row.reasoningBudget : null,
 				serviceTier: isModelServiceTier(row.serviceTier) ? row.serviceTier : null,
-				toolMode: isCursorToolMode(row.toolMode) ? row.toolMode : null
+				toolMode: CursorBridgeProtocol.isToolMode(row.toolMode) ? row.toolMode : null
 			})),
 			['sortOrder'],
 			['asc']

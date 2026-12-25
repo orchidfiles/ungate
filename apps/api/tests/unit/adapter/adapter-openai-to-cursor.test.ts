@@ -1,13 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import {
-	buildCursorTools,
-	EMBEDDED_TOOL_ARGUMENTS_INSTRUCTION,
-	findInvalidToolCalls,
-	resolveCursorToolCapability,
-	validateToolArguments
-} from 'src/adapter/cursor-tool-capability';
-import { CursorRequestError, openaiToCursor } from 'src/adapter/openai-to-cursor';
+import { CursorRequestError } from 'src/adapter/cursor-request-error';
+import { CursorTools, EMBEDDED_TOOL_ARGUMENTS_INSTRUCTION } from 'src/adapter/cursor-tool-capability';
+import { OpenaiToCursor } from 'src/adapter/openai-to-cursor';
 
 import type { OpenAIChatRequest, OpenAITool } from 'src/types/openai';
 
@@ -23,10 +18,10 @@ const readTool: OpenAITool = {
 const body = (extra: Partial<OpenAIChatRequest> = {}): OpenAIChatRequest =>
 	({ model: 'cursor-grok', stream: true, messages: [{ role: 'user', content: 'hi' }], ...extra }) as OpenAIChatRequest;
 
-describe('openaiToCursor', () => {
+describe('OpenaiToCursor', () => {
 	it('does not infer native context or built-in status from model names', () => {
 		for (const upstreamModel of ['composer-2.5', 'grok-4.7-low-fast', 'claude-sonnet-4.6']) {
-			const { request } = openaiToCursor(body(), { upstreamModel });
+			const { request } = OpenaiToCursor.convert(body(), { upstreamModel });
 			expect(request).not.toHaveProperty('conversationId');
 			expect(request).not.toHaveProperty('previousRequestId');
 			expect(request).not.toHaveProperty('builtInModel');
@@ -34,7 +29,7 @@ describe('openaiToCursor', () => {
 	});
 
 	it('maps roles, tool history and parallel tool results', () => {
-		const { request } = openaiToCursor(
+		const { request } = OpenaiToCursor.convert(
 			body({
 				messages: [
 					{ role: 'system', content: 'be brief' },
@@ -76,7 +71,7 @@ describe('openaiToCursor', () => {
 	});
 
 	it('maps inline images to parts and rejects remote images', () => {
-		const { request } = openaiToCursor(
+		const { request } = OpenaiToCursor.convert(
 			body({
 				messages: [
 					{
@@ -96,7 +91,7 @@ describe('openaiToCursor', () => {
 		]);
 
 		expect(() =>
-			openaiToCursor(
+			OpenaiToCursor.convert(
 				body({
 					messages: [
 						{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://x/y.png' } }] }
@@ -115,47 +110,49 @@ describe('openaiToCursor', () => {
 			{ messages: [{ role: 'user', content: [{ type: 'input_audio' }] }] } as never
 		];
 		for (const extra of cases) {
-			expect(() => openaiToCursor(body(extra), { upstreamModel: 'composer-2.5' })).toThrow(
+			expect(() => OpenaiToCursor.convert(body(extra), { upstreamModel: 'composer-2.5' })).toThrow(
 				expect.objectContaining({ name: 'CursorRequestError', status: 400 })
 			);
 		}
 	});
 
 	it('drops tools when tool_choice is none', () => {
-		const { request } = openaiToCursor(body({ tools: [readTool], tool_choice: 'none' }), { upstreamModel: 'composer-2.5' });
+		const { request } = OpenaiToCursor.convert(body({ tools: [readTool], tool_choice: 'none' }), {
+			upstreamModel: 'composer-2.5'
+		});
 		expect(request.tools).toEqual([]);
 	});
 });
 
 describe('Cursor tool capability', () => {
 	it('detects Grok as embedded and honors per-mapping overrides', () => {
-		expect(resolveCursorToolCapability('grok-4.7-low-fast', null)).toBe('embedded');
-		expect(resolveCursorToolCapability('composer-2.5-fast', undefined)).toBe('structured');
-		expect(resolveCursorToolCapability('grok-4.7-high', 'structured')).toBe('structured');
-		expect(resolveCursorToolCapability('composer-2.5', 'embedded')).toBe('embedded');
-		expect(resolveCursorToolCapability('grok-4.7-high', 'auto')).toBe('embedded');
+		expect(CursorTools.getCapability('grok-4.7-low-fast', null)).toBe('embedded');
+		expect(CursorTools.getCapability('composer-2.5-fast', undefined)).toBe('structured');
+		expect(CursorTools.getCapability('grok-4.7-high', 'structured')).toBe('structured');
+		expect(CursorTools.getCapability('composer-2.5', 'embedded')).toBe('embedded');
+		expect(CursorTools.getCapability('grok-4.7-high', 'auto')).toBe('embedded');
 	});
 
 	it('embeds the schema in the description and omits parameters', () => {
-		const [tool] = buildCursorTools([readTool], 'embedded');
+		const [tool] = CursorTools.build([readTool], 'embedded');
 		expect(tool.parameters).toBeUndefined();
 		expect(tool.description).toBe(
 			`Read a file\n\nArguments must be a JSON object matching this JSON Schema:\n${JSON.stringify(readTool.function.parameters)}\nRequired arguments: path. Never call this tool with an empty object.`
 		);
-		const [structured] = buildCursorTools([readTool], 'structured');
+		const [structured] = CursorTools.build([readTool], 'structured');
 		expect(structured).toEqual({ name: 'Read', description: 'Read a file', parameters: readTool.function.parameters });
 	});
 
 	it('validates required fields and types', () => {
 		const schema = readTool.function.parameters!;
-		expect(validateToolArguments(schema, { path: 'a' })).toEqual([]);
-		expect(validateToolArguments(schema, {})).toEqual(['$.path is required']);
-		expect(validateToolArguments(schema, { path: 3 })).toEqual(['$.path should be string']);
-		expect(validateToolArguments(schema, [])).toEqual(['$ should be object']);
+		expect(CursorTools.validateArguments(schema, { path: 'a' })).toEqual([]);
+		expect(CursorTools.validateArguments(schema, {})).toEqual(['$.path is required']);
+		expect(CursorTools.validateArguments(schema, { path: 3 })).toEqual(['$.path should be string']);
+		expect(CursorTools.validateArguments(schema, [])).toEqual(['$ should be object']);
 	});
 
 	it('omits the required line for tools without required arguments', () => {
-		const [tool] = buildCursorTools(
+		const [tool] = CursorTools.build(
 			[{ type: 'function', function: { name: 'List', parameters: { type: 'object', properties: {} } } }],
 			'embedded'
 		);
@@ -163,7 +160,7 @@ describe('Cursor tool capability', () => {
 	});
 
 	it('finds empty, unparseable and mistyped tool calls', () => {
-		const invalid = findInvalidToolCalls(
+		const invalid = CursorTools.findInvalidCalls(
 			[readTool],
 			[
 				{ id: 'a', name: 'Read', args: '{"path":"x"}' },
@@ -188,13 +185,13 @@ describe('Cursor tool capability', () => {
 				{ role: 'user', content: 'hi' }
 			] as OpenAIChatRequest['messages']
 		});
-		const embedded = openaiToCursor(withSystem, { upstreamModel: 'grok-4.7-high' }).request;
+		const embedded = OpenaiToCursor.convert(withSystem, { upstreamModel: 'grok-4.7-high' }).request;
 		expect(embedded.messages.map((message) => message.text)).toEqual(['be brief', EMBEDDED_TOOL_ARGUMENTS_INSTRUCTION, 'hi']);
 
-		const structured = openaiToCursor(withSystem, { upstreamModel: 'composer-2.5' }).request;
+		const structured = OpenaiToCursor.convert(withSystem, { upstreamModel: 'composer-2.5' }).request;
 		expect(structured.messages.map((message) => message.text)).toEqual(['be brief', 'hi']);
 
-		const noTools = openaiToCursor(body(), { upstreamModel: 'grok-4.7-high' }).request;
+		const noTools = OpenaiToCursor.convert(body(), { upstreamModel: 'grok-4.7-high' }).request;
 		expect(noTools.messages).toHaveLength(1);
 	});
 });

@@ -60,11 +60,7 @@ export const config = {
 		// Interval between heartbeat updates from the current window.
 		heartbeatIntervalMs: 2000,
 		// Interval for pulling shared runtime state and syncing UI/actions.
-		runtimeSyncIntervalMs: 2000,
-		// Max wait time for tunnel URL while startup is in progress.
-		tunnelWaitTimeoutMs: 30000,
-		// Poll interval while waiting for tunnel URL readiness.
-		tunnelWaitPollIntervalMs: 250
+		runtimeSyncIntervalMs: 2000
 	},
 	openAiKeyFix: {
 		// Delay before first key-fix check after monitor startup.

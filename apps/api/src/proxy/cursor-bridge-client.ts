@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import {
 	CURSOR_BRIDGE_CHANNEL,
-	isCursorBridgeMessage,
+	CursorBridgeProtocol,
 	type CursorBridgeError,
 	type CursorBridgeEvent,
 	type CursorBridgeEventBody,
@@ -11,7 +11,8 @@ import {
 	type CursorSessionStatus
 } from '@ungate/shared';
 
-import { ProcessBridgeTransport, SocketBridgeTransport, type BridgeTransport } from './cursor-bridge-transport';
+import { SocketBridgeTransport, type BridgeTransport } from './cursor-bridge-transport';
+import { ProcessBridgeTransport } from './process-bridge-transport';
 
 const STATUS_TIMEOUT_MS = 3_000;
 const MODELS_TIMEOUT_MS = 20_000;
@@ -37,7 +38,7 @@ export class CursorBridgeClient {
 
 	constructor(private readonly transport: BridgeTransport) {
 		transport.on('message', (message) => {
-			if (!isCursorBridgeMessage(message)) return;
+			if (!CursorBridgeProtocol.isMessage(message)) return;
 			this.listeners.get(message.id)?.(message as CursorBridgeEvent);
 		});
 		transport.on('disconnect', () => {

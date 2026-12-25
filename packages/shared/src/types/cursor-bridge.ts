@@ -5,17 +5,10 @@
  * forwards decoded events. Nothing in this protocol ever carries a token, cookie or header.
  */
 
+import { CURSOR_TOOL_MODES, type CursorToolMode } from './settings';
+
 /** Tag on every bridge message so it can share the Node IPC channel with anything else. */
 export const CURSOR_BRIDGE_CHANNEL = 'ungate.cursor-bridge';
-
-/**
- * Socket file, under `~/.ungate`, where an API that no extension spawned (e.g. a systemd service)
- * serves the bridge. The leader window connects to it when it adopts that API. Same messages as
- * the IPC channel, one JSON document per line.
- */
-export function cursorBridgeSocketName(port: number): string {
-	return `cursor-bridge-${port}.sock`;
-}
 
 /** Upper bound for one serialized invoke request (chat history incl. inline images). */
 export const CURSOR_BRIDGE_MAX_REQUEST_BYTES = 32 * 1024 * 1024;
@@ -106,15 +99,6 @@ export type CursorBridgeErrorKind =
 	| 'cancelled'
 	| 'upstream';
 
-/** Fail closed until Cursor provides an enforceable subscription-only billing contract. */
-export function cursorInferenceBillingError(): CursorBridgeError {
-	return {
-		kind: 'billing_blocked',
-		code: 'billing_blocked',
-		message: 'Cursor inference is blocked because subscription-only billing cannot be guaranteed.'
-	};
-}
-
 /** Sanitized upstream error. `message` never includes credentials or raw headers. */
 export interface CursorBridgeError {
 	kind: CursorBridgeErrorKind;
@@ -170,20 +154,53 @@ export type CursorBridgeEventBody =
 
 export type CursorBridgeEvent = { channel: typeof CURSOR_BRIDGE_CHANNEL; id: string } & CursorBridgeEventBody;
 
-export function isCursorBridgeMessage(
-	value: unknown
-): value is { channel: typeof CURSOR_BRIDGE_CHANNEL; kind: string; id: string } {
-	if (!value || typeof value !== 'object') return false;
-	const record = value as Record<string, unknown>;
-
-	return record.channel === CURSOR_BRIDGE_CHANNEL && typeof record.kind === 'string' && typeof record.id === 'string';
+/** Envelope every bridge message shares; `kind` is not checked against the known kinds. */
+export interface CursorBridgeEnvelope {
+	channel: typeof CURSOR_BRIDGE_CHANNEL;
+	kind: string;
+	id: string;
 }
 
-/**
- * Tool schema mode a Cursor model needs. Grok on Cursor's `RunInference` rejects any tool that
- * carries structured `parameters` (provider 422), but follows a JSON Schema embedded in the
- * tool description; other models (Composer, Claude, GPT) accept structured parameters.
- */
-export function cursorToolCapabilityForModel(modelId: string): CursorToolCapability {
-	return /(^|[^a-z])grok/i.test(modelId) ? 'embedded' : 'structured';
+/** Rules both ends of the bridge must agree on. */
+export class CursorBridgeProtocol {
+	/**
+	 * Socket file, under `~/.ungate`, where an API that no extension spawned (e.g. a systemd service)
+	 * serves the bridge. The leader window connects to it when it adopts that API. Same messages as
+	 * the IPC channel, one JSON document per line.
+	 */
+	static getSocketName(port: number): string {
+		return `cursor-bridge-${port}.sock`;
+	}
+
+	/** Fail closed until Cursor provides an enforceable subscription-only billing contract. */
+	static getBillingError(): CursorBridgeError | null {
+		return {
+			kind: 'billing_blocked',
+			code: 'billing_blocked',
+			message: 'Cursor inference is blocked because subscription-only billing cannot be guaranteed.'
+		};
+	}
+
+	static isMessage(value: unknown): value is CursorBridgeEnvelope {
+		if (!value || typeof value !== 'object') {
+			return false;
+		}
+
+		const record = value as Record<string, unknown>;
+
+		return record.channel === CURSOR_BRIDGE_CHANNEL && typeof record.kind === 'string' && typeof record.id === 'string';
+	}
+
+	static isToolMode(value: unknown): value is CursorToolMode {
+		return typeof value === 'string' && CURSOR_TOOL_MODES.includes(value as CursorToolMode);
+	}
+
+	/**
+	 * Tool schema mode a Cursor model needs. Grok on Cursor's `RunInference` rejects any tool that
+	 * carries structured `parameters` (provider 422), but follows a JSON Schema embedded in the
+	 * tool description; other models (Composer, Claude, GPT) accept structured parameters.
+	 */
+	static getToolCapability(modelId: string): CursorToolCapability {
+		return /(^|[^a-z])grok/i.test(modelId) ? 'embedded' : 'structured';
+	}
 }

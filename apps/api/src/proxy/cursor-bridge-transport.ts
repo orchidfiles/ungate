@@ -5,7 +5,8 @@ import { createServer, type Server, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { cursorBridgeSocketName } from '@ungate/shared';
+import { CursorBridgeProtocol } from '@ungate/shared';
+import { logger } from 'src/utils/logger';
 
 /** How the API reaches the extension host that owns the Cursor session. */
 export interface BridgeTransport {
@@ -16,24 +17,6 @@ export interface BridgeTransport {
 	on(event: 'message', listener: (message: unknown) => void): unknown;
 	/** The extension went away; anything it was serving will not finish. */
 	on(event: 'disconnect', listener: () => void): unknown;
-}
-
-/** The private IPC channel of an API the extension spawned itself. */
-export class ProcessBridgeTransport extends EventEmitter implements BridgeTransport {
-	constructor(private readonly child: NodeJS.Process = process) {
-		super();
-		child.on('message', (message) => this.emit('message', message));
-		child.on('disconnect', () => this.emit('disconnect'));
-	}
-
-	isConnected(): boolean {
-		return typeof this.child.send === 'function' && this.child.connected;
-	}
-
-	send(message: unknown): void {
-		if (!this.child.send) throw new Error('No IPC channel');
-		this.child.send(message as never);
-	}
 }
 
 /**
@@ -55,6 +38,31 @@ export class SocketBridgeTransport extends EventEmitter implements BridgeTranspo
 		this.socket.write(`${JSON.stringify(message)}\n`);
 	}
 
+	/**
+	 * Serves the bridge for an API on `port`, at the path the extension computes too, and removes the
+	 * socket file when the process stops. A signal is re-raised after cleanup so whoever stopped the
+	 * API still sees it exit by that signal. Returns the path, or null when the socket is unavailable.
+	 */
+	async serve(port: number): Promise<string | null> {
+		const path = join(homedir(), '.ungate', CursorBridgeProtocol.getSocketName(port));
+
+		const listening = await this.tryListen(path);
+
+		if (!listening) {
+			return null;
+		}
+
+		process.once('exit', () => this.removeSocketFile());
+
+		for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
+			process.once(signal, () => {
+				void this.close().finally(() => process.kill(process.pid, signal));
+			});
+		}
+
+		return path;
+	}
+
 	/** Listens at `path`, replacing a socket file a previous run left behind. */
 	async listen(path: string): Promise<void> {
 		await mkdir(dirname(path), { recursive: true, mode: 0o700 });
@@ -68,9 +76,27 @@ export class SocketBridgeTransport extends EventEmitter implements BridgeTranspo
 				resolve();
 			});
 		});
-		await chmod(path, 0o600);
+		server.on('error', (error) => logger.warn(`[cursor] bridge socket error: ${error.message}`));
 		this.server = server;
 		this.path = path;
+		await chmod(path, 0o600);
+	}
+
+	/**
+	 * `listen` for API startup: the bridge is optional, so a socket that cannot be opened (Windows
+	 * accepts only named pipes, the directory may be read-only) is logged and never stops the API.
+	 */
+	async tryListen(path: string): Promise<boolean> {
+		try {
+			await this.listen(path);
+
+			return true;
+		} catch (error) {
+			logger.warn(`[cursor] bridge socket ${path} is unavailable: ${String(error)}`);
+			await this.close().catch(() => undefined);
+
+			return false;
+		}
 	}
 
 	/** Stops listening and removes the socket file, so no stale `cursor-bridge-<port>.sock` outlives the API. */
@@ -124,9 +150,4 @@ export class SocketBridgeTransport extends EventEmitter implements BridgeTranspo
 			this.emit('disconnect');
 		});
 	}
-}
-
-/** Where an API on `port` serves the bridge socket; the extension computes the same path. */
-export function cursorBridgeSocketPath(port: number): string {
-	return join(homedir(), '.ungate', cursorBridgeSocketName(port));
 }

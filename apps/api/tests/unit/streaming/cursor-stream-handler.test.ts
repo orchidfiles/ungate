@@ -3,9 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const record = vi.fn();
 vi.mock('src/database/requests', () => ({ Requests: { record: (...args: unknown[]) => record(...args) } }));
 
-const { CursorResponseAccumulator, CursorStreamHandler } = await import('src/streaming/cursor-stream-handler');
+const { CursorResponseAccumulator } = await import('src/streaming/cursor-response-accumulator');
+const { CursorStreamHandler } = await import('src/streaming/cursor-stream-handler');
 const { CompletionErrorMapper, CompletionModelRouting } = await import('src/orchestration/openai');
-const { buildRepairRequest, CursorChatHandler } = await import('src/orchestration/openai/provider-handlers/cursor-chat-handler');
+const { CursorChatHandler } = await import('src/orchestration/openai/provider-handlers/cursor-chat-handler');
 
 import type { CursorBridgeEventBody, CursorInferenceRequest, ModelMappingConfig, RequestTelemetry } from '@ungate/shared';
 import type { FastifyReply } from 'fastify';
@@ -69,9 +70,8 @@ beforeEach(() => record.mockClear());
 describe('CursorResponseAccumulator', () => {
 	it('emits a Grok complete-args tool call once', () => {
 		const acc = new CursorResponseAccumulator('grok', tools);
-		const deltas = GROK_TOOL_CALL.flatMap((event) => acc.apply(event));
-		expect(deltas).toEqual([
-			{ reasoning_content: 'Need to read the file.' },
+		expect(GROK_TOOL_CALL.flatMap((event) => acc.apply(event))).toEqual([{ reasoning_content: 'Need to read the file.' }]);
+		expect(acc.releaseToolCalls()).toEqual([
 			{
 				tool_calls: [{ index: 0, id: 'call_g1', type: 'function', function: { name: 'Read', arguments: '{"path":"README.md"}' } }]
 			}
@@ -80,14 +80,10 @@ describe('CursorResponseAccumulator', () => {
 		expect(acc.stopReason(false)).toBe('tool_use');
 	});
 
-	it('streams Composer argument deltas without resending bytes', () => {
+	it('joins Composer argument chunks into one tool call', () => {
 		const acc = new CursorResponseAccumulator('composer', tools);
-		const deltas = COMPOSER_DELTA_ARGS.flatMap((event) => acc.apply(event));
-		const args = deltas
-			.flatMap((delta) => ('tool_calls' in delta ? delta.tool_calls : []))
-			.map((call) => call.function.arguments ?? '')
-			.join('');
-		expect(args).toBe('{"path":"a.ts"}');
+		expect(COMPOSER_DELTA_ARGS.flatMap((event) => acc.apply(event))).toEqual([{ content: 'Reading.' }]);
+		expect(acc.releaseToolCalls()).toHaveLength(1);
 		expect(acc.toolCalls).toEqual([
 			{ id: 'call_c1', type: 'function', function: { name: 'Read', arguments: '{"path":"a.ts"}' } }
 		]);
@@ -175,6 +171,69 @@ describe('CursorStreamHandler', () => {
 		expect(response).toBeNull();
 		expect(error?.kind).toBe('tool_schema');
 	});
+
+	it('returns the error for a non-streaming request that breaks off after some text', async () => {
+		const { response, error } = await CursorStreamHandler.collect(
+			options([
+				{ kind: 'text', text: 'partial' },
+				{ kind: 'end', error: { kind: 'overloaded', message: 'busy' } }
+			])
+		);
+		expect(response).toBeNull();
+		expect(error).toEqual({ kind: 'overloaded', message: 'busy' });
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(record.mock.calls[0][0]).toMatchObject({ stopReason: 'error', error: 'busy' });
+	});
+
+	it.each([
+		['length', { kind: 'upstream', message: 'limit', code: 'INFERENCE_STREAM_ERROR_TYPE_OUTPUT_TOKEN_LIMIT' }],
+		['content_filter', { kind: 'content_filter', message: 'filtered' }]
+	] as const)('keeps the partial non-streaming text when the model stopped with %s', async (finishReason, error) => {
+		const result = await CursorStreamHandler.collect(
+			options([
+				{ kind: 'text', text: 'partial' },
+				{ kind: 'end', error }
+			])
+		);
+		expect(result.error).toBeNull();
+		expect(result.response?.choices[0]).toMatchObject({ finish_reason: finishReason, message: { content: 'partial' } });
+	});
+
+	it('keeps the stream alive while tool calls are withheld', async () => {
+		async function* slow(): AsyncGenerator<CursorBridgeEventBody> {
+			yield { kind: 'toolCall', toolCallId: 'c1', toolName: 'Read', args: '{"pa', isComplete: false, toolIndex: 0 };
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			yield { kind: 'toolCall', toolCallId: 'c1', toolName: 'Read', args: '{"path":"a.ts"}', isComplete: true, toolIndex: 0 };
+			yield { kind: 'end', error: null };
+		}
+		const { stream } = CursorStreamHandler.createStreamResponse({ ...options([]), events: slow(), keepaliveIntervalMs: 10 });
+		const chunks = await readSse(stream as ReadableStream<Uint8Array>);
+		const deltas = chunks.flatMap((chunk) =>
+			(chunk.choices as { delta: Record<string, unknown> }[]).map((choice) => choice.delta)
+		);
+		const firstCall = deltas.findIndex((delta) => 'tool_calls' in delta);
+		expect(deltas.slice(1, firstCall)).toContainEqual({ content: '' });
+		expect(deltas.filter((delta) => 'tool_calls' in delta)).toHaveLength(1);
+	});
+
+	it('never sends tool calls of an interrupted stream', async () => {
+		const { stream } = CursorStreamHandler.createStreamResponse(
+			options([
+				{ kind: 'text', text: 'Reading.' },
+				{ kind: 'toolCall', toolCallId: 'c1', toolName: 'Read', args: '{"path":"a.ts"}', isComplete: true, toolIndex: 0 },
+				{ kind: 'toolCall', toolCallId: 'c2', toolName: 'Read', args: '{"pa', isComplete: false, toolIndex: 1 },
+				{ kind: 'end', error: { kind: 'overloaded', message: 'busy' } }
+			])
+		);
+		const chunks = await readSse(stream as ReadableStream<Uint8Array>);
+		const choices = chunks.flatMap(
+			(chunk) => (chunk.choices as { delta: Record<string, unknown>; finish_reason: string | null }[] | undefined) ?? []
+		);
+		expect(choices.filter((choice) => 'tool_calls' in choice.delta)).toEqual([]);
+		expect(choices.map((choice) => choice.finish_reason).filter(Boolean)).toEqual(['length']);
+		expect(chunks.some((chunk) => (chunk.error as { code?: string } | undefined)?.code === 'overloaded')).toBe(true);
+		expect(record.mock.calls[0][0]).toMatchObject({ stopReason: 'error', error: 'busy' });
+	});
 });
 
 describe('tool argument repair', () => {
@@ -209,7 +268,7 @@ describe('tool argument repair', () => {
 	const repairOptions = (first: CursorBridgeEventBody[], second: CursorBridgeEventBody[]) => {
 		const repair = vi.fn((_round: RepairRound) => from(second));
 
-		return { repair, opts: { ...options(first), holdToolCalls: true, repair } };
+		return { repair, opts: { ...options(first), repair } };
 	};
 
 	const streamedCalls = (chunks: Record<string, unknown>[]) =>
@@ -317,7 +376,7 @@ describe('tool argument repair', () => {
 	});
 
 	it('builds a repair request with the invalid calls answered by error results', () => {
-		const request = buildRepairRequest(
+		const request = CursorChatHandler.buildRepairRequest(
 			{ modelId: 'grok', messages: [{ role: 'INFERENCE_MESSAGE_ROLE_USER', text: 'go' }], tools: [] },
 			{
 				text: 'Reading.',
@@ -406,7 +465,7 @@ describe('Cursor handler conversation context', () => {
 	it('preserves conversation context through repair without inventing upstream metadata', async () => {
 		for (const key of ['session-a', undefined]) {
 			const original = await capture(key);
-			const repaired = buildRepairRequest(original, { text: '', calls: [], invalid: [] });
+			const repaired = CursorChatHandler.buildRepairRequest(original, { text: '', calls: [], invalid: [] });
 			expect(repaired.conversationId).toBe(original.conversationId);
 			expect(repaired).not.toHaveProperty('previousRequestId');
 			expect(repaired).not.toHaveProperty('builtInModel');

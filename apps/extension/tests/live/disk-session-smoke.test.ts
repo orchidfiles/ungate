@@ -8,15 +8,15 @@ import { describe, expect, it } from 'vitest';
 
 import { CursorDiskSession } from '../../src/cursor/cursor-disk-session';
 import { CursorSession } from '../../src/cursor/cursor-session';
-import { fetchUsableModels } from '../../src/cursor/models';
-import { runInference } from '../../src/cursor/run-inference';
-import { createStateDbItemReader } from '../../src/cursor/state-db-item-reader';
+import { CursorModels } from '../../src/cursor/models';
+import { CursorInference } from '../../src/cursor/run-inference';
+import { StateDbItemReader } from '../../src/cursor/state-db-item-reader';
 
 const dir = path.join(os.homedir(), '.config/Cursor/User/globalStorage');
 
 describe.runIf(process.env.CURSOR_LIVE === '1')('live Cursor disk session', () => {
 	it('lists models with disk credentials', async () => {
-		const readItem = createStateDbItemReader();
+		const readItem = StateDbItemReader.create();
 		expect(readItem).not.toBeNull();
 		const disk = new CursorDiskSession({
 			stateDbPath: path.join(dir, 'state.vscdb'),
@@ -29,7 +29,7 @@ describe.runIf(process.env.CURSOR_LIVE === '1')('live Cursor disk session', () =
 		expect(signedIn).toBe(true);
 		const creds = session.credentials();
 		expect(creds).not.toBeNull();
-		const models = await fetchUsableModels(creds!);
+		const models = await CursorModels.fetchUsable(creds!);
 		console.log(`membership=${session.membershipType()} models=${models.length}`);
 		console.log(models.filter((m) => m.id.includes('grok')).map((m) => `${m.id} thinking=${m.thinking} tools=${m.toolMode}`));
 		expect(models.length).toBeGreaterThan(0);
@@ -37,7 +37,7 @@ describe.runIf(process.env.CURSOR_LIVE === '1')('live Cursor disk session', () =
 		const modelId = process.env.CURSOR_MODEL ?? 'grok-4.7-medium';
 		let text = '';
 		let end: unknown;
-		for await (const event of runInference({
+		for await (const event of CursorInference.run({
 			request: {
 				modelId,
 				messages: [{ role: 'INFERENCE_MESSAGE_ROLE_USER', text: 'Reply with exactly: PONG' }],

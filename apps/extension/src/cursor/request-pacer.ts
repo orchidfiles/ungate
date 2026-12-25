@@ -1,3 +1,6 @@
+import { PacerAbortError } from './pacer-abort-error';
+import { PacerTimeoutError } from './pacer-timeout-error';
+
 export interface RequestPacerOptions {
 	/** Runs allowed in flight at once per key. */
 	maxConcurrent: number;
@@ -6,20 +9,6 @@ export interface RequestPacerOptions {
 	/** A queued request fails with `PacerTimeoutError` after waiting this long. */
 	maxWaitMs: number;
 	now?: () => number;
-}
-
-export class PacerTimeoutError extends Error {
-	constructor() {
-		super('Timed out waiting for a Cursor request slot');
-		this.name = 'PacerTimeoutError';
-	}
-}
-
-export class PacerAbortError extends Error {
-	constructor() {
-		super('aborted');
-		this.name = 'PacerAbortError';
-	}
 }
 
 export type PacerRelease = () => void;

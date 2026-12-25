@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
-import * as net from 'node:net';
 
 import type { BridgeChild } from './cursor-bridge';
+import type { Socket } from 'node:net';
 
 /**
  * The bridge socket of an API this window adopted rather than spawned, shaped like the spawned
@@ -11,7 +11,7 @@ export class BridgeSocket extends EventEmitter implements BridgeChild {
 	connected = true;
 	private buffered = '';
 
-	private constructor(private readonly socket: net.Socket) {
+	constructor(private readonly socket: Socket) {
 		super();
 		socket.setEncoding('utf8');
 		socket.on('data', (chunk: string) => this.read(chunk));
@@ -19,18 +19,6 @@ export class BridgeSocket extends EventEmitter implements BridgeChild {
 		socket.on('close', () => {
 			this.connected = false;
 			this.emit('disconnect');
-		});
-	}
-
-	/** Connects to `path`; rejects when no API serves a bridge there. */
-	static connect(path: string): Promise<BridgeSocket> {
-		return new Promise((resolve, reject) => {
-			const socket = net.createConnection(path);
-			socket.once('error', reject);
-			socket.once('connect', () => {
-				socket.off('error', reject);
-				resolve(new BridgeSocket(socket));
-			});
 		});
 	}
 

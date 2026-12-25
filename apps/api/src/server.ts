@@ -10,7 +10,7 @@ import { getDb } from './database/index';
 import { Settings } from './database/settings';
 import { MultiHostListener } from './multi-host-listener';
 import { bridgeTransport } from './proxy/cursor-bridge-client';
-import { cursorBridgeSocketPath, SocketBridgeTransport } from './proxy/cursor-bridge-transport';
+import { SocketBridgeTransport } from './proxy/cursor-bridge-transport';
 import { ApiRoutes } from './routes/api-routes';
 
 /** Addresses that accept connections from `127.0.0.1`, where the dashboard and the extension connect. */
@@ -18,19 +18,6 @@ const IPV4_LOOPBACK_HOSTS = new Set(['0.0.0.0', '::', '127.0.0.1']);
 
 /** Dashboard webviews call account routes cross-origin; PATCH/DELETE must pass the preflight. */
 export const CORS_OPTIONS: FastifyCorsOptions = { origin: '*', methods: ['GET', 'HEAD', 'POST', 'PATCH', 'DELETE'] };
-
-/**
- * Removes the bridge socket when the API stops. A signal is re-raised after cleanup so whoever
- * stopped the API still sees it exit by that signal.
- */
-function removeSocketOnShutdown(transport: SocketBridgeTransport): void {
-	process.once('exit', () => transport.removeSocketFile());
-	for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
-		process.once(signal, () => {
-			void transport.close().finally(() => process.kill(process.pid, signal));
-		});
-	}
-}
 
 export async function startServer(): Promise<void> {
 	globalThis.console.log('[startup] getDb...');
@@ -74,10 +61,11 @@ export async function startServer(): Promise<void> {
 	// After the port is ours, so a second run that fails on the port never replaces a live socket.
 	// The leader window retries the socket on every runtime sync.
 	if (bridgeTransport instanceof SocketBridgeTransport) {
-		const socketPath = cursorBridgeSocketPath(config.port);
-		await bridgeTransport.listen(socketPath);
-		globalThis.console.log(`[startup] cursor bridge socket ${socketPath}`);
-		removeSocketOnShutdown(bridgeTransport);
+		const socketPath = await bridgeTransport.serve(config.port);
+
+		if (socketPath) {
+			globalThis.console.log(`[startup] cursor bridge socket ${socketPath}`);
+		}
 	}
 
 	// Always print port to stdout — extension parses this to detect the running port.

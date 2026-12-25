@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
 import { OAuthAccounts, type OAuthAccountRow } from 'src/database/oauth-accounts';
 import { Requests } from 'src/database/requests';
@@ -6,6 +6,7 @@ import { proxyRequest } from 'src/proxy/anthropic-client';
 import { OpenAiClient } from 'src/proxy/openai-client';
 import { SsePrecommitGate } from 'src/proxy/sse-precommit-gate';
 import { OpenAIStreamHandler } from 'src/streaming/openai-stream-handler';
+import { UsageFetcher } from 'src/usage/usage-fetcher';
 
 import type { SubscriptionProvider } from '@ungate/shared';
 
@@ -99,6 +100,12 @@ async function readAll(stream: ReadableStream | null): Promise<string> {
 
 	return out + decoder.decode();
 }
+
+let refreshAfterCooldown: MockInstance<typeof UsageFetcher.refreshAfterCooldown>;
+
+beforeEach(() => {
+	refreshAfterCooldown = vi.spyOn(UsageFetcher, 'refreshAfterCooldown').mockImplementation(() => undefined);
+});
 
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -515,6 +522,7 @@ describe('Codex SSE gate and failure surfacing', () => {
 		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBe(reset * 1000);
 		expect(OAuthAccounts.get(a.id)?.cooldownReason).toBe('codex_usage_limit_reached');
 		expect(OAuthAccounts.policy('openai').activeAccountId).toBe(a.id);
+		expect(refreshAfterCooldown).toHaveBeenCalledExactlyOnceWith('openai', a.id);
 	});
 
 	it('streaming: downstream cancel cancels the upstream reader', async () => {

@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 
 import {
-	cursorBridgeSocketName,
+	CursorBridgeProtocol,
 	DEFAULT_AUTO_TUNNEL_ENABLED,
 	DEFAULT_KEY_FIX_ENABLED,
 	type ApiStatus as ApiLifecycleStatus,
@@ -18,11 +18,11 @@ import {
 
 import { ApiServer } from './api-server';
 import { AutoTunnel } from './auto-tunnel';
-import { BridgeSocket } from './cursor/bridge-socket';
+import { BridgeSocketConnector } from './cursor/bridge-socket-connector';
 import { CursorBridge } from './cursor/cursor-bridge';
 import { CursorDiskSession } from './cursor/cursor-disk-session';
 import { CursorSession } from './cursor/cursor-session';
-import { createStateDbItemReader } from './cursor/state-db-item-reader';
+import { StateDbItemReader } from './cursor/state-db-item-reader';
 import { Dashboard, type Msg } from './dashboard';
 import { extensionCommands } from './extension-commands';
 import { ExtensionStatusBar } from './extension-status-bar';
@@ -31,6 +31,8 @@ import { OpenAiKeyFix } from './openai-key-fix';
 import { RuntimeStateStore } from './runtime-state';
 import { config } from './runtime-state/config';
 import { TunnelManager } from './tunnel-manager';
+
+import type { BridgeSocket } from './cursor/bridge-socket';
 
 export class ExtensionController {
 	private outputChannel!: vscode.OutputChannel;
@@ -248,7 +250,7 @@ export class ExtensionController {
 	private createCursorDiskSession(): CursorDiskSession | null {
 		const storageUri = this.context.globalStorageUri as vscode.Uri | undefined;
 		if (!storageUri) return null;
-		const readItem = createStateDbItemReader();
+		const readItem = StateDbItemReader.create();
 		if (!readItem) {
 			this.log('[cursor] node:sqlite unavailable; Cursor session can only come from vscode.cursor');
 
@@ -721,10 +723,10 @@ export class ExtensionController {
 		}
 		if (wanted === null || this.adoptedBridge || this.adoptingBridge) return;
 
-		const socketPath = path.join(config.baseDir, cursorBridgeSocketName(wanted));
+		const socketPath = path.join(config.baseDir, CursorBridgeProtocol.getSocketName(wanted));
 		this.adoptingBridge = true;
 		try {
-			const socket = await BridgeSocket.connect(socketPath);
+			const socket = await BridgeSocketConnector.connect(socketPath);
 			this.adoptedBridge = { port: wanted, socket };
 			this.cursorBridge.attach(socket);
 			this.log(`[cursor] serving the bridge to the API on port ${wanted} over ${socketPath}`);

@@ -3,8 +3,9 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 
 import { CursorBridge } from '../../src/cursor/cursor-bridge';
-import { CursorDiskSession, cursorChecksum, jwtExpiryMs } from '../../src/cursor/cursor-disk-session';
+import { CursorDiskSession } from '../../src/cursor/cursor-disk-session';
 import { CursorSession } from '../../src/cursor/cursor-session';
+import { CursorSessionCodec } from '../../src/cursor/cursor-session-codec';
 
 /** Cursor 3.29.9 `Gpe` checksum, transcribed verbatim from extensionHostProcess.js. */
 function referenceChecksum(machineId: string, macMachineId: string | undefined, nowMs: number): string {
@@ -43,20 +44,20 @@ function disk(items: Record<string, string>, storage = STORAGE) {
 	return { session, readItem };
 }
 
-describe('cursorChecksum', () => {
+describe('CursorSessionCodec.getChecksum', () => {
 	it('matches Cursor byte for byte, including the shift-count wraparound', () => {
 		for (const now of [0, NOW, 1_700_000_000_000, 2 ** 45]) {
-			expect(cursorChecksum('mid', 'mac', now)).toBe(referenceChecksum('mid', 'mac', now));
-			expect(cursorChecksum('mid', undefined, now)).toBe(referenceChecksum('mid', undefined, now));
+			expect(CursorSessionCodec.getChecksum('mid', 'mac', now)).toBe(referenceChecksum('mid', 'mac', now));
+			expect(CursorSessionCodec.getChecksum('mid', undefined, now)).toBe(referenceChecksum('mid', undefined, now));
 		}
 	});
 });
 
-describe('jwtExpiryMs', () => {
+describe('CursorSessionCodec.getTokenExpiryMs', () => {
 	it('reads exp and tolerates garbage', () => {
-		expect(jwtExpiryMs(jwt(100))).toBe(100_000);
-		expect(jwtExpiryMs('nope')).toBeNull();
-		expect(jwtExpiryMs('a.!!!.c')).toBeNull();
+		expect(CursorSessionCodec.getTokenExpiryMs(jwt(100))).toBe(100_000);
+		expect(CursorSessionCodec.getTokenExpiryMs('nope')).toBeNull();
+		expect(CursorSessionCodec.getTokenExpiryMs('a.!!!.c')).toBeNull();
 	});
 });
 

@@ -6,9 +6,9 @@ import { config } from '../config';
 import { OAuthAccounts, type OAuthAccountRow } from '../database/oauth-accounts';
 import { RequestBuilder } from '../proxy/request-builder';
 
-import { shouldLiftCooldown } from './upgrade-detector';
+import { UpgradeDetector } from './upgrade-detector';
 import { UsageFetchError } from './usage-fetch-error';
-import { parseClaudeProfilePlan, UsageParser, type UsageEndpointResult } from './usage-parsers';
+import { UsageParser, type UsageEndpointResult } from './usage-parsers';
 import { AccountUsageStore } from './usage-store';
 
 import type { OAuthCredentials } from '../auth/base-provider';
@@ -75,12 +75,8 @@ export class UsageFetcher {
 	 * limit is noticed without waiting for the dashboard poll. The per-account throttle still applies.
 	 */
 	static refreshAfterCooldown(provider: SubscriptionProvider, accountId: string): void {
-		if (!this.cooldownRefreshEnabled) return;
 		setImmediate(() => void this.refresh(provider, accountId).catch(() => undefined));
 	}
-
-	/** Disabled in tests that count upstream fetches. */
-	static cooldownRefreshEnabled = process.env.VITEST === undefined;
 
 	/** Test helper. */
 	static reset(): void {
@@ -135,6 +131,7 @@ export class UsageFetcher {
 		}
 
 		let used = token;
+		let before = OAuthAccounts.get(accountId, provider);
 		let result = await this.request(provider, token);
 
 		if (!result.ok && result.status === 401) {
@@ -145,6 +142,7 @@ export class UsageFetcher {
 			}
 
 			used = refreshed;
+			before = OAuthAccounts.get(accountId, provider);
 			result = await this.request(provider, refreshed);
 		}
 
@@ -160,6 +158,13 @@ export class UsageFetcher {
 		}
 
 		AccountUsageStore.recordEndpoint(accountId, result);
+
+		// The account changed while the request was in flight, e.g. it hit a limit: this usage may
+		// predate the new cooldown. The plan stays unsaved too, so the next fetch still sees an upgrade.
+		if (row.updatedAt !== before?.updatedAt || row.cooldownUntil !== before.cooldownUntil) {
+			return;
+		}
+
 		this.liftCooldownIfUpgraded(row, result.windows, result.planType, used.credentialVersion);
 	}
 
@@ -175,7 +180,7 @@ export class UsageFetcher {
 		credentialVersion: number | undefined
 	): void {
 		const now = Date.now();
-		const reason = shouldLiftCooldown({
+		const reason = UpgradeDetector.getLiftReason({
 			previousPlan: row.planType,
 			newPlan: planType,
 			windows,
@@ -332,7 +337,7 @@ export class UsageFetcher {
 
 			const body: unknown = await response.json().catch(() => undefined);
 
-			return parseClaudeProfilePlan(body);
+			return UsageParser.getClaudeProfilePlan(body);
 		} catch {
 			return null;
 		}

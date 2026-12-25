@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 
-import { CursorRequestError, openaiToCursor } from 'src/adapter/openai-to-cursor';
+import { CursorRequestError } from 'src/adapter/cursor-request-error';
+import { OpenaiToCursor, type OpenAiToCursorResult } from 'src/adapter/openai-to-cursor';
 import { CompletionRequestTelemetry } from 'src/metrics';
 import { CompletionErrorMapper } from 'src/orchestration/openai/error-mapper';
 import { CompletionStreamingGateway } from 'src/orchestration/openai/streaming-gateway';
@@ -20,79 +21,79 @@ import type {
 import type { FastifyReply } from 'fastify';
 import type { OpenAIChatRequest } from 'src/types/openai';
 
-/**
- * Ungate-owned identity derived from the telemetry session heuristic, not a native Cursor chat id.
- * UUIDv8 reserves space for application-defined hashes; the domain keeps this separate from other ids.
- */
-function conversationId(sessionKey: RequestTelemetry['sessionKey']): string {
-	if (!sessionKey) return randomUUID();
-	const bytes = createHash('sha256').update('ungate:cursor-inference:conversation:v1\0').update(sessionKey).digest();
-	bytes[6] = (bytes[6] & 0x0f) | 0x80;
-	bytes[8] = (bytes[8] & 0x3f) | 0x80;
-	const hex = bytes.subarray(0, 16).toString('hex');
+export class CursorChatHandler {
+	/**
+	 * Ungate-owned identity derived from the telemetry session heuristic, not a native Cursor chat id.
+	 * UUIDv8 reserves space for application-defined hashes; the domain keeps this separate from other ids.
+	 */
+	private static getConversationId(sessionKey: RequestTelemetry['sessionKey']): string {
+		if (!sessionKey) return randomUUID();
+		const bytes = createHash('sha256').update('ungate:cursor-inference:conversation:v1\0').update(sessionKey).digest();
+		bytes[6] = (bytes[6] & 0x0f) | 0x80;
+		bytes[8] = (bytes[8] & 0x3f) | 0x80;
+		const hex = bytes.subarray(0, 16).toString('hex');
 
-	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+		return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+	}
 
-/** Replays already-read events, then continues with the rest of the invocation. */
-async function* prepend(
-	head: CursorBridgeEventBody[],
-	rest: AsyncIterator<CursorBridgeEventBody>
-): AsyncGenerator<CursorBridgeEventBody> {
-	try {
-		yield* head;
-		for (;;) {
-			const next = await rest.next();
-			if (next.done) return;
-			yield next.value;
+	/** Replays already-read events, then continues with the rest of the invocation. */
+	private static async *prepend(
+		head: CursorBridgeEventBody[],
+		rest: AsyncIterator<CursorBridgeEventBody>
+	): AsyncGenerator<CursorBridgeEventBody> {
+		try {
+			yield* head;
+			for (;;) {
+				const next = await rest.next();
+				if (next.done) return;
+				yield next.value;
+			}
+		} finally {
+			await rest.return?.(undefined);
 		}
-	} finally {
-		await rest.return?.(undefined);
 	}
-}
 
-function parseArgs(raw: string): Record<string, unknown> {
-	try {
-		const parsed: unknown = raw.trim() ? JSON.parse(raw) : {};
+	private static parseArguments(raw: string): Record<string, unknown> {
+		try {
+			const parsed: unknown = raw.trim() ? JSON.parse(raw) : {};
 
-		return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-	} catch {
-		return {};
+			return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+		} catch {
+			return {};
+		}
 	}
-}
 
-/**
- * The original request plus the model's invalid tool-call turn, answered with one error result
- * per call, so the model re-issues the whole batch with complete arguments.
- */
-export function buildRepairRequest(request: CursorInferenceRequest, round: RepairRound): CursorInferenceRequest {
-	const invalidById = new Map(round.invalid.map((call) => [call.id, call]));
-	const assistant: CursorInferenceMessage = {
-		role: 'INFERENCE_MESSAGE_ROLE_ASSISTANT',
-		toolCalls: round.calls.map((call) => ({ toolCallId: call.id, toolName: call.name, args: parseArgs(call.args) }))
-	};
-	if (round.text) assistant.text = round.text;
+	/**
+	 * The original request plus the model's invalid tool-call turn, answered with one error result
+	 * per call, so the model re-issues the whole batch with complete arguments.
+	 */
+	static buildRepairRequest(request: CursorInferenceRequest, round: RepairRound): CursorInferenceRequest {
+		const invalidById = new Map(round.invalid.map((call) => [call.id, call]));
+		const assistant: CursorInferenceMessage = {
+			role: 'INFERENCE_MESSAGE_ROLE_ASSISTANT',
+			toolCalls: round.calls.map((call) => ({ toolCallId: call.id, toolName: call.name, args: this.parseArguments(call.args) }))
+		};
+		if (round.text) assistant.text = round.text;
 
-	const parts: CursorInferenceToolResultPart[] = round.calls.map((call) => {
-		const invalid = invalidById.get(call.id);
+		const parts: CursorInferenceToolResultPart[] = round.calls.map((call) => {
+			const invalid = invalidById.get(call.id);
+
+			return {
+				toolCallId: call.id,
+				toolName: call.name,
+				isError: true,
+				result: invalid
+					? `Invalid arguments: ${invalid.problems.slice(0, 5).join('; ')}. The call was not executed. Re-issue this call with a complete JSON arguments object that satisfies the tool's schema.`
+					: 'Not executed because other calls in this batch had invalid arguments. Re-issue it together with the corrected calls.'
+			};
+		});
 
 		return {
-			toolCallId: call.id,
-			toolName: call.name,
-			isError: true,
-			result: invalid
-				? `Invalid arguments: ${invalid.problems.slice(0, 5).join('; ')}. The call was not executed. Re-issue this call with a complete JSON arguments object that satisfies the tool's schema.`
-				: 'Not executed because other calls in this batch had invalid arguments. Re-issue it together with the corrected calls.'
+			...request,
+			messages: [...request.messages, assistant, { role: 'INFERENCE_MESSAGE_ROLE_TOOL', toolContent: { parts } }]
 		};
-	});
+	}
 
-	return {
-		...request,
-		messages: [...request.messages, assistant, { role: 'INFERENCE_MESSAGE_ROLE_TOOL', toolContent: { parts } }]
-	};
-}
-
-export class CursorChatHandler {
 	static async handle(
 		openaiBody: OpenAIChatRequest,
 		resolvedModel: ModelMappingConfig,
@@ -121,10 +122,13 @@ export class CursorChatHandler {
 			return reply.code(status).send(body);
 		};
 
-		let built: ReturnType<typeof openaiToCursor>;
+		let built: OpenAiToCursorResult;
 
 		try {
-			built = openaiToCursor(openaiBody, { upstreamModel: resolvedModel.upstreamModel, toolMode: resolvedModel.toolMode });
+			built = OpenaiToCursor.convert(openaiBody, {
+				upstreamModel: resolvedModel.upstreamModel,
+				toolMode: resolvedModel.toolMode
+			});
 		} catch (error) {
 			if (error instanceof CursorRequestError) {
 				return fail(400, { error: { message: error.message, type: 'invalid_request_error' } }, error.message);
@@ -133,7 +137,7 @@ export class CursorChatHandler {
 			throw error;
 		}
 
-		built.request.conversationId = conversationId(requestTelemetry.sessionKey);
+		built.request.conversationId = this.getConversationId(requestTelemetry.sessionKey);
 
 		const signal = CompletionStreamingGateway.clientAbortSignal(reply);
 		const iterator = client.invoke(built.request, signal)[Symbol.asyncIterator]();
@@ -176,7 +180,7 @@ export class CursorChatHandler {
 
 		const embedded = built.capability === 'embedded' && built.request.tools.length > 0;
 		const options: CursorStreamOptions = {
-			events: prepend(head, iterator),
+			events: this.prepend(head, iterator),
 			streamId: randomUUID().replace(/-/g, '').slice(0, 24),
 			modelName,
 			upstreamModel: resolvedModel.upstreamModel,
@@ -184,8 +188,7 @@ export class CursorChatHandler {
 			startTime,
 			telemetry: requestTelemetry,
 			signal,
-			holdToolCalls: embedded,
-			repair: embedded ? (round) => client.invoke(buildRepairRequest(built.request, round), signal) : undefined
+			repair: embedded ? (round) => client.invoke(this.buildRepairRequest(built.request, round), signal) : undefined
 		};
 
 		if (stream) {

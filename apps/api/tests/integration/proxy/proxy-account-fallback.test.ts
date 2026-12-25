@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
 import { OAuthAccounts, type OAuthAccountRow } from 'src/database/oauth-accounts';
 import { proxyRequest } from 'src/proxy/anthropic-client';
 import { OpenAiClient } from 'src/proxy/openai-client';
+import { UsageFetcher } from 'src/usage/usage-fetcher';
 import { AccountUsageStore } from 'src/usage/usage-store';
 
 import type { SubscriptionProvider } from '@ungate/shared';
@@ -78,6 +79,12 @@ const codexSse = (text: string) =>
 const claudeBody = { model: 'claude-sonnet', messages: [{ role: 'user', content: 'hi' }], max_tokens: 10 } as never;
 const openAiBody = { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], stream: false } as never;
 
+let refreshAfterCooldown: MockInstance<typeof UsageFetcher.refreshAfterCooldown>;
+
+beforeEach(() => {
+	refreshAfterCooldown = vi.spyOn(UsageFetcher, 'refreshAfterCooldown').mockImplementation(() => undefined);
+});
+
 afterEach(() => {
 	AccountUsageStore.clear();
 	vi.unstubAllGlobals();
@@ -115,6 +122,7 @@ describe('Claude account fallback (proxyRequest)', () => {
 		expect(cooled.cooldownUntil).toBe(reset * 1000);
 		expect(cooled.cooldownEstimated).toBe(false);
 		expect(cooled.cooldownReason).toBe('anthropic_usage_limit');
+		expect(refreshAfterCooldown).toHaveBeenCalledExactlyOnceWith('claude', a.id);
 	});
 
 	it('records usage headers for the limited account and for the one that served the request', async () => {

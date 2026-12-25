@@ -3,27 +3,15 @@ import * as zlib from 'node:zlib';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import {
-	assertCursorOrigin,
-	CONNECT_FLAG_COMPRESSED,
-	ConnectFrameDecoder,
-	ConnectProtocolError,
-	encodeEnvelope,
-	isTransientDnsError,
-	openBidiStream
-} from '../../src/cursor/connect-transport';
+import { CONNECT_FLAG_COMPRESSED, ConnectFrameDecoder } from '../../src/cursor/connect-frame-decoder';
+import { ConnectProtocolError } from '../../src/cursor/connect-protocol-error';
+import { ConnectTransport } from '../../src/cursor/connect-transport';
 import { CursorBridge, type BridgeChild } from '../../src/cursor/cursor-bridge';
 import { CursorSession } from '../../src/cursor/cursor-session';
-import { PacerAbortError, PacerTimeoutError, RequestPacer } from '../../src/cursor/request-pacer';
-import {
-	buildRunRequest,
-	buildStreamRequest,
-	classifyInvocationError,
-	describeToolCallShape,
-	mapStreamResponse,
-	redactMessage,
-	runInference
-} from '../../src/cursor/run-inference';
+import { PacerAbortError } from '../../src/cursor/pacer-abort-error';
+import { PacerTimeoutError } from '../../src/cursor/pacer-timeout-error';
+import { RequestPacer } from '../../src/cursor/request-pacer';
+import { CursorInference } from '../../src/cursor/run-inference';
 
 import type { CursorBridgeEventBody } from '@ungate/shared';
 
@@ -79,7 +67,7 @@ describe('Cursor inference billing policy', () => {
 			const connect = vi.fn(() => {
 				throw new Error('must not connect or write');
 			});
-			const events = await collect(runInference({ request: { ...request, modelId }, credentials, refresh, connect }));
+			const events = await collect(CursorInference.run({ request: { ...request, modelId }, credentials, refresh, connect }));
 			expect(events).toEqual([
 				{
 					kind: 'end',
@@ -163,7 +151,7 @@ describe('Cursor session discovery remains available', () => {
 describe('Connect framing (transport only)', () => {
 	it('decodes split frames and compressed envelopes', () => {
 		const decoder = new ConnectFrameDecoder();
-		const bytes = encodeEnvelope({ a: 1 });
+		const bytes = ConnectTransport.encodeEnvelope({ a: 1 });
 		const frames = [];
 		for (let i = 0; i < bytes.length; i += 3) frames.push(...decoder.push(bytes.subarray(i, i + 3)));
 		expect(frames.map((frame) => frame.message)).toEqual([{ a: 1 }]);
@@ -177,7 +165,7 @@ describe('Connect framing (transport only)', () => {
 		expect(() => new ConnectFrameDecoder().push(Buffer.concat([Buffer.from([0, 0, 0, 0, 3]), Buffer.from('{x}')]))).toThrow(
 			ConnectProtocolError
 		);
-		expect(assertCursorOrigin('https://agentn.api5.cursor.sh/x')).toBe('https://agentn.api5.cursor.sh');
+		expect(ConnectTransport.assertCursorOrigin('https://agentn.api5.cursor.sh/x')).toBe('https://agentn.api5.cursor.sh');
 		for (const url of [
 			'http://api2.cursor.sh',
 			'https://cursor.sh.evil.com',
@@ -185,13 +173,15 @@ describe('Connect framing (transport only)', () => {
 			'https://u:p@api2.cursor.sh',
 			'nope'
 		])
-			expect(() => assertCursorOrigin(url)).toThrow();
-		expect(() => openBidiStream({ url: 'https://example.com', path: '/', headers: {}, deadlineMs: 1000 })).toThrow();
+			expect(() => ConnectTransport.assertCursorOrigin(url)).toThrow();
+		expect(() =>
+			ConnectTransport.openBidiStream({ url: 'https://example.com', path: '/', headers: {}, deadlineMs: 1000 })
+		).toThrow();
 	});
 	it('recognizes DNS errors', () => {
-		expect(isTransientDnsError({ code: 'ENOTFOUND' })).toBe(true);
-		expect(isTransientDnsError(new Error('getaddrinfo EAI_AGAIN host'))).toBe(true);
-		expect(isTransientDnsError({ code: 'ECONNRESET' })).toBe(false);
+		expect(ConnectTransport.isTransientDnsError({ code: 'ENOTFOUND' })).toBe(true);
+		expect(ConnectTransport.isTransientDnsError(new Error('getaddrinfo EAI_AGAIN host'))).toBe(true);
+		expect(ConnectTransport.isTransientDnsError({ code: 'ECONNRESET' })).toBe(false);
 	});
 });
 
@@ -233,21 +223,21 @@ describe('offline native inference routing and request shape', () => {
 
 	it('omits unsupported built-in claims and invented previous linkage for unknown models', () => {
 		const input = { ...request, modelId: 'unknown-model' };
-		const result = buildRunRequest(input, 'fallback-id');
+		const result = CursorInference.buildRunRequest(input, 'fallback-id');
 		expect(result).toMatchObject({ runRequest: { conversationId: 'fallback-id', requestedModel: { modelId: 'unknown-model' } } });
 		expect(result.runRequest).not.toHaveProperty('previousRequestId');
 		expect(result.runRequest).not.toHaveProperty('requestedModel.builtInModel');
-		expect(buildRunRequest(input, 'fallback-id')).toEqual(result);
+		expect(CursorInference.buildRunRequest(input, 'fallback-id')).toEqual(result);
 	});
 
 	// 3.29.9 dist/900.js: runRequest forwards previousRequestId:e.previousRequestId.
 	it.each([true, false])('preserves supplied model metadata (%s) and genuine linkage only on runRequest', (builtInModel) => {
 		const input = { ...request, builtInModel, conversationId: 'conversation', previousRequestId: 'previous' };
-		expect(buildRunRequest(input, 'unused')).toMatchObject({
+		expect(CursorInference.buildRunRequest(input, 'unused')).toMatchObject({
 			runRequest: { conversationId: 'conversation', previousRequestId: 'previous', requestedModel: { builtInModel } }
 		});
-		expect(buildStreamRequest(input)).toEqual({ messages: input.messages, tools: input.tools });
-		expect(buildStreamRequest({ ...input, modelConfig: { temperature: 0.5 } })).toEqual({
+		expect(CursorInference.buildStreamRequest(input)).toEqual({ messages: input.messages, tools: input.tools });
+		expect(CursorInference.buildStreamRequest({ ...input, modelConfig: { temperature: 0.5 } })).toEqual({
 			messages: input.messages,
 			tools: input.tools,
 			modelConfig: { temperature: 0.5 }
@@ -258,13 +248,17 @@ describe('offline native inference routing and request shape', () => {
 describe('pure response helpers', () => {
 	it('preserves alternate tool argument shapes and redacts credentials', () => {
 		for (const part of [{ args: '{"path":"a"}' }, { args: { path: 'a' } }, { arguments: { path: 'a' } }]) {
-			expect(mapStreamResponse({ toolCallPart: { toolName: 'Read', ...part } }, { sawExtendedUsage: false })).toMatchObject({
+			expect(
+				CursorInference.mapStreamResponse({ toolCallPart: { toolName: 'Read', ...part } }, { sawExtendedUsage: false })
+			).toMatchObject({
 				args: '{"path":"a"}'
 			});
 		}
-		expect(describeToolCallShape({ args: 'secret' })).toBe('args:string(6)');
-		expect(classifyInvocationError({ code: 8, message: 'provider returned 422 for tool parameters' }).kind).toBe('tool_schema');
-		expect(redactMessage(`Bearer ${TOKEN}`)).not.toContain(TOKEN);
+		expect(CursorInference.describeToolCallShape({ args: 'secret' })).toBe('args:string(6)');
+		expect(CursorInference.classifyInvocationError({ code: 8, message: 'provider returned 422 for tool parameters' }).kind).toBe(
+			'tool_schema'
+		);
+		expect(CursorInference.redactMessage(`Bearer ${TOKEN}`)).not.toContain(TOKEN);
 	});
 });
 

@@ -3,7 +3,7 @@ import { sql } from 'drizzle-orm';
 import { logger } from 'src/utils/logger';
 
 import { UsageInsightsQuery } from './insights';
-import { unknownCostCondition } from './request-cost';
+import { RequestCost } from './request-cost';
 import { requests } from './schema';
 
 import { getDb, getSqlite } from './index';
@@ -51,7 +51,7 @@ export class Analytics {
 		const db = getDb();
 
 		return db
-			.select({ row: requests, unknownCost: sql<number>`${sql.raw(unknownCostCondition())}` })
+			.select({ row: requests, unknownCost: sql<number>`${sql.raw(RequestCost.unknownCondition())}` })
 			.from(requests)
 			.orderBy(sql`${requests.timestamp} DESC`)
 			.limit(limit)

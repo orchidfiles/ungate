@@ -509,6 +509,73 @@ describe('cooldown lift on upgrade', () => {
 		}
 	});
 
+	it('keeps a cooldown that started while the usage request was in flight', async () => {
+		const a = add('openai', 'a');
+		OAuthAccounts.setPlanType(a.id, 'plus');
+		const until = Date.now() + 5 * HOUR;
+		vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+			OAuthAccounts.markCooldown(a.id, until, 'codex_usage_limit_reached', false);
+
+			return Promise.resolve(json(codexBody('pro', 20)));
+		});
+
+		await UsageFetcher.refresh('openai', a.id, true);
+		expect(OAuthAccounts.get(a.id)).toMatchObject({ cooldownUntil: until, planType: 'plus' });
+
+		vi.spyOn(globalThis, 'fetch').mockResolvedValue(json(codexBody('pro', 20)));
+		await UsageFetcher.refresh('openai', a.id, true);
+		expect(OAuthAccounts.get(a.id)).toMatchObject({ cooldownUntil: null, planType: 'pro' });
+	});
+
+	it('keeps a longer cooldown when a shorter limit is hit while the usage request is in flight', async () => {
+		const a = add('openai', 'a');
+		const start = Date.now();
+		const until = start + 5 * HOUR;
+		OAuthAccounts.markCooldown(a.id, until, 'codex_usage_limit_reached', false);
+		vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+			vi.spyOn(Date, 'now').mockReturnValue(start + 1_000);
+			OAuthAccounts.markCooldown(a.id, start + HOUR, 'codex_usage_limit_reached', false);
+
+			return Promise.resolve(json(codexBody('plus', 20)));
+		});
+
+		await UsageFetcher.refresh('openai', a.id, true);
+
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBe(until);
+	});
+
+	it('lifts a cooldown when the usage request succeeds only after a token refresh', async () => {
+		const a = add('openai', 'a');
+		const start = Date.now();
+		OAuthAccounts.markCooldown(a.id, start + 5 * HOUR, 'codex_usage_limit_reached', false);
+		vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+			if (urlOf(input) === config.openai.oauth.tokenUrl) {
+				vi.spyOn(Date, 'now').mockReturnValue(start + 1_000);
+
+				return Promise.resolve(json({ access_token: 'token-a2', refresh_token: 'refresh-a2', expires_in: 3600 }));
+			}
+			if (headerOf(init, 'authorization') === 'Bearer token-a') return Promise.resolve(json({ error: 'expired' }, 401));
+
+			return Promise.resolve(json(codexBody('plus', 20)));
+		});
+
+		await UsageFetcher.refresh('openai', a.id, true);
+
+		expect(OAuthAccounts.get(a.id)).toMatchObject({ cooldownUntil: null, credentialVersion: a.credentialVersion + 1 });
+	});
+
+	it('fetches usage once after an account enters cooldown and lifts it when the limit is gone', async () => {
+		const a = add('openai', 'a');
+		OAuthAccounts.markCooldown(a.id, Date.now() + 5 * HOUR, 'codex_usage_limit_reached', false);
+		const upstream = vi.spyOn(globalThis, 'fetch').mockImplementation(() => Promise.resolve(json(codexBody('plus', 20))));
+
+		UsageFetcher.refreshAfterCooldown('openai', a.id);
+		UsageFetcher.refreshAfterCooldown('openai', a.id);
+
+		await vi.waitFor(() => expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull());
+		expect(upstream).toHaveBeenCalledTimes(1);
+	});
+
 	it('does not clear the cooldown for a stale credential version', () => {
 		const a = add('claude', 'a');
 		OAuthAccounts.markCooldown(a.id, Date.now() + HOUR, 'anthropic_usage_limit', false);

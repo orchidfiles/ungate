@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { assertCursorOrigin } from './connect-transport';
+import { ConnectTransport } from './connect-transport';
 
 import type { CursorDiskSession } from './cursor-disk-session';
 
@@ -25,29 +25,6 @@ interface CursorApi {
 	getPrivacyMode?: () => unknown;
 }
 
-function asApi(candidate: unknown): CursorApi | null {
-	if (typeof candidate !== 'object' || candidate === null) return null;
-
-	return candidate as CursorApi;
-}
-
-function readString(record: unknown, key: string): string | null {
-	if (typeof record !== 'object' || record === null) return null;
-	const value = (record as Record<string, unknown>)[key];
-
-	return typeof value === 'string' && value.length > 0 ? value : null;
-}
-
-function safeOrigin(raw: string | null, fallback: string): string {
-	if (!raw) return fallback;
-
-	try {
-		return assertCursorOrigin(raw);
-	} catch {
-		return fallback;
-	}
-}
-
 /**
  * Reads the signed-in Cursor session, fresh for every request so token rotation is picked up.
  * Prefers the internal `vscode.cursor` API; Cursor ≥ 3.29 makes every call on it throw for
@@ -64,7 +41,7 @@ export class CursorSession {
 		candidate: unknown,
 		private readonly disk: CursorDiskSession | null = null
 	) {
-		this.api = asApi(candidate);
+		this.api = typeof candidate === 'object' ? (candidate as CursorApi | null) : null;
 	}
 
 	hasApi(): boolean {
@@ -197,10 +174,10 @@ export class CursorSession {
 		inferenceUrl: string;
 	} {
 		const creds = source.creds ?? null;
-		const backendUrl = safeOrigin(source.backendUrl ?? readString(creds, 'backendUrl'), DEFAULT_BACKEND_URL);
+		const backendUrl = this.getSafeOrigin(source.backendUrl ?? this.readString(creds, 'backendUrl'), DEFAULT_BACKEND_URL);
 		const record = typeof creds === 'object' && creds !== null ? (creds as Record<string, unknown>) : {};
-		const privacyUrl = readString(record.agentBackendUrlPrivacy, 'default');
-		const nonPrivacyUrl = readString(record.agentBackendUrlNonPrivacy, 'default');
+		const privacyUrl = this.readString(record.agentBackendUrlPrivacy, 'default');
+		const nonPrivacyUrl = this.readString(record.agentBackendUrlNonPrivacy, 'default');
 		const agentRaw = source.privacyMode ? (privacyUrl ?? nonPrivacyUrl) : nonPrivacyUrl;
 
 		// Cursor 3.29.9 cursor-agent-host/dist/main.js assigns RunInference to
@@ -210,6 +187,23 @@ export class CursorSession {
 		// We cannot prove the server/client HTTP/2 or fallback state here, so a
 		// localLoopInferenceUrl alone is NOT eligibility. Keep the trusted backend,
 		// including in privacy mode; never borrow the non-privacy agent endpoint.
-		return { backendUrl, agentUrl: safeOrigin(agentRaw, DEFAULT_AGENT_URL), inferenceUrl: backendUrl };
+		return { backendUrl, agentUrl: this.getSafeOrigin(agentRaw, DEFAULT_AGENT_URL), inferenceUrl: backendUrl };
+	}
+
+	private readString(record: unknown, key: string): string | null {
+		if (typeof record !== 'object' || record === null) return null;
+		const value = (record as Record<string, unknown>)[key];
+
+		return typeof value === 'string' && value.length > 0 ? value : null;
+	}
+
+	private getSafeOrigin(raw: string | null, fallback: string): string {
+		if (!raw) return fallback;
+
+		try {
+			return ConnectTransport.assertCursorOrigin(raw);
+		} catch {
+			return fallback;
+		}
 	}
 }

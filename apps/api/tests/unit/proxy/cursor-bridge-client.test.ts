@@ -53,10 +53,10 @@ describe('CursorBridgeClient', () => {
 		transport.connected = false;
 		const client = new CursorBridgeClient(transport);
 
-		expect(await client.status()).toMatchObject({ available: false, reason: 'no_bridge' });
-		expect(await collect(client.invoke(REQUEST))).toEqual([
-			{ kind: 'end', error: expect.objectContaining({ kind: 'unavailable' }) }
-		]);
+		const status = await client.status();
+		const events = await collect(client.invoke(REQUEST));
+		expect(status).toMatchObject({ available: false, reason: 'no_bridge' });
+		expect(events).toEqual([{ kind: 'end', error: expect.objectContaining({ kind: 'unavailable' }) }]);
 		expect(transport.sent).toEqual([]);
 	});
 
@@ -148,7 +148,8 @@ describe('SocketBridgeTransport', () => {
 
 	it('serves the bridge to a connected extension over an owner-only socket', async () => {
 		const path = await listening();
-		expect((await stat(path)).mode & 0o777).toBe(0o600);
+		const { mode } = await stat(path);
+		expect(mode & 0o777).toBe(0o600);
 
 		const client = new CursorBridgeClient(transport);
 		expect(client.isAvailable()).toBe(false);
@@ -156,8 +157,10 @@ describe('SocketBridgeTransport', () => {
 		const socket = await extension(path);
 		await until(() => client.isAvailable());
 
-		expect(await client.status()).toMatchObject({ connected: true, membershipType: 'pro' });
-		expect(await collect(client.invoke(REQUEST))).toEqual([
+		const status = await client.status();
+		const events = await collect(client.invoke(REQUEST));
+		expect(status).toMatchObject({ connected: true, membershipType: 'pro' });
+		expect(events).toEqual([
 			{ kind: 'text', text: 'hi' },
 			{ kind: 'end', error: null }
 		]);
@@ -177,7 +180,8 @@ describe('SocketBridgeTransport', () => {
 		await closed;
 
 		expect(client.isAvailable()).toBe(true);
-		expect(await client.status()).toMatchObject({ connected: true });
+		const status = await client.status();
+		expect(status).toMatchObject({ connected: true });
 	});
 
 	it('ends the calls the previous connection was serving when a new one takes over', async () => {
@@ -211,6 +215,24 @@ describe('SocketBridgeTransport', () => {
 		const client = new CursorBridgeClient(transport);
 		await extension(path);
 		await until(() => client.isAvailable());
+		const status = await client.status();
+		expect(status).toMatchObject({ connected: true });
+	});
+
+	it('reports a socket it cannot open instead of throwing, so the API keeps starting', async () => {
+		dir = await mkdtemp(join(tmpdir(), 'ungate-bridge-'));
+		const file = join(dir, 'file');
+		await writeFile(file, '');
+		transport = new SocketBridgeTransport();
+
+		const blocked = await transport.tryListen(join(file, 'bridge.sock'));
+		expect(blocked).toBe(false);
+		expect(new CursorBridgeClient(transport).isAvailable()).toBe(false);
+
+		const path = join(dir, 'bridge.sock');
+		const listening = await transport.tryListen(path);
+		expect(listening).toBe(true);
+		expect(existsSync(path)).toBe(true);
 	});
 
 	it('removes its socket file on close, so a stopped API leaves nothing behind', async () => {

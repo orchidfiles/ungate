@@ -199,9 +199,9 @@ vi.mock('src/tunnel-manager', () => {
 
 const bridgeSocketConnectMock = vi.fn<(path: string) => Promise<unknown>>(() => Promise.reject(new Error('ENOENT')));
 
-vi.mock('src/cursor/bridge-socket', () => {
+vi.mock('src/cursor/bridge-socket-connector', () => {
 	return {
-		BridgeSocket: { connect: (path: string) => bridgeSocketConnectMock(path) }
+		BridgeSocketConnector: { connect: (path: string) => bridgeSocketConnectMock(path) }
 	};
 });
 

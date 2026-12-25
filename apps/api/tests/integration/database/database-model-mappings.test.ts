@@ -1,48 +1,26 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import BetterSqlite3 from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { getSqlite } from 'src/database';
 import { ModelMappings } from 'src/database/model-mappings';
 
 describe('database-model-mappings', () => {
-	describe('migration _0015 (Cursor Grok 4.7 seed)', () => {
-		const seed = readFileSync(join(__dirname, '../../../drizzle/_0015.sql'), 'utf8');
-		const grokRows = () =>
-			ModelMappings.list()
-				.filter((m) => m.provider === 'cursor')
-				.map((m) => [m.id, m.upstreamModel, m.reasoningBudget]);
+	it('seeds no Cursor models in a new database, because Cursor inference is blocked', () => {
+		const sqlite = new BetterSqlite3(':memory:');
 
-		it('seeds medium and high', () => {
-			getSqlite().exec(seed);
+		try {
+			migrate(drizzle(sqlite), { migrationsFolder: join(__dirname, '../../../drizzle') });
 
-			expect(grokRows()).toEqual([
-				['cursor-grok-4.7-medium', 'grok-4.7-medium', 'medium'],
-				['cursor-grok-4.7-high', 'grok-4.7-high', 'high']
-			]);
-		});
-
-		it('is idempotent and skips models the user already imported', () => {
-			ModelMappings.replace([
-				{
-					id: 'my-grok',
-					label: 'My Grok',
-					provider: 'cursor',
-					upstreamModel: 'grok-4.7-high',
-					sortOrder: 0,
-					reasoningBudget: null,
-					serviceTier: null
-				}
-			]);
-			getSqlite().exec(seed);
-			getSqlite().exec(seed);
-
-			expect(grokRows()).toEqual([
-				['my-grok', 'grok-4.7-high', null],
-				['cursor-grok-4.7-medium', 'grok-4.7-medium', 'medium']
-			]);
-		});
+			expect(sqlite.prepare("SELECT id FROM model_mappings WHERE provider = 'cursor'").all()).toEqual([]);
+			expect(sqlite.prepare('SELECT count(*) AS total FROM model_mappings').get()).not.toEqual({ total: 0 });
+		} finally {
+			sqlite.close();
+		}
 	});
 
 	describe('migration _0016 (cursor-* ids renamed to ungate-*)', () => {

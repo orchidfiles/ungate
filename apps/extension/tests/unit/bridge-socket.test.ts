@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { BridgeSocket } from '../../src/cursor/bridge-socket';
+import { BridgeSocketConnector } from '../../src/cursor/bridge-socket-connector';
 
 describe('BridgeSocket', () => {
 	let dir: string;
@@ -30,7 +30,7 @@ describe('BridgeSocket', () => {
 
 	it('exchanges one JSON message per line, whatever the chunking', async () => {
 		const { path, accepted } = await api();
-		const socket = await BridgeSocket.connect(path);
+		const socket = await BridgeSocketConnector.connect(path);
 		const peer = await accepted;
 
 		const received: unknown[] = [];
@@ -51,7 +51,7 @@ describe('BridgeSocket', () => {
 
 	it('reports a disconnect when the API goes away', async () => {
 		const { path, accepted } = await api();
-		const socket = await BridgeSocket.connect(path);
+		const socket = await BridgeSocketConnector.connect(path);
 		const gone = new Promise((resolve) => socket.on('disconnect', resolve));
 
 		const peer = await accepted;
@@ -65,6 +65,6 @@ describe('BridgeSocket', () => {
 	it('rejects when no API serves a bridge at the path', async () => {
 		dir = await mkdtemp(join(tmpdir(), 'ungate-bridge-socket-'));
 
-		await expect(BridgeSocket.connect(join(dir, 'missing.sock'))).rejects.toThrow(/ENOENT/);
+		await expect(BridgeSocketConnector.connect(join(dir, 'missing.sock'))).rejects.toThrow(/ENOENT/);
 	});
 });

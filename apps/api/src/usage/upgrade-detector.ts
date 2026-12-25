@@ -37,53 +37,68 @@ const PLAN_RANKS: Record<string, number> = {
 	claude_enterprise: 5
 };
 
-export function planRank(plan: string | null): number | null {
-	if (!plan) return null;
+export class UpgradeDetector {
+	/**
+	 * Decides whether a fresh usage fetch proves a cooling-down account usable again. Only ever lifts a
+	 * cooldown; never creates or extends one. Returns null when the account is not cooling down.
+	 */
+	static getLiftReason(input: UpgradeCheckInput): CooldownLiftReason | null {
+		if (input.cooldownUntil === null || input.cooldownUntil <= input.now) {
+			return null;
+		}
 
-	return PLAN_RANKS[plan.trim().toLowerCase()] ?? null;
-}
+		if (this.isPlanUpgraded(input.previousPlan, input.newPlan)) {
+			return 'plan_upgraded';
+		}
 
-/** Cooldowns caused by subscription usage limits (not throttling, not stream errors). */
-export function isUsageLimitCooldown(reason: string | null): boolean {
-	if (!reason) return false;
+		if (
+			this.isUsageLimitCooldown(input.cooldownReason) &&
+			input.windows.length > 0 &&
+			input.windows.every((window) => window.usedPercent < 100)
+		) {
+			return 'usage_available';
+		}
 
-	return (
-		reason.startsWith('anthropic_usage_limit') ||
-		reason === 'codex_usage_limit_reached' ||
-		reason === 'codex_rate_limit_window_exhausted'
-	);
-}
-
-/**
- * Decides whether a fresh usage fetch proves a cooling-down account usable again. Only ever lifts a
- * cooldown; never creates or extends one. Returns null when the account is not cooling down.
- */
-export function shouldLiftCooldown(input: UpgradeCheckInput): CooldownLiftReason | null {
-	if (input.cooldownUntil === null || input.cooldownUntil <= input.now) return null;
-
-	if (planUpgraded(input.previousPlan, input.newPlan)) return 'plan_upgraded';
-
-	if (
-		isUsageLimitCooldown(input.cooldownReason) &&
-		input.windows.length > 0 &&
-		input.windows.every((window) => window.usedPercent < 100)
-	) {
-		return 'usage_available';
+		return null;
 	}
 
-	return null;
-}
+	/** Cooldowns caused by subscription usage limits (not throttling, not stream errors). */
+	private static isUsageLimitCooldown(reason: string | null): boolean {
+		if (!reason) {
+			return false;
+		}
 
-function planUpgraded(previousPlan: string | null, newPlan: string | null): boolean {
-	if (!previousPlan || !newPlan) return false;
-	const previous = previousPlan.trim().toLowerCase();
-	const next = newPlan.trim().toLowerCase();
-	if (previous === next) return false;
-	const previousRank = planRank(previous);
-	const nextRank = planRank(next);
-	if (previousRank === null) return false;
-	// An unknown new tier differing from a known previous one is treated as a change.
-	if (nextRank === null) return true;
+		return (
+			reason.startsWith('anthropic_usage_limit') ||
+			reason === 'codex_usage_limit_reached' ||
+			reason === 'codex_rate_limit_window_exhausted'
+		);
+	}
 
-	return nextRank > previousRank;
+	private static isPlanUpgraded(previousPlan: string | null, newPlan: string | null): boolean {
+		if (!previousPlan || !newPlan) {
+			return false;
+		}
+
+		const previous = previousPlan.trim().toLowerCase();
+		const next = newPlan.trim().toLowerCase();
+
+		if (previous === next) {
+			return false;
+		}
+
+		const previousRank = PLAN_RANKS[previous] ?? null;
+		const nextRank = PLAN_RANKS[next] ?? null;
+
+		if (previousRank === null) {
+			return false;
+		}
+
+		// An unknown new tier differing from a known previous one is treated as a change.
+		if (nextRank === null) {
+			return true;
+		}
+
+		return nextRank > previousRank;
+	}
 }

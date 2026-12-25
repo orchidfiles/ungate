@@ -1,8 +1,7 @@
 import {
 	CURSOR_BRIDGE_CHANNEL,
 	CURSOR_BRIDGE_MAX_REQUEST_BYTES,
-	cursorInferenceBillingError,
-	isCursorBridgeMessage,
+	CursorBridgeProtocol,
 	type CursorBridgeError,
 	type CursorBridgeEventBody,
 	type CursorBridgeRequest,
@@ -10,9 +9,11 @@ import {
 	type CursorSessionStatus
 } from '@ungate/shared';
 
-import { CursorModelsError, fetchUsableModels } from './models';
-import { PacerTimeoutError, RequestPacer } from './request-pacer';
-import { redactMessage, runInference } from './run-inference';
+import { CursorModelsError } from './cursor-models-error';
+import { CursorModels } from './models';
+import { PacerTimeoutError } from './pacer-timeout-error';
+import { RequestPacer } from './request-pacer';
+import { CursorInference } from './run-inference';
 
 import type { Http2Connect } from './connect-transport';
 import type { CursorSession } from './cursor-session';
@@ -123,7 +124,7 @@ export class CursorBridge {
 
 	/** Exposed for tests; the IPC listener calls this for every message. */
 	handle(message: unknown): void {
-		if (!isCursorBridgeMessage(message)) return;
+		if (!CursorBridgeProtocol.isMessage(message)) return;
 		const request = message as CursorBridgeRequest;
 
 		switch (request.kind) {
@@ -187,7 +188,7 @@ export class CursorBridge {
 			const creds = session.credentials();
 			if (!creds) throw new CursorModelsError('auth', 'Sign in to Cursor to list models');
 
-			return fetchUsableModels(creds, { connect: this.options.connect });
+			return CursorModels.fetchUsable(creds, { connect: this.options.connect });
 		};
 
 		try {
@@ -202,14 +203,14 @@ export class CursorBridge {
 			this.emit(id, { kind: 'models', models, error: null });
 		} catch (error) {
 			const kind = error instanceof CursorModelsError && error.kind === 'auth' ? 'auth' : 'upstream';
-			const message = redactMessage(error instanceof Error ? error.message : 'Failed to list Cursor models');
+			const message = CursorInference.redactMessage(error instanceof Error ? error.message : 'Failed to list Cursor models');
 			this.emit(id, { kind: 'models', models: [], error: { kind, message } });
 		}
 	}
 
 	private async invoke(id: string, request: CursorInferenceRequest): Promise<void> {
 		// Billing policy precedes auth recovery, request validation, pacing and transport.
-		const billingBlocked = cursorInferenceBillingError();
+		const billingBlocked = CursorBridgeProtocol.getBillingError();
 		if (billingBlocked) {
 			this.emit(id, { kind: 'end', error: billingBlocked });
 
@@ -230,7 +231,7 @@ export class CursorBridge {
 		try {
 			await this.invokePaced(id, request, controller.signal);
 		} catch (error) {
-			const message = redactMessage(error instanceof Error ? error.message : 'Cursor inference failed');
+			const message = CursorInference.redactMessage(error instanceof Error ? error.message : 'Cursor inference failed');
 			this.emit(id, { kind: 'end', error: { kind: 'upstream', message } });
 		} finally {
 			this.active.delete(id);
@@ -269,7 +270,7 @@ export class CursorBridge {
 			let retryAfter: number | null = null;
 
 			try {
-				for await (const event of runInference({
+				for await (const event of CursorInference.run({
 					request,
 					credentials: () => session.credentials(),
 					refresh: () => session.refresh(),

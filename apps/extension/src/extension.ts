@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 
-import { inspectCursorCapabilities } from './cursor-capability-diagnostic';
+import { CursorCapabilityDiagnostic } from './cursor-capability-diagnostic';
 import { ExtensionController } from './extension-controller';
 
 // Keep a single controller instance between activate/deactivate hooks.
@@ -10,7 +10,7 @@ export function activate(context: vscode.ExtensionContext): void {
 	context.subscriptions.push(
 		vscode.commands.registerCommand('ungate.diagnoseCursorCapabilities', async () => {
 			const cursor = (vscode as unknown as { cursor?: unknown }).cursor;
-			const report = inspectCursorCapabilities(cursor);
+			const report = CursorCapabilityDiagnostic.inspect(cursor);
 			const document = await vscode.workspace.openTextDocument({
 				language: 'json',
 				content: JSON.stringify(
