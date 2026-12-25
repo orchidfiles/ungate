@@ -320,6 +320,7 @@ describe('Claude SSE pre-commit gate', () => {
 
 		expect(fetchMock).not.toHaveBeenCalled();
 		expect(result.response.status).toBe(499);
+		expect(result.context).toMatchObject({ source: 'claude', telemetry: { stopReason: 'aborted' } });
 	});
 });
 

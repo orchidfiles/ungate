@@ -72,8 +72,9 @@ export class ResponsesEventRouter {
 			}
 
 			state.terminal = 'incomplete';
-			state.usage = StreamDiagnostics.mapUsage(resp?.usage as Record<string, number> | undefined);
-			logger.warn(`[Codex] response.incomplete reason=${this.firstString(reason) ?? 'unknown'}`);
+			state.incompleteReason = this.firstString(reason);
+			state.usage = StreamDiagnostics.mapUsage(resp?.usage as Record<string, unknown> | undefined);
+			logger.warn(`[Codex] response.incomplete reason=${state.incompleteReason ?? 'unknown'}`);
 			results.push({ type: 'chunk', data: StreamChunkMapper.chunk(state, {}, finish, state.usage) });
 			results.push({ type: 'done' });
 
@@ -174,6 +175,7 @@ export class ResponsesEventRouter {
 				deferred: !nameRaw
 			});
 			state.toolCallsSeen = true;
+			if (nameRaw) state.toolNames.push(nameRaw);
 
 			if (nameRaw) {
 				const delta: Record<string, unknown> = {
@@ -342,6 +344,7 @@ export class ResponsesEventRouter {
 
 			if (pending.deferred) {
 				const fnName = doneName || 'unknown';
+				state.toolNames.push(fnName);
 				const combinedArgs = argsStr || buffered;
 				const fcDelta: Record<string, unknown> = {
 					tool_calls: [
@@ -394,7 +397,7 @@ export class ResponsesEventRouter {
 			}
 		}
 
-		const usage = resp?.usage as Record<string, number> | undefined;
+		const usage = resp?.usage as Record<string, unknown> | undefined;
 		let finish: 'tool_calls' | 'stop' | 'length' = 'stop';
 
 		if (state.pendingFunctionCalls.size > 0) {
@@ -436,6 +439,8 @@ export class ResponsesEventRouter {
 	}
 
 	private static pushAssistantChunk(state: StreamState, results: StreamProcessResult[], delta: Record<string, unknown>): void {
+		state.firstTokenAt ??= Date.now();
+
 		if (!state.roleSent) {
 			delta.role = 'assistant';
 			state.roleSent = true;
@@ -445,6 +450,7 @@ export class ResponsesEventRouter {
 	}
 
 	private static pushToolDelta(state: StreamState, delta: Record<string, unknown>): void {
+		state.firstTokenAt ??= Date.now();
 		state.pendingToolDeltas.push(delta);
 	}
 }

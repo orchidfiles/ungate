@@ -5,7 +5,7 @@ import { CompletionErrorMapper, CompletionModelRouting, CompletionStreamingGatew
 import { proxyRequest } from 'src/proxy/anthropic-client';
 import { logger } from 'src/utils/logger';
 
-import type { ModelMappingConfig } from '@ungate/shared';
+import type { ModelMappingConfig, RequestTelemetry } from '@ungate/shared';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { OpenAIChatRequest } from 'src/types/openai';
 
@@ -14,7 +14,8 @@ export class ClaudeChatHandler {
 		request: FastifyRequest,
 		openaiBody: OpenAIChatRequest,
 		resolvedModel: ModelMappingConfig | null,
-		reply: FastifyReply
+		reply: FastifyReply,
+		requestTelemetry: RequestTelemetry = {}
 	): Promise<FastifyReply> {
 		HeadersExtractor.logRequestDetails(request.headers, request.url, request.method, 'OpenAI /v1/chat/completions');
 
@@ -22,6 +23,7 @@ export class ClaudeChatHandler {
 		const headers = HeadersExtractor.extractAnthropicHeaders(request.headers);
 		const signal = CompletionStreamingGateway.clientAbortSignal(reply);
 		const { response, context } = await proxyRequest('/v1/messages', anthropicBody, headers, signal);
+		context.telemetry = { ...requestTelemetry, ...context.telemetry };
 
 		if (!response.ok) {
 			const errorJson = await response.json().catch(() => ({ error: { message: `HTTP ${response.status}`, type: 'api_error' } }));
@@ -29,6 +31,8 @@ export class ClaudeChatHandler {
 			const errorLatencyMs = Date.now() - context.startTime;
 
 			CompletionRequestTelemetry.recordAndApplyProxyHeaders(reply, errorLatencyMs, {
+				stopReason: 'error',
+				...context.telemetry,
 				model: context.model,
 				source: context.source,
 				inputTokens: 0,
@@ -62,6 +66,7 @@ export class ClaudeChatHandler {
 		const latencyMs = Date.now() - context.startTime;
 
 		CompletionRequestTelemetry.record({
+			...context.telemetry,
 			model: context.model,
 			source: context.source,
 			inputTokens: context.inputTokens ?? 0,

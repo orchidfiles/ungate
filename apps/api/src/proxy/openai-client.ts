@@ -23,6 +23,7 @@ import { UsageLimitClassifier } from './usage-limit-classifier';
 import type { OAuthCredentials } from '../auth/base-provider';
 import type { OpenAIChatRequest } from '../types/openai';
 import type { RequestContext } from '../types/proxy';
+import type { RequestTelemetry } from '@ungate/shared';
 
 /** Codex `/responses` requires non-empty `instructions` (api_error otherwise). */
 const CODEX_INSTRUCTIONS_FALLBACK =
@@ -98,7 +99,13 @@ export class OpenAiClient {
 			if (signal?.aborted) {
 				logger.log('ChatGPT Codex request aborted by client; fallback stopped');
 
-				return this.errorResult(model, startTime, 499, { message: 'Client closed request', type: 'client_closed_request' });
+				const aborted = this.errorResult(model, startTime, 499, {
+					message: 'Client closed request',
+					type: 'client_closed_request'
+				});
+				aborted.context = { ...this.openAiContext(model, startTime), telemetry: { stopReason: 'aborted' } };
+
+				return aborted;
 			}
 
 			logger.error(`ChatGPT Codex request failed: ${String(error)}`);
@@ -119,11 +126,34 @@ export class OpenAiClient {
 		if (outcome.kind === 'limited') {
 			logger.log(`ChatGPT Codex usage limit: no eligible account (${outcome.reason})`);
 
-			return this.errorResult(model, startTime, 429, { message: outcome.message, type: 'usage_limit_reached' }, outcome.headers);
+			const limited = this.errorResult(
+				model,
+				startTime,
+				429,
+				{ message: outcome.message, type: 'usage_limit_reached' },
+				outcome.headers
+			);
+			limited.context.telemetry = {
+				accountId: outcome.accountId,
+				attempts: outcome.attempts,
+				rotationReason: outcome.reason,
+				stopReason: 'error'
+			};
+
+			return limited;
 		}
 
+		const telemetry: RequestTelemetry = {
+			accountId: outcome.accountId,
+			attempts: outcome.attempts,
+			rotationReason: outcome.rotationReason
+		};
+
 		if (!outcome.response.ok) {
-			return this.upstreamErrorResult(outcome.response, model, startTime);
+			const failed = await this.upstreamErrorResult(outcome.response, model, startTime);
+			failed.context.telemetry = { ...telemetry, stopReason: 'error' };
+
+			return failed;
 		}
 
 		const onStreamError = SsePrecommitGate.cooldownOnStreamLimit(
@@ -133,7 +163,10 @@ export class OpenAiClient {
 			outcome.response.headers
 		);
 
-		return this.successResult(body, outcome.response, model, normalizedModel, startTime, onStreamError);
+		const result = await this.successResult(body, outcome.response, model, normalizedModel, startTime, onStreamError);
+		result.context.telemetry = { ...telemetry, ...result.context.telemetry };
+
+		return result;
 	}
 
 	/** One Codex attempt pinned to `creds`' account, with one same-account refresh retry on 401. */
@@ -297,6 +330,10 @@ export class OpenAiClient {
 			result.context = this.errorContext(model, startTime);
 		}
 
+		result.context.inputTokens = state.usage?.prompt_tokens ?? 0;
+		result.context.outputTokens = state.usage?.completion_tokens ?? 0;
+		result.context.telemetry = StreamDiagnostics.telemetry(state, buffered.failed ? 'failed' : undefined);
+
 		return result;
 	}
 
@@ -418,7 +455,7 @@ export class OpenAiClient {
 				cancelled = true;
 				keepalive?.stop();
 				logger.log(`[Codex] downstream cancelled stream: ${String(reason)}`);
-				OpenAiClient.recordOutcome(telemetry, 'Client cancelled stream');
+				OpenAiClient.recordOutcome(telemetry, 'Client cancelled stream', true);
 				await cancelReader(reason);
 			}
 		});
@@ -430,7 +467,7 @@ export class OpenAiClient {
 	}
 
 	/** Writes the stream's single analytics row; later calls for the same stream do nothing. */
-	private static recordOutcome(telemetry: StreamTelemetry, error?: string): void {
+	private static recordOutcome(telemetry: StreamTelemetry, error?: string, aborted = false): void {
 		if (telemetry.recorded) {
 			return;
 		}
@@ -438,18 +475,26 @@ export class OpenAiClient {
 		telemetry.recorded = true;
 		const { state, context } = telemetry;
 		let source = context.source;
+		let override: 'failed' | 'aborted' | undefined;
 
-		if (error) {
+		// A client cancel is not an account failure, so the row keeps the provider as its source.
+		if (aborted) {
+			override = 'aborted';
+		} else if (error) {
 			source = 'error';
+			override = 'failed';
 		}
 
 		Requests.record({
+			...context.telemetry,
+			...StreamDiagnostics.telemetry(state, override),
 			model: context.model,
 			source,
 			inputTokens: state.usage?.prompt_tokens ?? 0,
 			outputTokens: state.usage?.completion_tokens ?? 0,
 			stream: true,
 			latencyMs: Date.now() - context.startTime,
+			firstTokenMs: state.firstTokenAt ? state.firstTokenAt - context.startTime : null,
 			error: error?.slice(0, 500) ?? null
 		});
 	}
@@ -538,7 +583,7 @@ export class OpenAiClient {
 					created: state.created,
 					model: normalizedModel,
 					choices: [{ index: 0, message: { role: 'assistant', content: fullContent || null }, finish_reason: finishReason }],
-					usage: state.usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+					usage: StreamChunkMapper.openAiUsage(state.usage) ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
 				}),
 				{
 					status: 200,

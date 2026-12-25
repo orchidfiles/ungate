@@ -16,7 +16,9 @@ Fastify v5, spawned by the extension as a child Node.js process. Bundled with `t
 
 `pnpm run test:unit` / `pnpm run test:integration`. The `src/...` alias exists only in the vitest configs, so a single file needs one: `pnpm exec vitest run --config tests/unit/vitest.config.ts <file> [-t <name>]`. `pnpm run test:unit -- <file>` ignores the filter and runs the whole suite.
 
-`pnpm run lint` covers only `src/`; lint a test file with `pnpm exec eslint <file>`. Types of `@ungate/shared` come from `packages/shared/lib`, which is a gitignored build output: after switching branches or editing `packages/shared/src`, type and lint errors about its exports can mean a stale build. Rebuild with `pnpm --filter @ungate/shared build`.
+`pnpm run lint` covers only `src/`; lint a test file with `pnpm exec eslint <file>`. This also checks formatting: the Prettier options live inside the ESLint config, so a direct `prettier --check` uses the defaults and reports correctly formatted files.
+
+Types of `@ungate/shared` come from `packages/shared/lib`, which is a gitignored build output: after switching branches or editing `packages/shared/src`, type and lint errors about its exports can mean a stale build. Rebuild with `pnpm --filter @ungate/shared build`. To run tests without a rebuild, use a temporary Vitest config that aliases `@ungate/shared` to `packages/shared/src/index.ts` and `@ungate/shared/frontend` to `packages/shared/src/frontend.ts`; type checks and ESLint still read `lib`.
 
 Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails `tsc` and ESLint (TS2550); use `new Promise` with a captured `resolve`.
 
@@ -50,6 +52,16 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 - Two sources feed `AccountUsageStore`: rate-limit headers of every upstream attempt, recorded in `AccountFallback.run`, and the providers' usage endpoints, fetched by `UsageFetcher` through `POST /auth/:provider/usage/refresh`. Fetches are throttled to one per account per minute; `force` skips that and is only for explicit user actions.
 - Claude reports utilization as 0–100 in the endpoint body but as a 0–1 fraction in the headers.
 - Updates merge by window id, so headers never drop windows only the endpoint reports, such as `7d_opus`. A window the endpoint reports as `null` is dropped.
+
+## Usage insights
+
+`GET /analytics/insights?period=` reads per-request telemetry from `requests` through `UsageInsightsQuery` in `src/database/insights.ts`. It is analysis-only and never influences routing or account selection.
+
+- `RequestHeuristics` runs once in `src/routes/openai.ts`; its result travels on `RequestContext.telemetry` to every `Requests.record` call. Merge into `context.telemetry`, do not replace it.
+- Sessions and continuations are estimates. `sessionKey` hashes the whole message that opened the chat, because Cursor's shared preamble makes a prefix collide across chats. If the preamble is a separate user message, the first one with `<user_query>` is used. The model is left out so switching models keeps the session.
+- Telemetry columns added in `_0013` are null for older rows; the dashboard shows them as not tracked, not as 0. `cacheReported` marks rows whose provider reported a cache split, and only those count toward the cache hit rate.
+- A request the client cancelled is stored with `stopReason: 'aborted'` and its provider as `source`. `source: 'error'` is only for failures, because it feeds the account error counts.
+- `inputTokens` is the total input including cache reads and writes. `reasoningChars` is the thinking text length, because Anthropic reports no thinking-token count.
 
 ## Claude
 

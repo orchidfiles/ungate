@@ -2,6 +2,7 @@ import { logger } from 'src/utils/logger';
 
 import { OAuth } from '../auth/oauth';
 import { config } from '../config';
+import { RequestHeuristics } from '../metrics/request-heuristics';
 import { ToolArgumentCoercer } from '../tools/argument-coercer';
 
 import { AccountFallback } from './account-fallback';
@@ -11,6 +12,7 @@ import { ToolMapper } from './tool-mapper';
 
 import type { RequestSource, AnthropicRequest, AnthropicError, ContentBlock, Tool } from '../types';
 import type { ProxyResult, ToolUseBlock } from '../types/proxy';
+import type { RequestTelemetry } from '@ungate/shared';
 
 type AccountTokenInfo = NonNullable<Awaited<ReturnType<typeof OAuth.getValidToken>>>;
 
@@ -21,6 +23,7 @@ interface ClaudeSuccess {
 	reverseToolMapping: Record<string, string>;
 	toolSchemas: Record<string, Record<string, unknown>>;
 	onStreamError: (error: Record<string, unknown> | undefined) => void;
+	telemetry: RequestTelemetry;
 }
 
 interface ClaudeFailure {
@@ -29,6 +32,7 @@ interface ClaudeFailure {
 	status: number;
 	errorType?: string;
 	headers?: Record<string, string>;
+	telemetry?: RequestTelemetry;
 }
 
 interface UpstreamErrorDetail {
@@ -41,9 +45,10 @@ interface PinnedAttempt {
 	credentials: AccountTokenInfo;
 }
 
-interface TokenUsage {
+interface NonStreamUsage {
 	inputTokens: number;
 	outputTokens: number;
+	telemetry: RequestTelemetry;
 }
 
 class AnthropicClient {
@@ -257,16 +262,29 @@ class AnthropicClient {
 					error: outcome.message,
 					status: 429,
 					errorType: 'rate_limit_error',
-					headers: outcome.headers
+					headers: outcome.headers,
+					telemetry: {
+						accountId: outcome.accountId,
+						attempts: outcome.attempts,
+						rotationReason: outcome.reason,
+						stopReason: 'error'
+					}
 				};
 
 				return limited;
 			}
 
 			const { response } = outcome;
+			const telemetry: RequestTelemetry = {
+				accountId: outcome.accountId,
+				attempts: outcome.attempts,
+				rotationReason: outcome.rotationReason
+			};
 			const failure = await this.failureFrom(response, preparedBody);
 
 			if (failure) {
+				failure.telemetry = telemetry;
+
 				return failure;
 			}
 
@@ -283,7 +301,8 @@ class AnthropicClient {
 				source: 'claude',
 				reverseToolMapping,
 				toolSchemas,
-				onStreamError
+				onStreamError,
+				telemetry
 			};
 
 			return served;
@@ -295,6 +314,7 @@ class AnthropicClient {
 				failed.error = 'Client closed request';
 				failed.status = 499;
 				failed.errorType = 'client_closed_request';
+				failed.telemetry = { stopReason: 'aborted' };
 
 				return failed;
 			}
@@ -305,23 +325,60 @@ class AnthropicClient {
 		}
 	}
 
-	static async extractUsage(response: Response, stream: boolean): Promise<TokenUsage> {
-		const tokens: TokenUsage = { inputTokens: 0, outputTokens: 0 };
+	/**
+	 * Usage of a buffered Anthropic response. `inputTokens` includes cache reads/writes so it matches
+	 * the streaming path (total prompt size); the split is kept in telemetry.
+	 */
+	static async extractUsage(
+		response: Response,
+		stream: boolean,
+		reverseToolMapping: Record<string, string>
+	): Promise<NonStreamUsage> {
+		const result: NonStreamUsage = { inputTokens: 0, outputTokens: 0, telemetry: {} };
 
 		if (stream) {
-			return tokens;
+			return result;
 		}
 
 		try {
-			const json = await response.clone().json();
-			const data = json as { usage?: { input_tokens?: number; output_tokens?: number } };
-			tokens.inputTokens = data.usage?.input_tokens ?? 0;
-			tokens.outputTokens = data.usage?.output_tokens ?? 0;
+			const parsed: unknown = await response.clone().json();
+			const json = parsed as {
+				usage?: {
+					input_tokens?: number;
+					output_tokens?: number;
+					cache_read_input_tokens?: number;
+					cache_creation_input_tokens?: number;
+				};
+				stop_reason?: string | null;
+				content?: { type?: string; name?: string; thinking?: string }[];
+			};
+			const usage = json.usage ?? {};
+			const cacheRead = usage.cache_read_input_tokens ?? 0;
+			const cacheCreation = usage.cache_creation_input_tokens ?? 0;
+			const blocks = Array.isArray(json.content) ? json.content : [];
+			const toolNames = blocks
+				.filter((block) => block.type === 'tool_use' && typeof block.name === 'string')
+				.map((block) => reverseToolMapping[block.name!] ?? block.name!);
+			const reasoningChars = blocks.reduce(
+				(sum, block) => sum + (block.type === 'thinking' ? (block.thinking?.length ?? 0) : 0),
+				0
+			);
+
+			result.inputTokens = (usage.input_tokens ?? 0) + cacheRead + cacheCreation;
+			result.outputTokens = usage.output_tokens ?? 0;
+			result.telemetry = {
+				cacheReadTokens: cacheRead,
+				cacheCreationTokens: cacheCreation,
+				stopReason: RequestHeuristics.normalizeStopReason(json.stop_reason),
+				toolCallCount: toolNames.length,
+				toolNames,
+				reasoningChars: reasoningChars || null
+			};
 		} catch {
-			return tokens;
+			return result;
 		}
 
-		return tokens;
+		return result;
 	}
 }
 
@@ -340,7 +397,8 @@ export async function proxyRequest(
 	if (claudeResult.success) {
 		logger.log('✓ Request served via Claude Code');
 
-		const { inputTokens, outputTokens } = await AnthropicClient.extractUsage(claudeResult.response, stream);
+		const usage = await AnthropicClient.extractUsage(claudeResult.response, stream, claudeResult.reverseToolMapping);
+		const { inputTokens, outputTokens } = usage;
 
 		const served: ProxyResult = {
 			response: claudeResult.response,
@@ -352,7 +410,8 @@ export async function proxyRequest(
 				toolSchemas: claudeResult.toolSchemas,
 				inputTokens,
 				outputTokens,
-				onStreamError: claudeResult.onStreamError
+				onStreamError: claudeResult.onStreamError,
+				telemetry: { ...claudeResult.telemetry, ...usage.telemetry }
 			}
 		};
 
@@ -364,6 +423,13 @@ export async function proxyRequest(
 		error: { type: claudeResult.errorType ?? 'api_error', message: claudeResult.error }
 	};
 
+	let source: RequestSource = 'error';
+
+	// A client cancel is not an account failure, so the row keeps the provider as its source.
+	if (claudeResult.telemetry?.stopReason === 'aborted') {
+		source = 'claude';
+	}
+
 	const failed: ProxyResult = {
 		response: new Response(JSON.stringify(errorResponse), {
 			status: claudeResult.status,
@@ -371,11 +437,12 @@ export async function proxyRequest(
 		}),
 		context: {
 			model,
-			source: 'error',
+			source,
 			startTime,
 			reverseToolMapping: {},
 			inputTokens: 0,
-			outputTokens: 0
+			outputTokens: 0,
+			telemetry: claudeResult.telemetry
 		}
 	};
 
