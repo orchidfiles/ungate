@@ -4,10 +4,10 @@ import IconLoader from 'virtual:icons/lucide/loader-circle';
 
 import { getSettingsUiStore } from '../settings/settings-ui-store.svelte';
 
-import { getAccountStore } from './account-store.svelte';
+import { accountStores } from './account-store.svelte';
 import AccountManager from './AccountManager.svelte';
 
-const store = getAccountStore('gemini');
+const store = accountStores.gemini;
 const uiStore = getSettingsUiStore();
 
 // Keep the provider tab indicator in sync with polled account state (automatic switches, other windows).
