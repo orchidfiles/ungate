@@ -35,6 +35,48 @@ function row(minutes: number, overrides: Partial<RequestRecord>): void {
 }
 
 describe('Analytics.getInsights', () => {
+	it('reports Cursor costs as unknown without rewriting historical placeholders', () => {
+		seedAccounts();
+		row(0, { source: 'cursor', accountId: 'acct-a' });
+		row(1, { source: 'cursor', accountId: 'acct-b' });
+		row(2, { source: 'claude', accountId: 'acct-b' });
+		// Historical values must never be treated as a trustworthy Cursor price.
+		getSqlite().prepare("UPDATE requests SET estimated_cost = 99 WHERE source = 'cursor'").run();
+		const recent = Analytics.getRecent();
+		expect(recent.filter((request) => request.source === 'cursor').map((request) => request.estimatedCost)).toEqual([null, null]);
+		const knownCost = recent.find((request) => request.source === 'claude')!.estimatedCost;
+		const insights = Analytics.getInsights('day', BASE, BASE + 10 * 60_000);
+		expect(insights.accounts.find((account) => account.accountId === 'acct-a')).toMatchObject({
+			estimatedCost: null,
+			unknownCostRequests: 1
+		});
+		expect(insights.accounts.find((account) => account.accountId === 'acct-b')).toMatchObject({
+			estimatedCost: knownCost,
+			unknownCostRequests: 1
+		});
+		expect(getSqlite().prepare("SELECT estimated_cost AS cost FROM requests WHERE source = 'cursor'").all()).toEqual([
+			{ cost: 99 },
+			{ cost: 99 }
+		]);
+	});
+
+	it('counts failed requests on Cursor-routed models as unknown cost', () => {
+		seedAccounts();
+		getSqlite()
+			.prepare(
+				"INSERT INTO model_mappings (id, label, provider, upstream_model) VALUES ('ungate-grok-4.7-high', 'Grok', 'cursor', 'grok-4.7-high')"
+			)
+			.run();
+		row(0, { source: 'error', model: 'ungate-grok-4.7-high', accountId: 'acct-a', error: 'billing_blocked' });
+		row(1, { source: 'error', accountId: 'acct-b', error: 'boom' });
+		const insights = Analytics.getInsights('day', BASE, BASE + 10 * 60_000);
+		expect(insights.accounts.find((account) => account.accountId === 'acct-a')).toMatchObject({
+			estimatedCost: null,
+			unknownCostRequests: 1
+		});
+		expect(insights.accounts.find((account) => account.accountId === 'acct-b')).toMatchObject({ unknownCostRequests: 0 });
+	});
+
 	it('aggregates telemetry for accounts, sessions, tools and continuations', () => {
 		seedAccounts();
 		// Legacy row from before telemetry: no cache split, no stop reason.

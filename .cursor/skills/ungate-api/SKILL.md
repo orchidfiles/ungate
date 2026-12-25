@@ -25,7 +25,7 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 ## Model routing
 
 - `model_mappings` is the source of truth: each model ID maps to one provider. There is no global provider setting.
-- Branch order in `src/routes/openai.ts` matters: MiniMax (mapping or name prefix) → mapped OpenAI → Claude as the default.
+- Branch order in `src/routes/openai.ts` matters: MiniMax (mapping or name prefix) → mapped OpenAI → mapped Cursor → Claude as the default. A Cursor mapping never falls through to Claude.
 - Cursor strips a trailing reasoning tier from the model ID and sends the effort separately, so `gpt-5.6-sol-fast-medium` arrives as `gpt-5.6-sol-fast`. `ModelMappings.resolveForChatCompletion` restores it. The dropped-suffix match must stay ahead of the upstream match, otherwise rows that differ only by service tier collapse into one.
 
 ## Database
@@ -47,8 +47,9 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 
 ## Subscription usage
 
-`src/usage/` keeps each account's usage windows in memory for the dashboard. It is display-only and never drives cooldowns or account switching.
+`src/usage/` keeps each account's usage windows in memory for the dashboard. It never creates or extends a cooldown and never drives account switching. The one exception to display-only: a successful endpoint fetch may lift an existing cooldown (`upgrade-detector.ts`).
 
+- A cooldown is lifted when the plan tier ranks higher than the last one saved in `oauth_accounts.planType`, or when it came from a usage limit and every endpoint window is under 100%. Header-only data never lifts it, and needs-login is never touched. Entering a cooldown triggers one throttled refresh.
 - Two sources feed `AccountUsageStore`: rate-limit headers of every upstream attempt, recorded in `AccountFallback.run`, and the providers' usage endpoints, fetched by `UsageFetcher` through `POST /auth/:provider/usage/refresh`. Fetches are throttled to one per account per minute; `force` skips that and is only for explicit user actions.
 - Claude reports utilization as 0–100 in the endpoint body but as a 0–1 fraction in the headers.
 - Updates merge by window id, so headers never drop windows only the endpoint reports, such as `7d_opus`. A window the endpoint reports as `null` is dropped.

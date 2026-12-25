@@ -3,6 +3,7 @@ import { LocalRequestGuard } from '../plugins/local-request-guard';
 import analyticsPlugin from './analytics';
 import anthropicPlugin from './anthropic';
 import authPlugin from './auth';
+import cursorPlugin from './cursor';
 import healthPlugin from './health';
 import modelsPlugin from './models';
 import openaiPlugin from './openai';
@@ -25,6 +26,7 @@ export class ApiRoutes {
 		await app.register(async (admin) => {
 			admin.addHook('onRequest', LocalRequestGuard.directLocalOnly);
 			await admin.register(authPlugin);
+			await admin.register(cursorPlugin);
 			await admin.register(analyticsPlugin);
 			await admin.register(settingsPlugin);
 		});

@@ -56,9 +56,10 @@ describe('account usage', () => {
 		const a = add('claude', 'a');
 		const b = add('claude', 'b');
 		const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
-			expect(urlOf(input)).toBe(config.anthropic.usageUrl);
 			expect(headerOf(init, 'anthropic-beta')).toBe(config.anthropic.usageBeta);
 			expect(headerOf(init, 'user-agent')).toMatch(/^claude-cli\//);
+			if (urlOf(input) === config.anthropic.profileUrl) return Promise.resolve(json({ organization: {} }));
+			expect(urlOf(input)).toBe(config.anthropic.usageUrl);
 
 			return Promise.resolve(json(claudeUsageBody(headerOf(init, 'authorization') === 'Bearer token-a' ? 10 : 80)));
 		});
@@ -75,10 +76,11 @@ describe('account usage', () => {
 				windows: [{ id: '5h', usedPercent: 10 }, { id: '7d' }]
 			});
 			expect(usageOf(b.id)?.windows[0]).toMatchObject({ id: '5h', usedPercent: 80 });
-			expect(fetchMock).toHaveBeenCalledTimes(2);
+			// Usage + profile per account.
+			expect(fetchMock).toHaveBeenCalledTimes(4);
 
 			await app.inject({ method: 'POST', url: '/auth/claude/usage/refresh', payload: { accountId: a.id } });
-			expect(fetchMock).toHaveBeenCalledTimes(2);
+			expect(fetchMock).toHaveBeenCalledTimes(4);
 
 			const list = await app.inject({ method: 'GET', url: '/auth/claude/accounts' });
 			expect(list.json<AccountListResponse>().accounts[0].usage?.windows).toHaveLength(2);
@@ -148,6 +150,13 @@ describe('account usage', () => {
 			}
 
 			const auth = headerOf(init, 'authorization');
+
+			if (urlOf(input) === config.anthropic.profileUrl) {
+				calls.push(`profile ${auth}`);
+
+				return Promise.resolve(json({ organization: {} }));
+			}
+
 			calls.push(auth);
 
 			if (auth === 'Bearer token-a') {
@@ -160,7 +169,7 @@ describe('account usage', () => {
 
 		try {
 			const response = await app.inject({ method: 'POST', url: '/auth/claude/usage/refresh', payload: { accountId: a.id } });
-			expect(calls).toEqual(['Bearer token-a', 'refresh', 'Bearer token-a2']);
+			expect(calls).toEqual(['Bearer token-a', 'refresh', 'Bearer token-a2', 'profile Bearer token-a2']);
 			expect(response.json<AccountListResponse>().accounts[0].usage).toMatchObject({
 				error: null,
 				windows: [{ id: '5h', usedPercent: 15 }, { id: '7d' }]
@@ -260,7 +269,7 @@ describe('account usage', () => {
 		const app = await withPlugin(authPlugin);
 		try {
 			await app.inject({ method: 'POST', url: '/auth/claude/usage/refresh' });
-			fetchMock.mockResolvedValueOnce(json(claudeUsageBody(25)));
+			fetchMock.mockResolvedValueOnce(json(claudeUsageBody(25))).mockResolvedValueOnce(json({ organization: {} }));
 
 			const throttled = await app.inject({ method: 'POST', url: '/auth/claude/usage/refresh' });
 			expect(throttled.json<AccountListResponse>().accounts[0].usage?.error).toBe('Usage request failed (HTTP 500)');
@@ -271,7 +280,8 @@ describe('account usage', () => {
 				error: null,
 				windows: [{ id: '5h', usedPercent: 25 }, { id: '7d' }]
 			});
-			expect(fetchMock).toHaveBeenCalledTimes(2);
+			// Failed usage, then usage + profile.
+			expect(fetchMock).toHaveBeenCalledTimes(3);
 		} finally {
 			await app.close();
 		}
@@ -305,7 +315,8 @@ describe('account usage', () => {
 
 		await UsageFetcher.refresh('claude');
 
-		expect(seen).toEqual(['Bearer token-b']);
+		// Usage + profile.
+		expect(seen).toEqual(['Bearer token-b', 'Bearer token-b']);
 		expect(AccountUsageStore.get(a.id)).toBeUndefined();
 		expect(AccountUsageStore.get(b.id)?.error).toBeNull();
 	});
@@ -354,11 +365,12 @@ describe('account usage', () => {
 		await UsageFetcher.refresh('claude');
 		now.mockReturnValue(start + 59_999);
 		await UsageFetcher.refresh('claude');
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		// Usage + profile per refresh.
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 
 		now.mockReturnValue(start + 60_000);
 		await UsageFetcher.refresh('claude');
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
 	});
 
 	it('shares a fetch in flight even between forced refreshes', async () => {
@@ -372,7 +384,8 @@ describe('account usage', () => {
 		respond(json(claudeUsageBody(10)));
 		await Promise.all([first, second]);
 
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		// One shared usage + profile pair.
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 		expect(AccountUsageStore.get(a.id)?.windows[0]).toMatchObject({ id: '5h', usedPercent: 10 });
 	});
 
@@ -434,6 +447,155 @@ describe('account usage', () => {
 
 			await app.inject({ method: 'DELETE', url: `/auth/claude/accounts/${a.id}` });
 			expect(AccountUsageStore.get(a.id)).toBeUndefined();
+		} finally {
+			await app.close();
+		}
+	});
+});
+
+describe('cooldown lift on upgrade', () => {
+	const HOUR = 3_600_000;
+	const codexBody = (plan: string, used: number) => ({
+		plan_type: plan,
+		rate_limit: { primary_window: { used_percent: used, limit_window_seconds: 18000, reset_after_seconds: 600 } }
+	});
+
+	it('lifts a ChatGPT cooldown when the plan tier goes up and leaves needsLogin alone', async () => {
+		const a = add('openai', 'a');
+		OAuthAccounts.setPlanType(a.id, 'plus');
+		OAuthAccounts.markCooldown(a.id, Date.now() + 5 * HOUR, 'codex_usage_limit_reached', false);
+		vi.spyOn(globalThis, 'fetch').mockResolvedValue(json(codexBody('pro', 100)));
+		const app = await withPlugin(authPlugin);
+		try {
+			const response = await app.inject({ method: 'POST', url: '/auth/openai/usage/refresh', payload: { accountId: a.id } });
+			expect(response.json<AccountListResponse>().accounts[0].availability).toBe('available');
+			expect(OAuthAccounts.get(a.id)).toMatchObject({ cooldownUntil: null, planType: 'pro', needsLogin: false });
+		} finally {
+			await app.close();
+		}
+	});
+
+	it('lifts a usage-limit cooldown when every endpoint window is back under 100%', async () => {
+		const a = add('claude', 'a');
+		OAuthAccounts.markCooldown(a.id, Date.now() + 5 * HOUR, 'anthropic_usage_limit_5h', false);
+		vi.spyOn(globalThis, 'fetch').mockImplementation((input) =>
+			Promise.resolve(
+				urlOf(input) === config.anthropic.profileUrl
+					? json({ organization: { organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_20x' } })
+					: json(claudeUsageBody(20))
+			)
+		);
+		const app = await withPlugin(authPlugin);
+		try {
+			await app.inject({ method: 'POST', url: '/auth/claude/usage/refresh', payload: { accountId: a.id } });
+			expect(OAuthAccounts.get(a.id)).toMatchObject({ cooldownUntil: null, planType: 'claude_max_20x' });
+		} finally {
+			await app.close();
+		}
+	});
+
+	it('keeps the cooldown while a window is still exhausted on the same plan', async () => {
+		const a = add('openai', 'a');
+		OAuthAccounts.setPlanType(a.id, 'plus');
+		const until = Date.now() + 5 * HOUR;
+		OAuthAccounts.markCooldown(a.id, until, 'codex_usage_limit_reached', false);
+		vi.spyOn(globalThis, 'fetch').mockResolvedValue(json(codexBody('plus', 100)));
+		const app = await withPlugin(authPlugin);
+		try {
+			await app.inject({ method: 'POST', url: '/auth/openai/usage/refresh', payload: { accountId: a.id } });
+			expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBe(until);
+		} finally {
+			await app.close();
+		}
+	});
+
+	it('keeps a cooldown that started while the usage request was in flight', async () => {
+		const a = add('openai', 'a');
+		OAuthAccounts.setPlanType(a.id, 'plus');
+		const until = Date.now() + 5 * HOUR;
+		vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+			OAuthAccounts.markCooldown(a.id, until, 'codex_usage_limit_reached', false);
+
+			return Promise.resolve(json(codexBody('pro', 20)));
+		});
+
+		await UsageFetcher.refresh('openai', a.id, true);
+		expect(OAuthAccounts.get(a.id)).toMatchObject({ cooldownUntil: until, planType: 'plus' });
+
+		vi.spyOn(globalThis, 'fetch').mockResolvedValue(json(codexBody('pro', 20)));
+		await UsageFetcher.refresh('openai', a.id, true);
+		expect(OAuthAccounts.get(a.id)).toMatchObject({ cooldownUntil: null, planType: 'pro' });
+	});
+
+	it('keeps a longer cooldown when a shorter limit is hit while the usage request is in flight', async () => {
+		const a = add('openai', 'a');
+		const start = Date.now();
+		const until = start + 5 * HOUR;
+		OAuthAccounts.markCooldown(a.id, until, 'codex_usage_limit_reached', false);
+		vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+			vi.spyOn(Date, 'now').mockReturnValue(start + 1_000);
+			OAuthAccounts.markCooldown(a.id, start + HOUR, 'codex_usage_limit_reached', false);
+
+			return Promise.resolve(json(codexBody('plus', 20)));
+		});
+
+		await UsageFetcher.refresh('openai', a.id, true);
+
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBe(until);
+	});
+
+	it('lifts a cooldown when the usage request succeeds only after a token refresh', async () => {
+		const a = add('openai', 'a');
+		const start = Date.now();
+		OAuthAccounts.markCooldown(a.id, start + 5 * HOUR, 'codex_usage_limit_reached', false);
+		vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+			if (urlOf(input) === config.openai.oauth.tokenUrl) {
+				vi.spyOn(Date, 'now').mockReturnValue(start + 1_000);
+
+				return Promise.resolve(json({ access_token: 'token-a2', refresh_token: 'refresh-a2', expires_in: 3600 }));
+			}
+			if (headerOf(init, 'authorization') === 'Bearer token-a') return Promise.resolve(json({ error: 'expired' }, 401));
+
+			return Promise.resolve(json(codexBody('plus', 20)));
+		});
+
+		await UsageFetcher.refresh('openai', a.id, true);
+
+		expect(OAuthAccounts.get(a.id)).toMatchObject({ cooldownUntil: null, credentialVersion: a.credentialVersion + 1 });
+	});
+
+	it('fetches usage once after an account enters cooldown and lifts it when the limit is gone', async () => {
+		const a = add('openai', 'a');
+		OAuthAccounts.markCooldown(a.id, Date.now() + 5 * HOUR, 'codex_usage_limit_reached', false);
+		const upstream = vi.spyOn(globalThis, 'fetch').mockImplementation(() => Promise.resolve(json(codexBody('plus', 20))));
+
+		UsageFetcher.refreshAfterCooldown('openai', a.id);
+		UsageFetcher.refreshAfterCooldown('openai', a.id);
+
+		await vi.waitFor(() => expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull());
+		expect(upstream).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not clear the cooldown for a stale credential version', () => {
+		const a = add('claude', 'a');
+		OAuthAccounts.markCooldown(a.id, Date.now() + HOUR, 'anthropic_usage_limit', false);
+		expect(OAuthAccounts.clearCooldown(a.id, a.credentialVersion - 1)).toBe(false);
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil).not.toBeNull();
+		expect(OAuthAccounts.clearCooldown(a.id, a.credentialVersion)).toBe(true);
+		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull();
+	});
+
+	it('clears a cooldown manually and returns the account list', async () => {
+		const a = add('claude', 'a');
+		OAuthAccounts.markCooldown(a.id, Date.now() + HOUR, 'anthropic_rate_limited', false);
+		const app = await withPlugin(authPlugin);
+		try {
+			const response = await app.inject({ method: 'POST', url: `/auth/claude/accounts/${a.id}/clear-cooldown` });
+			expect(response.statusCode).toBe(200);
+			expect(response.body).not.toMatch(/token-/);
+			expect(response.json<AccountListResponse>().accounts[0]).toMatchObject({ availability: 'available', cooldownUntil: null });
+			const crossProvider = await app.inject({ method: 'POST', url: `/auth/openai/accounts/${a.id}/clear-cooldown` });
+			expect(crossProvider.statusCode).toBe(404);
 		} finally {
 			await app.close();
 		}

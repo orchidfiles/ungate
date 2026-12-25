@@ -129,7 +129,7 @@ const plugin: FastifyPluginCallback = (app) => {
 				return AccountRoutes.fail(reply, 404, 'account_not_found', 'Account not found');
 			}
 
-			if (OAuthAccounts.clearCooldown(account.id, provider)) {
+			if (OAuthAccounts.clearCooldown(account.id, undefined, provider)) {
 				logger.log(`[accounts] ${provider} account ${account.id} cooldown cleared manually`);
 			}
 

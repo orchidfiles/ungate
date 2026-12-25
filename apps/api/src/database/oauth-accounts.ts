@@ -322,12 +322,19 @@ export class OAuthAccounts {
 		);
 	}
 
-	/** Clears a cooldown early. */
-	static clearCooldown(id: string, provider?: SubscriptionProvider): boolean {
+	/**
+	 * Clears a cooldown early (an upgrade or fresh usage data proved the account usable, or a manual
+	 * override). With `credentialVersion`, a check made with an older credential generation is ignored.
+	 */
+	static clearCooldown(id: string, credentialVersion?: number, provider?: SubscriptionProvider): boolean {
 		const conditions = [eq(oauthAccounts.id, id)];
 
 		if (provider !== undefined) {
 			conditions.push(eq(oauthAccounts.provider, provider));
+		}
+
+		if (credentialVersion !== undefined) {
+			conditions.push(eq(oauthAccounts.credentialVersion, credentialVersion));
 		}
 
 		return (
@@ -337,6 +344,11 @@ export class OAuthAccounts {
 				.where(and(...conditions))
 				.run().changes === 1
 		);
+	}
+
+	/** Persists the last detected subscription tier (used to detect upgrades across restarts). */
+	static setPlanType(id: string, planType: string): void {
+		getDb().update(oauthAccounts).set({ planType }).where(eq(oauthAccounts.id, id)).run();
 	}
 
 	static markNeedsLogin(id: string, credentialVersion: number): boolean {

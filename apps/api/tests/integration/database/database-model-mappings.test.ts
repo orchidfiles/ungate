@@ -1,8 +1,58 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import BetterSqlite3 from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { beforeEach, describe, expect, it } from 'vitest';
 
+import { getSqlite } from 'src/database';
 import { ModelMappings } from 'src/database/model-mappings';
 
 describe('database-model-mappings', () => {
+	it('seeds no Cursor models in a new database, because Cursor inference is blocked', () => {
+		const sqlite = new BetterSqlite3(':memory:');
+
+		try {
+			migrate(drizzle(sqlite), { migrationsFolder: join(__dirname, '../../../drizzle') });
+
+			expect(sqlite.prepare("SELECT id FROM model_mappings WHERE provider = 'cursor'").all()).toEqual([]);
+			expect(sqlite.prepare('SELECT count(*) AS total FROM model_mappings').get()).not.toEqual({ total: 0 });
+		} finally {
+			sqlite.close();
+		}
+	});
+
+	describe('migration _0016 (cursor-* ids renamed to ungate-*)', () => {
+		const migration = readFileSync(join(__dirname, '../../../drizzle/_0016.sql'), 'utf8');
+		const row = (id: string, provider: 'cursor' | 'claude', sortOrder: number) => ({
+			id,
+			label: id,
+			provider,
+			upstreamModel: 'grok-4.7-high',
+			sortOrder,
+			reasoningBudget: null,
+			serviceTier: null
+		});
+
+		it('renames Cursor rows only and keeps a row whose new id is taken', () => {
+			ModelMappings.replace([
+				row('cursor-grok-4.7-high', 'cursor', 0),
+				row('cursor-grok-4.7-low', 'cursor', 1),
+				row('ungate-grok-4.7-low', 'cursor', 2),
+				row('cursor-claude-like', 'claude', 3)
+			]);
+			getSqlite().exec(migration);
+
+			expect(ModelMappings.list().map((m) => m.id)).toEqual([
+				'ungate-grok-4.7-high',
+				'cursor-grok-4.7-low',
+				'ungate-grok-4.7-low',
+				'cursor-claude-like'
+			]);
+		});
+	});
+
 	it('sanitizes invalid and trims valid rows', () => {
 		const sanitized = ModelMappings.sanitize([
 			{
@@ -33,7 +83,8 @@ describe('database-model-mappings', () => {
 			upstreamModel: 'gpt-5.4',
 			sortOrder: 0,
 			reasoningBudget: 'max',
-			serviceTier: 'priority'
+			serviceTier: 'priority',
+			toolMode: null
 		});
 	});
 
@@ -125,6 +176,34 @@ describe('database-model-mappings', () => {
 			]);
 
 			expect(ModelMappings.resolveForChatCompletion('gpt-5.6-sol')?.id).toBe('gpt-5.6-sol');
+		});
+
+		it('uses the requested effort to pick between tiers that share a stripped id', () => {
+			ModelMappings.replace([
+				{
+					id: 'ungate-grok-4.7-medium',
+					label: 'Grok 4.7 Medium (Cursor)',
+					provider: 'cursor',
+					upstreamModel: 'grok-4.7-medium',
+					sortOrder: 0,
+					reasoningBudget: 'medium',
+					serviceTier: null
+				},
+				{
+					id: 'ungate-grok-4.7-high',
+					label: 'Grok 4.7 High (Cursor)',
+					provider: 'cursor',
+					upstreamModel: 'grok-4.7-high',
+					sortOrder: 1,
+					reasoningBudget: 'high',
+					serviceTier: null
+				}
+			]);
+
+			expect(ModelMappings.resolveForChatCompletion('ungate-grok-4.7', 'high')?.upstreamModel).toBe('grok-4.7-high');
+			expect(ModelMappings.resolveForChatCompletion('ungate-grok-4.7', 'medium')?.upstreamModel).toBe('grok-4.7-medium');
+			expect(ModelMappings.resolveForChatCompletion('ungate-grok-4.7')?.upstreamModel).toBe('grok-4.7-medium');
+			expect(ModelMappings.resolveForChatCompletion('ungate-grok-4.7-high', 'medium')?.upstreamModel).toBe('grok-4.7-high');
 		});
 
 		it('ignores a suffix that does not match the mapping budget', () => {

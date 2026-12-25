@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OAuthAccounts, type OAuthAccountRow } from 'src/database/oauth-accounts';
 import anthropicPlugin from 'src/routes/anthropic';
 import openaiPlugin from 'src/routes/openai';
+import { UsageFetcher } from 'src/usage/usage-fetcher';
 
 import { withPlugin } from '../test-harness';
 
@@ -77,6 +78,10 @@ const endpoints: ClaudeEndpoint[] = [
 		headers: { authorization: 'Bearer secret' }
 	}
 ];
+
+beforeEach(() => {
+	vi.spyOn(UsageFetcher, 'refreshAfterCooldown').mockImplementation(() => undefined);
+});
 
 afterEach(() => {
 	vi.unstubAllGlobals();

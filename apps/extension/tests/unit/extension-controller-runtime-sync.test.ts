@@ -12,6 +12,7 @@ interface MockApiServer {
 	restart: ReturnType<typeof vi.fn>;
 	getPort: ReturnType<typeof vi.fn>;
 	isStartupInProgress: ReturnType<typeof vi.fn>;
+	spawnedApi: ReturnType<typeof vi.fn>;
 	syncLeaderHealthMonitor: ReturnType<typeof vi.fn>;
 }
 
@@ -30,6 +31,7 @@ interface MockDashboard {
 	sendAutoTunnelState: ReturnType<typeof vi.fn>;
 	sendTunnelConfig: ReturnType<typeof vi.fn>;
 	sendPlacementState: ReturnType<typeof vi.fn>;
+	sendCursorProviderState: ReturnType<typeof vi.fn>;
 	show: ReturnType<typeof vi.fn>;
 }
 
@@ -70,7 +72,7 @@ const runtimeGetLeaderWindowIdMock = vi.fn<(state: RuntimeState) => string | nul
 const runtimePeekCommandMock = vi.fn<() => RuntimeCommand | null>();
 const runtimeReconcileOrphanedTunnelMock = vi.fn<(state?: RuntimeState) => Promise<RuntimeState>>();
 const runtimeRemoveCommandMock = vi.fn<(commandId: string) => Promise<RuntimeState>>();
-const prepareApiForBootstrapMock = vi.fn(() => Promise.resolve(runtimeReadMock()));
+const prepareApiForBootstrapMock = vi.fn((..._args: unknown[]) => Promise.resolve(runtimeReadMock()));
 const isProcessAliveMock = vi.fn<(pid: number | null) => boolean>(() => true);
 const isApiPortHealthyMock = vi.fn<(port: number) => Promise<boolean>>(() => Promise.resolve(true));
 const resetApiForRestartMock = vi.fn<() => Promise<void>>(() => Promise.resolve());
@@ -111,7 +113,8 @@ vi.mock('vscode', () => {
 				public readonly pattern: string
 			) {}
 		},
-		MarkdownString: TestHelper.createMarkdownStringClass()
+		MarkdownString: TestHelper.createMarkdownStringClass(),
+		cursor: undefined
 	};
 });
 
@@ -154,6 +157,7 @@ vi.mock('src/dashboard', () => {
 			sendAutoTunnelState = vi.fn();
 			sendTunnelConfig = vi.fn();
 			sendPlacementState = vi.fn();
+			sendCursorProviderState = vi.fn();
 			pushLog = vi.fn();
 			setPort = vi.fn();
 			sendTunnelState = vi.fn();
@@ -193,6 +197,14 @@ vi.mock('src/tunnel-manager', () => {
 	};
 });
 
+const bridgeSocketConnectMock = vi.fn<(path: string) => Promise<unknown>>(() => Promise.reject(new Error('ENOENT')));
+
+vi.mock('src/cursor/bridge-socket-connector', () => {
+	return {
+		BridgeSocketConnector: { connect: (path: string) => bridgeSocketConnectMock(path) }
+	};
+});
+
 vi.mock('src/api-server', () => {
 	return {
 		ApiServer: class {
@@ -201,6 +213,7 @@ vi.mock('src/api-server', () => {
 			restart = apiServerRestartMock;
 			getPort = apiServerGetPortMock;
 			isStartupInProgress = apiServerIsStartupInProgressMock;
+			spawnedApi = vi.fn().mockReturnValue(false);
 			syncLeaderHealthMonitor = apiServerSyncLeaderHealthMonitorMock;
 		}
 	};
@@ -244,6 +257,7 @@ function createController(windowId: string): {
 		restart: vi.fn().mockResolvedValue(undefined),
 		getPort: vi.fn().mockReturnValue(null),
 		isStartupInProgress,
+		spawnedApi: vi.fn().mockReturnValue(false),
 		syncLeaderHealthMonitor: vi.fn()
 	};
 	const tunnelManager: MockTunnelManager = {
@@ -260,6 +274,7 @@ function createController(windowId: string): {
 		sendAutoTunnelState: vi.fn(),
 		sendTunnelConfig: vi.fn(),
 		sendPlacementState: vi.fn(),
+		sendCursorProviderState: vi.fn(),
 		show: vi.fn()
 	};
 	const statusBar = {
@@ -279,6 +294,7 @@ function createController(windowId: string): {
 
 	Object.assign(controller as object, {
 		windowId,
+		outputChannel: { appendLine: vi.fn() },
 		apiServer,
 		tunnelManager,
 		dashboard,
@@ -320,6 +336,8 @@ describe('ExtensionController', () => {
 	});
 
 	beforeEach(() => {
+		bridgeSocketConnectMock.mockReset();
+		bridgeSocketConnectMock.mockRejectedValue(new Error('ENOENT'));
 		createOutputChannelMock.mockClear();
 		createStatusBarItemMock.mockClear();
 		registerCommandMock.mockClear();
@@ -483,6 +501,45 @@ describe('ExtensionController', () => {
 
 		expect(resetApiForRestartMock).not.toHaveBeenCalled();
 		expect(apiServer.start).not.toHaveBeenCalled();
+	});
+
+	it('serves the cursor bridge over the socket of an api it adopted', async () => {
+		const { controller, apiServer } = createController('window-a');
+		const runtimeState = createRuntimeState(['window-a'], 47821);
+		runtimeReadMock.mockReturnValue(runtimeState);
+		runtimeGetLiveClientIdsMock.mockReturnValue(['window-a']);
+		runtimeTouchClientMock.mockResolvedValue(runtimeState);
+		runtimeGetLeaderWindowIdMock.mockReturnValue('window-a');
+		const socket = { connected: true, close: vi.fn() };
+		bridgeSocketConnectMock.mockResolvedValueOnce(socket);
+		const attach = vi.fn();
+		Object.assign(controller as object, { cursorBridge: { attach, cancelAll: vi.fn() } });
+
+		await getInternals(controller).syncFromRuntimeState();
+		await getInternals(controller).syncFromRuntimeState();
+
+		expect(bridgeSocketConnectMock).toHaveBeenCalledTimes(1);
+		expect(bridgeSocketConnectMock.mock.calls[0][0]).toMatch(/\.ungate\/cursor-bridge-47821\.sock$/);
+		expect(attach).toHaveBeenCalledWith(socket);
+
+		runtimeGetLeaderWindowIdMock.mockReturnValue('window-b');
+		await getInternals(controller).syncFromRuntimeState();
+		expect(socket.close).toHaveBeenCalledTimes(1);
+		expect(apiServer.start).not.toHaveBeenCalled();
+	});
+
+	it('keeps the ipc bridge of an api it spawned', async () => {
+		const { controller, apiServer } = createController('window-a');
+		const runtimeState = createRuntimeState(['window-a'], 47821);
+		runtimeReadMock.mockReturnValue(runtimeState);
+		runtimeGetLiveClientIdsMock.mockReturnValue(['window-a']);
+		runtimeTouchClientMock.mockResolvedValue(runtimeState);
+		runtimeGetLeaderWindowIdMock.mockReturnValue('window-a');
+		apiServer.spawnedApi.mockReturnValue(true);
+
+		await getInternals(controller).syncFromRuntimeState();
+
+		expect(bridgeSocketConnectMock).not.toHaveBeenCalled();
 	});
 
 	it('starts the api on activate bootstrap when leader has no port', async () => {

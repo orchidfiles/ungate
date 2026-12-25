@@ -1,7 +1,12 @@
 import { ModelMappings } from 'src/database/model-mappings';
 import { CompletionRequestTelemetry } from 'src/metrics';
 import { CompletionModelRouting } from 'src/orchestration/openai';
-import { ClaudeChatHandler, MiniMaxChatHandler, OpenAiMappedChatHandler } from 'src/orchestration/openai/provider-handlers';
+import {
+	ClaudeChatHandler,
+	CursorChatHandler,
+	MiniMaxChatHandler,
+	OpenAiMappedChatHandler
+} from 'src/orchestration/openai/provider-handlers';
 import { apiKeyAuth } from 'src/plugins/auth';
 import { logger } from 'src/utils/logger';
 
@@ -14,16 +19,24 @@ const plugin: FastifyPluginCallback = (app) => {
 	app.post('/v1/chat/completions', { onRequest: apiKeyAuth(config) }, async (request, reply) => {
 		try {
 			const openaiBody = request.body as OpenAIChatRequest;
-			const resolvedModel = ModelMappings.resolveForChatCompletion(openaiBody.model);
+			const resolvedModel = ModelMappings.resolveForChatCompletion(
+				openaiBody.model,
+				openaiBody.reasoning_effort ?? openaiBody.reasoning?.effort ?? null
+			);
 			const telemetry = CompletionRequestTelemetry.fromRequest(openaiBody, resolvedModel?.reasoningBudget);
 
-			// Branch order matters: MiniMax (mapping or name prefix) before DB-mapped OpenAI, then default Claude path.
+			// Branch order matters: MiniMax (mapping or name prefix) -> DB-mapped OpenAI -> DB-mapped Cursor -> default Claude.
+			// A Cursor mapping never falls through to Claude.
 			if (CompletionModelRouting.shouldRouteMiniMax(resolvedModel, openaiBody.model)) {
 				return MiniMaxChatHandler.handle(openaiBody, resolvedModel, reply, telemetry);
 			}
 
 			if (CompletionModelRouting.isOpenAiMapped(resolvedModel)) {
 				return OpenAiMappedChatHandler.handle(openaiBody, resolvedModel, reply, telemetry);
+			}
+
+			if (CompletionModelRouting.isCursorMapped(resolvedModel)) {
+				return CursorChatHandler.handle(openaiBody, resolvedModel, reply, telemetry);
 			}
 
 			return ClaudeChatHandler.handle(request, openaiBody, resolvedModel, reply, telemetry);
