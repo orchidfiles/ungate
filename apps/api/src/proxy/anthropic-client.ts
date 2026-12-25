@@ -314,6 +314,7 @@ class AnthropicClient {
 				failed.error = 'Client closed request';
 				failed.status = 499;
 				failed.errorType = 'client_closed_request';
+				failed.telemetry = { stopReason: 'aborted' };
 
 				return failed;
 			}
@@ -422,6 +423,13 @@ export async function proxyRequest(
 		error: { type: claudeResult.errorType ?? 'api_error', message: claudeResult.error }
 	};
 
+	let source: RequestSource = 'error';
+
+	// A client cancel is not an account failure, so the row keeps the provider as its source.
+	if (claudeResult.telemetry?.stopReason === 'aborted') {
+		source = 'claude';
+	}
+
 	const failed: ProxyResult = {
 		response: new Response(JSON.stringify(errorResponse), {
 			status: claudeResult.status,
@@ -429,7 +437,7 @@ export async function proxyRequest(
 		}),
 		context: {
 			model,
-			source: 'error',
+			source,
 			startTime,
 			reverseToolMapping: {},
 			inputTokens: 0,

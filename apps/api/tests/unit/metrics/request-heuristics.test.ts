@@ -46,6 +46,36 @@ describe('RequestHeuristics.compute', () => {
 		expect(a.sessionKey).not.toBe(b.sessionKey);
 	});
 
+	it('separates chats when the shared preamble is its own user message', () => {
+		const preamble = { role: 'user', content: '<user_info>OS linux</user_info>' };
+		const auth = { role: 'user', content: '<user_query>Refactor the auth module</user_query>' };
+		const billing = { role: 'user', content: '<user_query>Fix the billing page</user_query>' };
+		const a = RequestHeuristics.compute({ body: chat([preamble, auth]) });
+		const b = RequestHeuristics.compute({ body: chat([preamble, billing]) });
+		const later = RequestHeuristics.compute({
+			body: chat([preamble, auth, { role: 'assistant', content: 'done' }, billing])
+		});
+
+		expect(a.sessionKey).not.toBe(b.sessionKey);
+		expect(later.sessionKey).toBe(a.sessionKey);
+	});
+
+	it('keeps the session key when a prompt is resent before any reply', () => {
+		const first = { role: 'user', content: FIRST };
+		const retry = { role: 'user', content: '<user_query>try again</user_query>' };
+
+		expect(RequestHeuristics.compute({ body: chat([first, retry]) }).sessionKey).toBe(
+			RequestHeuristics.compute({ body: chat([first]) }).sessionKey
+		);
+	});
+
+	it('keeps the key of an untagged chat when a tagged prompt arrives later', () => {
+		const first = { role: 'user', content: 'plain question' };
+		const later = chat([first, { role: 'assistant', content: 'ok' }, { role: 'user', content: FIRST }]);
+
+		expect(RequestHeuristics.compute({ body: later }).sessionKey).toBe(RequestHeuristics.sessionKey('plain question'));
+	});
+
 	it('ignores whitespace differences in the first message', () => {
 		const a = RequestHeuristics.sessionKey('hello   world\n');
 		const b = RequestHeuristics.sessionKey(' hello world');

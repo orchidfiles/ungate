@@ -6,6 +6,7 @@ import type { OpenAIChatRequest, OpenAIMessage } from 'src/types/openai';
 /** Short user nudges that resume work the agent stopped on (truncation, error, cancel). */
 const CONTINUE_PATTERN = /^\s*(?:please\s+)?(continue|keep going|go on|resume|proceed|carry on)\b/i;
 const CONTINUE_MAX_LENGTH = 200;
+const USER_QUERY_PATTERN = /<user_query>([\s\S]*?)<\/user_query>/i;
 
 /** Previous outcomes in a session after which the next request is resuming interrupted work. */
 const INTERRUPTED_STOPS: ReadonlySet<string> = new Set<StopReason>(['max_tokens', 'error', 'aborted']);
@@ -24,15 +25,14 @@ export interface RequestHeuristicsInput {
 
 /**
  * Request-side usage heuristics. Cursor resends the whole conversation on every agent step, so the
- * first user message identifies an agent chat for its lifetime (until Cursor summarizes it). All
+ * opening prompt identifies an agent chat for its lifetime (until Cursor summarizes it). All
  * values are estimates and are labelled as such in the dashboard.
  */
 export class RequestHeuristics {
 	static compute(input: RequestHeuristicsInput): RequestTelemetry {
 		const messages = this.messages(input.body);
-		const firstUser = messages.find((message) => message.role === 'user');
-		const firstUserText = firstUser ? this.text(firstUser.content) : '';
-		const sessionKey = firstUserText ? this.sessionKey(firstUserText) : null;
+		const promptText = this.openingPrompt(messages);
+		const sessionKey = promptText ? this.sessionKey(promptText) : null;
 		const turnIndex = messages.filter((message) => message.role === 'assistant').length;
 		const last = messages.at(-1);
 		const nudged = last?.role === 'user' && turnIndex > 0 && this.isContinueNudge(this.text(last.content));
@@ -49,12 +49,12 @@ export class RequestHeuristics {
 	}
 
 	/**
-	 * Hashes the whole first user message: Cursor prepends a long shared preamble (rules,
-	 * `<user_info>`) to it, so a prefix alone would collide across unrelated chats. Model is left out
+	 * Hashes the whole opening prompt message: it can start with a long shared preamble (rules,
+	 * `<user_info>`), so a prefix alone would collide across unrelated chats. Model is left out
 	 * so switching models mid-chat stays one session.
 	 */
-	static sessionKey(firstUserText: string): string {
-		const normalized = firstUserText.replace(/\s+/g, ' ').trim();
+	static sessionKey(promptText: string): string {
+		const normalized = promptText.replace(/\s+/g, ' ').trim();
 
 		return createHash('sha256').update(normalized).digest('hex').slice(0, 24);
 	}
@@ -105,6 +105,19 @@ export class RequestHeuristics {
 		}
 	}
 
+	/**
+	 * Text of the message that opened the chat. The shared preamble can be a user message of its own,
+	 * so the first message with `<user_query>` wins over the first user message. Only messages before
+	 * the first reply count, otherwise the key would change as the chat grows.
+	 */
+	private static openingPrompt(messages: ChatLikeMessage[]): string {
+		const firstReply = messages.findIndex((message) => message.role === 'assistant');
+		const opening = firstReply === -1 ? messages : messages.slice(0, firstReply);
+		const texts = opening.filter((message) => message.role === 'user').map((message) => this.text(message.content));
+
+		return texts.find((text) => USER_QUERY_PATTERN.test(text)) ?? texts[0] ?? '';
+	}
+
 	private static messages(body: OpenAIChatRequest): ChatLikeMessage[] {
 		if (Array.isArray(body.messages) && body.messages.length > 0) {
 			return body.messages.map((message: OpenAIMessage) => ({ role: message.role, content: message.content }));
@@ -137,7 +150,7 @@ export class RequestHeuristics {
 
 	/** Cursor wraps the typed prompt in `<user_query>`; judge only what the user typed. */
 	private static stripCursorWrappers(text: string): string {
-		const match = /<user_query>([\s\S]*?)<\/user_query>/i.exec(text);
+		const match = USER_QUERY_PATTERN.exec(text);
 
 		return match?.[1] ?? text;
 	}

@@ -658,6 +658,7 @@ describe('ChatGPT Codex account fallback (OpenAiClient.proxy)', () => {
 		const aborted = await OpenAiClient.proxy(openAiBody, controller.signal);
 
 		expect(aborted.response.status).toBe(499);
+		expect(aborted.context).toMatchObject({ source: 'openai', telemetry: { stopReason: 'aborted' } });
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });

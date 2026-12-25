@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { RequestHeuristics } from 'src/metrics/request-heuristics';
 import openaiPlugin from 'src/routes/openai';
 
 import { withPlugin } from '../test-harness';
@@ -9,6 +10,7 @@ const proxyMiniMaxRequestMock = vi.fn();
 const proxyOpenAIRequestMock = vi.fn();
 const proxyRequestMock = vi.fn();
 const requestsRecordMock = vi.fn();
+const lastStopReasonMock = vi.fn();
 
 vi.mock('src/database/model-mappings', () => ({
 	ModelMappings: {
@@ -30,7 +32,8 @@ vi.mock('src/proxy/anthropic-client', () => ({
 
 vi.mock('src/database/requests', () => ({
 	Requests: {
-		record: (...args: unknown[]) => requestsRecordMock(...args)
+		record: (...args: unknown[]) => requestsRecordMock(...args),
+		lastStopReasonForSession: (...args: unknown[]) => lastStopReasonMock(...args)
 	}
 }));
 
@@ -120,6 +123,89 @@ describe('routes-openai', () => {
 		expect(response.headers['openai-version']).toBe('2020-10-01');
 		await app.close();
 	});
+
+	it.each([
+		{ stopReason: 'aborted', status: 499, source: 'openai' },
+		{ stopReason: 'error', status: 429, source: 'error' }
+	])('records an OpenAI request that ended as $stopReason with source $source', async ({ stopReason, status, source }) => {
+		resolveForChatCompletionMock.mockReturnValueOnce({ provider: 'openai', upstreamModel: 'gpt-up' });
+		proxyOpenAIRequestMock.mockResolvedValueOnce({
+			response: new Response(JSON.stringify({ error: { message: 'ended early' } }), { status }),
+			context: { startTime: Date.now(), model: 'gpt-up', source: 'openai', reverseToolMapping: {}, telemetry: { stopReason } }
+		});
+
+		const app = await withPlugin(openaiPlugin, { apiKey: 'secret' });
+		await app.inject({
+			method: 'POST',
+			url: '/v1/chat/completions',
+			headers: { 'x-api-key': 'secret' },
+			payload: { model: 'gpt-5.4', messages: [{ role: 'user', content: 'hi' }], stream: true }
+		});
+
+		expect(requestsRecordMock).toHaveBeenCalledTimes(1);
+		expect(requestsRecordMock.mock.calls[0][0]).toMatchObject({ source, stopReason });
+		await app.close();
+	});
+
+	it.each([
+		{ provider: 'claude', proxyMock: proxyRequestMock, previous: 'max_tokens', continuation: true },
+		{ provider: 'claude', proxyMock: proxyRequestMock, previous: 'end_turn', continuation: false },
+		{ provider: 'openai', proxyMock: proxyOpenAIRequestMock, previous: 'max_tokens', continuation: true },
+		{ provider: 'openai', proxyMock: proxyOpenAIRequestMock, previous: 'end_turn', continuation: false },
+		{ provider: 'minimax', proxyMock: proxyMiniMaxRequestMock, previous: 'max_tokens', continuation: true },
+		{ provider: 'minimax', proxyMock: proxyMiniMaxRequestMock, previous: 'end_turn', continuation: false }
+	])(
+		'records request telemetry for $provider after $previous with continuation=$continuation',
+		async ({ provider, proxyMock, previous, continuation }) => {
+			const sessionKey = RequestHeuristics.sessionKey('first prompt');
+			resolveForChatCompletionMock.mockReturnValueOnce({ provider, upstreamModel: 'up', reasoningBudget: 'high' });
+			lastStopReasonMock.mockReturnValueOnce(previous);
+			proxyMock.mockResolvedValueOnce({
+				response: new Response(
+					JSON.stringify({
+						id: 'msg_1',
+						type: 'message',
+						role: 'assistant',
+						model: 'up',
+						stop_reason: 'end_turn',
+						content: [{ type: 'text', text: 'done' }],
+						usage: { input_tokens: 1, output_tokens: 2 }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				),
+				context: { startTime: Date.now(), model: 'up', source: provider, reverseToolMapping: {} }
+			});
+
+			const app = await withPlugin(openaiPlugin, { apiKey: 'secret' });
+			const response = await app.inject({
+				method: 'POST',
+				url: '/v1/chat/completions',
+				headers: { 'x-api-key': 'secret' },
+				payload: {
+					model: 'alias',
+					messages: [
+						{ role: 'user', content: 'first prompt' },
+						{ role: 'assistant', content: 'reply' },
+						{ role: 'user', content: 'next' }
+					],
+					stream: false
+				}
+			});
+
+			expect(response.statusCode).toBe(200);
+			expect(lastStopReasonMock).toHaveBeenCalledWith(sessionKey);
+			expect(requestsRecordMock).toHaveBeenCalledTimes(1);
+			expect(requestsRecordMock.mock.calls[0][0]).toMatchObject({
+				source: provider,
+				sessionKey,
+				turnIndex: 1,
+				messageCount: 3,
+				continuation,
+				reasoningTier: 'high'
+			});
+			await app.close();
+		}
+	);
 
 	it('routes to mapped openai and returns JSON success with reasoning forwarded upstream', async () => {
 		resolveForChatCompletionMock.mockReturnValueOnce({
@@ -291,6 +377,33 @@ describe('routes-openai', () => {
 		expect(response.json().error.type).toBe('invalid_request_error');
 		await app.close();
 	});
+
+	it.each([
+		{ stopReason: 'aborted', status: 499, source: 'claude', telemetry: { stopReason: 'aborted' } },
+		{ stopReason: 'error', status: 429, source: 'error', telemetry: undefined }
+	])(
+		'records a Claude request that ended as $stopReason with source $source',
+		async ({ stopReason, status, source, telemetry }) => {
+			resolveForChatCompletionMock.mockReturnValueOnce(null);
+			proxyRequestMock.mockResolvedValueOnce({
+				response: new Response(JSON.stringify({ error: { message: 'ended early', type: 'api_error' } }), { status }),
+				context: { startTime: Date.now(), model: 'claude-sonnet-4-6', source, reverseToolMapping: {}, telemetry }
+			});
+
+			const app = await withPlugin(openaiPlugin, { apiKey: 'secret' });
+			const response = await app.inject({
+				method: 'POST',
+				url: '/v1/chat/completions',
+				headers: { 'x-api-key': 'secret' },
+				payload: { model: 'claude-4.6-sonnet', messages: [{ role: 'user', content: 'hi' }], stream: true }
+			});
+
+			expect(response.statusCode).toBe(status);
+			expect(requestsRecordMock).toHaveBeenCalledTimes(1);
+			expect(requestsRecordMock.mock.calls[0][0]).toMatchObject({ source, stopReason });
+			await app.close();
+		}
+	);
 
 	it('handles a non-JSON claude error body without crashing', async () => {
 		resolveForChatCompletionMock.mockReturnValueOnce(null);

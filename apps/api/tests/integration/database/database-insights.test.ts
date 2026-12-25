@@ -142,6 +142,128 @@ describe('Analytics.getInsights', () => {
 		expect(stops).toEqual({ max_tokens: 1, tool_use: 1, end_turn: 2, error: 1 });
 	});
 
+	it('counts rotation reasons only inside the period', () => {
+		const limited: Partial<RequestRecord> = { source: 'error', stopReason: 'error', error: 'limit', attempts: 1 };
+		row(-600, { ...limited, rotationReason: 'seven_day' });
+		row(0, { ...limited, rotationReason: 'five_hour' });
+		row(600, { ...limited, rotationReason: 'seven_day' });
+
+		const insights = Analytics.getInsights('hour', BASE - 60_000, BASE + 60_000);
+
+		expect(insights.rotation.byReason).toEqual([{ key: 'five_hour', count: 1 }]);
+	});
+
+	it.each(['first', 'last'])('ignores a failed %s request when measuring context growth', (position) => {
+		const failed: Partial<RequestRecord> = { source: 'error', inputTokens: 0, outputTokens: 0, stopReason: 'error' };
+		const turns: Partial<RequestRecord>[] = [{ inputTokens: 1000 }, { inputTokens: 3000 }];
+
+		if (position === 'first') {
+			turns.unshift(failed);
+		} else {
+			turns.push(failed);
+		}
+
+		turns.forEach((turn, index) => {
+			row(index, { sessionKey: 'grow', turnIndex: index, ...turn });
+		});
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.sessions.medianGrowthPerTurn).toBe(2000);
+		expect(insights.sessions.top[0].turns).toBe(3);
+	});
+
+	it.each<[string, Partial<RequestRecord>]>([
+		['failed after reporting its input', { source: 'error', inputTokens: 7, stopReason: 'error' }],
+		['cancelled before reporting its input', { inputTokens: 0, stopReason: 'aborted' }]
+	])('ignores a last request that was %s when measuring context growth', (_name, last) => {
+		row(0, { sessionKey: 'grow', turnIndex: 0, inputTokens: 1000 });
+		row(1, { sessionKey: 'grow', turnIndex: 1, inputTokens: 3000 });
+		row(2, { sessionKey: 'grow', turnIndex: 2, ...last });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.sessions.medianGrowthPerTurn).toBe(2000);
+	});
+
+	it('leaves failed requests out of the context samples', () => {
+		row(0, { sessionKey: 'grow', turnIndex: 0, inputTokens: 1000 });
+		row(1, { sessionKey: 'grow', turnIndex: 1, inputTokens: 3000 });
+		row(2, { sessionKey: 'grow', turnIndex: 2, source: 'error', inputTokens: 7, stopReason: 'error' });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.sessions.contextSamples).toEqual([
+			{ turnIndex: 1, inputTokens: 3000 },
+			{ turnIndex: 0, inputTokens: 1000 }
+		]);
+	});
+
+	it.each([
+		['first', 0],
+		['last', 1]
+	])('measures context growth when a failed request shares the timestamp of the %s one', (_position, turn) => {
+		// Inserted first, so an unfiltered lookup by timestamp would pick the failed row.
+		row(turn, { sessionKey: 'grow', turnIndex: turn, source: 'error', inputTokens: 7, stopReason: 'error' });
+		row(0, { sessionKey: 'grow', turnIndex: 0, inputTokens: 1000 });
+		row(1, { sessionKey: 'grow', turnIndex: 1, inputTokens: 3000 });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.sessions.medianGrowthPerTurn).toBe(2000);
+	});
+
+	it('has no context growth for a session with a single turn', () => {
+		row(0, { sessionKey: 'single', turnIndex: 0, inputTokens: 1000 });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.sessions.medianGrowthPerTurn).toBeNull();
+	});
+
+	it('has no context growth when every request of a session failed', () => {
+		row(0, { sessionKey: 'dead', turnIndex: 0, source: 'error', inputTokens: 0, stopReason: 'error' });
+		row(1, { sessionKey: 'dead', turnIndex: 1, source: 'error', inputTokens: 0, stopReason: 'error' });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.sessions.medianGrowthPerTurn).toBeNull();
+	});
+
+	it('keeps client cancellations out of account errors and latency percentiles', () => {
+		seedAccounts();
+		row(0, { accountId: 'acct-a', latencyMs: 1000 });
+		row(1, { accountId: 'acct-a', latencyMs: 5, stopReason: 'aborted', error: 'Client cancelled stream' });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.accounts[0]).toMatchObject({ requests: 2, errors: 0 });
+		expect(insights.rotation.errorsByType).toEqual([]);
+		expect(insights.models[0]).toMatchObject({ requests: 2, latencyP50: 1000 });
+	});
+
+	it('takes latency percentiles from finished requests only', () => {
+		row(0, { latencyMs: 1000 });
+		row(1, { latencyMs: 3000 });
+		row(2, { latencyMs: 9000, stopReason: 'aborted' });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.models[0]).toMatchObject({ requests: 3, latencyP50: 1000, latencyP95: 3000 });
+	});
+
+	it.each([
+		['hour', '2026-11-02 12:05'],
+		['day', '2026-11-02 12:00'],
+		['all', '2026-11-02']
+	] as const)('groups the %s period into buckets like %s', (period, bucket) => {
+		row(5, {});
+
+		const insights = Analytics.getInsights(period, BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.tokenMix.map((point) => point.bucket)).toEqual([bucket]);
+	});
+
 	it('returns empty aggregates when nothing was recorded', () => {
 		const insights = Analytics.getInsights('day', 0, Date.now());
 

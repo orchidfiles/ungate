@@ -7,6 +7,7 @@ import { DEFAULT_STREAM_TIMING } from './openai-stream-handler';
 import { SseKeepalive } from './sse-keepalive';
 
 import type { RequestContext, StreamResult } from '../types/proxy';
+import type { RequestSource, StopReason } from '@ungate/shared';
 
 type MiniMaxStreamState = 'content' | 'thinking';
 
@@ -179,6 +180,41 @@ export class MiniMaxStreamHandler {
 	}): ReadableStream {
 		const { reader, streamId, modelName, context, keepaliveIntervalMs } = options;
 		let cancelled = false;
+		let recorded = false;
+		let usage:
+			| {
+					prompt_tokens: number;
+					completion_tokens: number;
+					total_tokens: number;
+			  }
+			| undefined;
+		let firstTokenAt: number | null = null;
+		let reasoningChars = 0;
+		const toolNames: string[] = [];
+
+		/** Writes the stream's single analytics row; a cancel after completion adds nothing. */
+		const recordOutcome = (source: RequestSource, stopReason: StopReason, error: string | null = null) => {
+			if (recorded) {
+				return;
+			}
+
+			recorded = true;
+			Requests.record({
+				...context.telemetry,
+				model: modelName,
+				source,
+				inputTokens: usage?.prompt_tokens ?? 0,
+				outputTokens: usage?.completion_tokens ?? 0,
+				stream: true,
+				latencyMs: Date.now() - context.startTime,
+				stopReason,
+				toolCallCount: toolNames.length,
+				toolNames,
+				reasoningChars: reasoningChars || null,
+				firstTokenMs: firstTokenAt ? firstTokenAt - context.startTime : null,
+				error
+			});
+		};
 
 		return new ReadableStream({
 			async start(controller) {
@@ -189,18 +225,8 @@ export class MiniMaxStreamHandler {
 				let finishReason: 'stop' | 'length' | 'tool_calls' | null = null;
 				let sawDone = false;
 				const pendingToolCalls: Record<string, unknown>[] = [];
-				let usage:
-					| {
-							prompt_tokens: number;
-							completion_tokens: number;
-							total_tokens: number;
-					  }
-					| undefined;
 				let streamState: MiniMaxStreamState = 'content';
 				let pendingTag = '';
-				let firstTokenAt: number | null = null;
-				let reasoningChars = 0;
-				const toolNames: string[] = [];
 
 				const safeEnqueue = (chunk: string) => {
 					try {
@@ -352,25 +378,14 @@ export class MiniMaxStreamHandler {
 						safeEnqueue(buildUsageChunk(streamId, modelName, usage));
 					}
 
-					Requests.record({
-						...context.telemetry,
-						model: modelName,
-						source: 'minimax',
-						inputTokens: usage?.prompt_tokens ?? 0,
-						outputTokens: usage?.completion_tokens ?? 0,
-						stream: true,
-						latencyMs: Date.now() - context.startTime,
-						stopReason: RequestHeuristics.normalizeStopReason(finishReason ?? (toolNames.length > 0 ? 'tool_calls' : 'stop')),
-						toolCallCount: toolNames.length,
-						toolNames,
-						reasoningChars: reasoningChars || null,
-						firstTokenMs: firstTokenAt ? firstTokenAt - context.startTime : null
-					});
+					recordOutcome('minimax', RequestHeuristics.normalizeStopReason(finalReason));
 
 					safeEnqueue('data: [DONE]\n\n');
 				} catch (error) {
 					if (!cancelled) {
 						logger.error(`MiniMax stream processing failed: ${String(error)}`);
+						recordOutcome('error', 'error', `Stream processing failed: ${String(error)}`.slice(0, 500));
+
 						try {
 							controller.error(error);
 						} catch {
@@ -400,6 +415,7 @@ export class MiniMaxStreamHandler {
 			},
 			cancel(reason) {
 				cancelled = true;
+				recordOutcome('minimax', 'aborted', 'Client cancelled stream');
 
 				return reader.cancel(reason).catch(() => {});
 			}

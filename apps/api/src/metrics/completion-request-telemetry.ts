@@ -1,9 +1,28 @@
 import { Requests } from 'src/database/requests';
+import { logger } from 'src/utils/logger';
 
-import type { RequestRecord } from '@ungate/shared';
+import { RequestHeuristics } from './request-heuristics';
+
+import type { RequestRecord, RequestTelemetry } from '@ungate/shared';
 import type { FastifyReply } from 'fastify';
+import type { OpenAIChatRequest } from 'src/types/openai';
 
 export class CompletionRequestTelemetry {
+	/** Session, turn and continuation estimates. Never throws: telemetry must not block a completion. */
+	static fromRequest(body: OpenAIChatRequest, reasoningTier: string | null | undefined): RequestTelemetry {
+		try {
+			return RequestHeuristics.compute({
+				body,
+				reasoningTier,
+				previousStopReason: (sessionKey) => Requests.lastStopReasonForSession(sessionKey)
+			});
+		} catch (error) {
+			logger.error(`Request heuristics failed: ${String(error)}`);
+
+			return {};
+		}
+	}
+
 	static recordAndApplyProxyHeaders(reply: FastifyReply, latencyMs: number, record: RequestRecord): number {
 		const requestId = this.record(record);
 		this.applyProxyHeaders(reply, latencyMs);

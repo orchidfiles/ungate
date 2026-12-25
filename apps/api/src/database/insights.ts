@@ -1,9 +1,10 @@
+import { InsightsStats } from './insights-stats';
+
 import type {
 	AccountInsight,
 	AccountSeriesPoint,
 	CacheHitPoint,
 	CauseSeriesPoint,
-	ContextGrowthPoint,
 	ContextSample,
 	ContinuationCause,
 	CountByKey,
@@ -20,7 +21,6 @@ import type { Database as DatabaseType } from 'better-sqlite3';
 const TOP_SESSIONS = 20;
 const TOP_TOOLS = 15;
 const TOP_ERRORS = 10;
-const MAX_TURN_FOR_GROWTH = 60;
 const CONTEXT_SAMPLE_LIMIT = 1500;
 /** Latency percentiles are computed over at most this many recent rows per model/tier. */
 const LATENCY_SAMPLE_LIMIT = 2000;
@@ -37,60 +37,20 @@ const TURN_BINS: { key: string; max: number }[] = [
 /** Rows written after migration `_0013` carry `stop_reason`; older rows are "not tracked". */
 const TRACKED = 'stop_reason IS NOT NULL';
 
-export function bucketSql(period: Period): string {
-	const ts = "datetime(timestamp / 1000, 'unixepoch')";
-
-	if (period === 'hour') return `strftime('%Y-%m-%d %H:%M', ${ts})`;
-	if (period === 'day') return `strftime('%Y-%m-%d %H:00', ${ts})`;
-
-	return `strftime('%Y-%m-%d', ${ts})`;
-}
-
-function percentile(sorted: number[], p: number): number | null {
-	if (sorted.length === 0) return null;
-	const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1));
-
-	return sorted[index];
-}
-
-function median(values: number[]): number | null {
-	if (values.length === 0) return null;
-	const sorted = [...values].sort((a, b) => a - b);
-	const mid = Math.floor(sorted.length / 2);
-
-	return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-/** 1 − Gini over token shares: 1 = perfectly even pool, → 0 = one account does all the work. */
-export function poolBalance(tokens: number[]): number | null {
-	const values = tokens.filter((value) => value >= 0);
-	const total = values.reduce((sum, value) => sum + value, 0);
-	if (values.length < 2 || total === 0) return null;
-
-	const sorted = [...values].sort((a, b) => a - b);
-	const n = sorted.length;
-	const weighted = sorted.reduce((sum, value, index) => sum + (index + 1) * value, 0);
-	const gini = (2 * weighted) / (n * total) - (n + 1) / n;
-	// Normalize so the maximum possible Gini for n accounts ((n-1)/n) maps to 0.
-	const normalized = gini / ((n - 1) / n);
-
-	return Math.max(0, Math.min(1, 1 - normalized));
-}
-
-/** Groups error text by its leading phrase (before ':' / '(' / digits) so similar errors aggregate. */
-export function errorKey(error: string): string {
-	const head = error
-		.split(/[:(\n]/)[0]
-		.replace(/\b\d[\d.,]*\b/g, 'N')
-		.replace(/\s+/g, ' ')
-		.trim();
-
-	return (head || 'error').slice(0, 80);
-}
+/** Rows with a known prompt size; failed and early-cancelled requests are stored with 0 input tokens. */
+const MEASURED = "source != 'error' AND input_tokens > 0";
 
 interface Range {
 	since: number;
 	until: number;
+}
+
+/** The turn and input bounds cover measured requests only; null when the session has none. */
+interface SessionRow extends SessionInsight {
+	minTurn: number | null;
+	maxTurn: number | null;
+	firstInput: number | null;
+	lastInput: number | null;
 }
 
 export class UsageInsightsQuery {
@@ -125,7 +85,7 @@ export class UsageInsightsQuery {
 				sessions: sessions.count,
 				avgTokensPerSession: sessions.count > 0 ? sessions.totalTokens / sessions.count : null,
 				continuationRate: sessions.count > 0 ? continuations.sessionsWithContinuation / sessions.count : null,
-				poolBalance: poolBalance(largestPool),
+				poolBalance: InsightsStats.poolBalance(largestPool),
 				rotatedRequests: totals.rotated,
 				avgToolCalls: totals.tracked > 0 ? totals.toolCalls / totals.tracked : null
 			},
@@ -142,7 +102,6 @@ export class UsageInsightsQuery {
 			sessions: {
 				top: sessions.top,
 				turnsHistogram: sessions.histogram,
-				contextGrowth: this.contextGrowth(),
 				contextSamples: this.contextSamples(),
 				medianGrowthPerTurn: sessions.medianGrowthPerTurn
 			},
@@ -153,7 +112,16 @@ export class UsageInsightsQuery {
 	}
 
 	private where(extra?: string): string {
-		return `timestamp >= @since AND timestamp <= @until${extra ? ` AND ${extra}` : ''}`;
+		return `timestamp >= @since AND timestamp <= @until${extra ? ` AND (${extra})` : ''}`;
+	}
+
+	private bucketSql(): string {
+		const ts = "datetime(timestamp / 1000, 'unixepoch')";
+
+		if (this.period === 'hour') return `strftime('%Y-%m-%d %H:%M', ${ts})`;
+		if (this.period === 'day') return `strftime('%Y-%m-%d %H:00', ${ts})`;
+
+		return `strftime('%Y-%m-%d', ${ts})`;
 	}
 
 	private all<T>(query: string): T[] {
@@ -204,7 +172,7 @@ export class UsageInsightsQuery {
 	private tokenMix(): TokenMixPoint[] {
 		return this.all<TokenMixPoint>(`
 			SELECT
-				${bucketSql(this.period)} AS bucket,
+				${this.bucketSql()} AS bucket,
 				SUM(CASE WHEN cache_reported = 1
 					THEN MAX(input_tokens - cache_read_tokens - cache_creation_tokens, 0) ELSE 0 END) AS uncachedInput,
 				SUM(cache_read_tokens) AS cacheRead,
@@ -221,7 +189,7 @@ export class UsageInsightsQuery {
 
 	private cacheHitRate(): CacheHitPoint[] {
 		const rows = this.all<{ bucket: string; model: string; cacheRead: number; input: number }>(`
-			SELECT ${bucketSql(this.period)} AS bucket, model,
+			SELECT ${this.bucketSql()} AS bucket, model,
 				SUM(cache_read_tokens) AS cacheRead, SUM(input_tokens) AS input
 			FROM requests WHERE ${this.where('cache_reported = 1')}
 			GROUP BY bucket, model ORDER BY bucket ASC
@@ -280,7 +248,7 @@ export class UsageInsightsQuery {
 
 	private accountSeries(): AccountSeriesPoint[] {
 		return this.all<AccountSeriesPoint>(`
-			SELECT ${bucketSql(this.period)} AS bucket, account_id AS accountId, SUM(input_tokens + output_tokens) AS tokens
+			SELECT ${this.bucketSql()} AS bucket, account_id AS accountId, SUM(input_tokens + output_tokens) AS tokens
 			FROM requests WHERE ${this.where('account_id IS NOT NULL')}
 			GROUP BY bucket, account_id ORDER BY bucket ASC
 		`);
@@ -288,7 +256,7 @@ export class UsageInsightsQuery {
 
 	private rotationSeries(): RotationPoint[] {
 		return this.all<RotationPoint>(`
-			SELECT ${bucketSql(this.period)} AS bucket,
+			SELECT ${this.bucketSql()} AS bucket,
 				SUM(CASE WHEN attempts > 1 THEN 1 ELSE 0 END) AS rotated,
 				SUM(CASE WHEN source = 'error' THEN 1 ELSE 0 END) AS errors,
 				SUM(CASE WHEN continuation = 1 THEN 1 ELSE 0 END) AS continuations,
@@ -315,7 +283,7 @@ export class UsageInsightsQuery {
 		const grouped = new Map<string, number>();
 
 		for (const row of rows) {
-			const key = errorKey(row.error);
+			const key = InsightsStats.errorKey(row.error);
 			grouped.set(key, (grouped.get(key) ?? 0) + row.count);
 		}
 
@@ -349,7 +317,7 @@ export class UsageInsightsQuery {
 		`);
 		const latencyStmt = this.sqlite.prepare(`
 			SELECT latency_ms AS latency, first_token_ms AS firstToken FROM requests
-			WHERE ${this.where("source != 'error'")} AND model = @model AND reasoning_tier IS @tier
+			WHERE ${this.where("source != 'error' AND stop_reason IS NOT 'aborted'")} AND model = @model AND reasoning_tier IS @tier
 			ORDER BY timestamp DESC LIMIT ${LATENCY_SAMPLE_LIMIT}
 		`);
 
@@ -370,10 +338,10 @@ export class UsageInsightsQuery {
 				reasoningTokens: row.reasoningTokens,
 				reasoningChars: row.reasoningChars,
 				cacheHitRate: row.cacheInput ? (row.cacheRead ?? 0) / row.cacheInput : null,
-				latencyP50: percentile(latencies, 0.5),
-				latencyP95: percentile(latencies, 0.95),
-				firstTokenP50: percentile(firstTokens, 0.5),
-				firstTokenP95: percentile(firstTokens, 0.95)
+				latencyP50: InsightsStats.percentile(latencies, 0.5),
+				latencyP95: InsightsStats.percentile(latencies, 0.95),
+				firstTokenP50: InsightsStats.percentile(firstTokens, 0.5),
+				firstTokenP95: InsightsStats.percentile(firstTokens, 0.95)
 			};
 		});
 	}
@@ -385,13 +353,15 @@ export class UsageInsightsQuery {
 		histogram: CountByKey[];
 		medianGrowthPerTurn: number | null;
 	} {
-		const rows = this.all<SessionInsight & { firstInput: number; lastInput: number; minTurn: number; maxTurn: number }>(`
+		const rows = this.all<SessionRow>(`
 			WITH s AS (
 				SELECT session_key,
 					COUNT(*) AS requests,
 					MAX(turn_index) + 1 AS turns,
-					MIN(turn_index) AS minTurn,
-					MAX(turn_index) AS maxTurn,
+					MIN(CASE WHEN ${MEASURED} THEN turn_index END) AS minTurn,
+					MAX(CASE WHEN ${MEASURED} THEN turn_index END) AS maxTurn,
+					MIN(CASE WHEN ${MEASURED} THEN timestamp END) AS firstMeasured,
+					MAX(CASE WHEN ${MEASURED} THEN timestamp END) AS lastMeasured,
 					SUM(input_tokens + output_tokens) AS totalTokens,
 					MAX(input_tokens) AS maxInputTokens,
 					SUM(CASE WHEN continuation = 1 THEN 1 ELSE 0 END) AS continuations,
@@ -404,8 +374,10 @@ export class UsageInsightsQuery {
 			)
 			SELECT s.session_key AS sessionKey, s.*,
 				(SELECT model FROM requests r WHERE r.session_key = s.session_key AND r.timestamp = s.lastSeen LIMIT 1) AS model,
-				(SELECT input_tokens FROM requests r WHERE r.session_key = s.session_key AND r.timestamp = s.firstSeen LIMIT 1) AS firstInput,
-				(SELECT input_tokens FROM requests r WHERE r.session_key = s.session_key AND r.timestamp = s.lastSeen LIMIT 1) AS lastInput
+				(SELECT input_tokens FROM requests r
+					WHERE r.session_key = s.session_key AND r.timestamp = s.firstMeasured AND ${MEASURED} LIMIT 1) AS firstInput,
+				(SELECT input_tokens FROM requests r
+					WHERE r.session_key = s.session_key AND r.timestamp = s.lastMeasured AND ${MEASURED} LIMIT 1) AS lastInput
 			FROM s
 			ORDER BY s.totalTokens DESC
 		`);
@@ -417,7 +389,14 @@ export class UsageInsightsQuery {
 			totalTokens += row.totalTokens;
 			const bin = TURN_BINS.findIndex((candidate) => row.turns <= candidate.max);
 			histogram[bin === -1 ? histogram.length - 1 : bin].count++;
-			if (row.maxTurn > row.minTurn) growth.push((row.lastInput - row.firstInput) / (row.maxTurn - row.minTurn));
+
+			if (row.minTurn === null || row.maxTurn === null || row.firstInput === null || row.lastInput === null) {
+				continue;
+			}
+
+			if (row.maxTurn > row.minTurn) {
+				growth.push((row.lastInput - row.firstInput) / (row.maxTurn - row.minTurn));
+			}
 		}
 
 		return {
@@ -437,37 +416,21 @@ export class UsageInsightsQuery {
 				toolCalls: row.toolCalls
 			})),
 			histogram,
-			medianGrowthPerTurn: median(growth)
+			medianGrowthPerTurn: InsightsStats.median(growth)
 		};
-	}
-
-	private contextGrowth(): ContextGrowthPoint[] {
-		const rows = this.all<{ turnIndex: number; inputTokens: number }>(`
-			SELECT turn_index AS turnIndex, input_tokens AS inputTokens FROM requests
-			WHERE ${this.where(`turn_index IS NOT NULL AND turn_index <= ${MAX_TURN_FOR_GROWTH} AND source != 'error' AND input_tokens > 0`)}
-		`);
-		const byTurn = new Map<number, number[]>();
-
-		for (const row of rows) {
-			byTurn.set(row.turnIndex, [...(byTurn.get(row.turnIndex) ?? []), row.inputTokens]);
-		}
-
-		return [...byTurn.entries()]
-			.sort((a, b) => a[0] - b[0])
-			.map(([turnIndex, values]) => ({ turnIndex, medianInputTokens: median(values) ?? 0, samples: values.length }));
 	}
 
 	private contextSamples(): ContextSample[] {
 		return this.all<ContextSample>(`
 			SELECT turn_index AS turnIndex, input_tokens AS inputTokens FROM requests
-			WHERE ${this.where("turn_index IS NOT NULL AND source != 'error' AND input_tokens > 0")}
+			WHERE ${this.where(`turn_index IS NOT NULL AND ${MEASURED}`)}
 			ORDER BY timestamp DESC LIMIT ${CONTEXT_SAMPLE_LIMIT}
 		`);
 	}
 
 	private stopReasons(): StopReasonPoint[] {
 		return this.all<StopReasonPoint>(`
-			SELECT ${bucketSql(this.period)} AS bucket, stop_reason AS reason, COUNT(*) AS count
+			SELECT ${this.bucketSql()} AS bucket, stop_reason AS reason, COUNT(*) AS count
 			FROM requests WHERE ${this.where(TRACKED)}
 			GROUP BY bucket, stop_reason ORDER BY bucket ASC
 		`);
@@ -495,7 +458,7 @@ export class UsageInsightsQuery {
 				FROM requests
 				WHERE session_key IS NOT NULL AND timestamp <= @until
 			)
-			SELECT ${bucketSql(this.period)} AS bucket, session_key AS sessionKey, previous
+			SELECT ${this.bucketSql()} AS bucket, session_key AS sessionKey, previous
 			FROM ordered
 			WHERE continuation = 1 AND timestamp >= @since
 			ORDER BY timestamp ASC

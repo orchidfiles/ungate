@@ -392,7 +392,65 @@ describe('streaming-minimax-stream-handler', () => {
 		expect(upstreamCancel).toHaveBeenCalledTimes(1);
 	});
 
-	it('cancels the upstream reader and does not record a cancelled request as complete', async () => {
+	it.each([
+		['text cut by EOF', ['data: {"choices":[{"delta":{"content":"partial"}}]}'], 'max_tokens'],
+		[
+			'tool call cut by EOF',
+			['data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Write","arguments":"{"}}]}}]}'],
+			'max_tokens'
+		],
+		[
+			'stop with a pending tool call',
+			[
+				'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Write","arguments":"{"}}]}}]}',
+				'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+				'data: [DONE]'
+			],
+			'max_tokens'
+		],
+		['normal stop', ['data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}', 'data: [DONE]'], 'end_turn']
+	])('records the same outcome the client received: %s', async (_name, lines, stopReason) => {
+		const { stream } = MiniMaxStreamHandler.createStreamResponse(createResponseWithSse(lines), 'outcome', 'minimax-model', {
+			model: 'minimax-model',
+			source: 'minimax',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+		await readStream(stream);
+
+		expect(recordMock).toHaveBeenCalledTimes(1);
+		expect(recordMock.mock.calls[0][0]).toMatchObject({ source: 'minimax', stopReason });
+	});
+
+	it('records one error row when the upstream connection breaks mid-stream', async () => {
+		let upstream: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const response = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					upstream = controller;
+					controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n'));
+				}
+			})
+		);
+		const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'broken', 'minimax-model', {
+			model: 'minimax-model',
+			source: 'minimax',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+		const reader = stream.getReader();
+		await reader.read();
+		upstream!.error(new Error(`terminated ${'x'.repeat(600)}`));
+		await expect(reader.closed).rejects.toThrow('terminated');
+
+		expect(recordMock).toHaveBeenCalledTimes(1);
+		const row = recordMock.mock.calls[0][0] as { error: string };
+		expect(row).toMatchObject({ source: 'error', stopReason: 'error' });
+		expect(row.error).toContain('Stream processing failed: Error: terminated');
+		expect(row.error).toHaveLength(500);
+	});
+
+	it('cancels the upstream reader and records a cancelled request once as aborted', async () => {
 		const upstreamCancel = vi.fn();
 		const response = new Response(
 			new ReadableStream<Uint8Array>({
@@ -413,7 +471,74 @@ describe('streaming-minimax-stream-handler', () => {
 		await reader.cancel('client abort');
 
 		expect(upstreamCancel).toHaveBeenCalledWith('client abort');
-		expect(recordMock).not.toHaveBeenCalled();
+		expect(recordMock).toHaveBeenCalledTimes(1);
+		expect(recordMock.mock.calls[0][0]).toMatchObject({
+			source: 'minimax',
+			stopReason: 'aborted',
+			error: 'Client cancelled stream'
+		});
+	});
+
+	it.each([
+		{ outcome: 'completed', stopReason: 'tool_use' },
+		{ outcome: 'cancelled', stopReason: 'aborted' }
+	])('records usage, tools, reasoning and request telemetry of a $outcome stream', async ({ outcome, stopReason }) => {
+		const encoder = new TextEncoder();
+		const flush = () => new Promise((resolve) => setImmediate(resolve));
+		const startTime = Date.UTC(2026, 10, 2, 12, 0, 0);
+		let upstream: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const response = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					upstream = controller;
+				}
+			})
+		);
+		vi.useFakeTimers({ toFake: ['Date'], now: startTime });
+
+		try {
+			const { stream } = MiniMaxStreamHandler.createStreamResponse(response, 'fields', 'minimax-model', {
+				model: 'minimax-model',
+				source: 'minimax',
+				startTime,
+				reverseToolMapping: {},
+				telemetry: { sessionKey: 'sess', turnIndex: 3 }
+			});
+
+			vi.setSystemTime(startTime + 250);
+			upstream!.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"<think>reason</think>"}}]}\n'));
+			await flush();
+			vi.setSystemTime(startTime + 900);
+			upstream!.enqueue(
+				encoder.encode(
+					'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n'
+				)
+			);
+			await flush();
+
+			if (outcome === 'cancelled') {
+				await stream.cancel('client abort');
+			} else {
+				upstream!.enqueue(encoder.encode('data: [DONE]\n'));
+				await readStream(stream);
+			}
+
+			expect(recordMock).toHaveBeenCalledTimes(1);
+			expect(recordMock.mock.calls[0][0]).toMatchObject({
+				source: 'minimax',
+				stopReason,
+				inputTokens: 10,
+				outputTokens: 3,
+				toolCallCount: 1,
+				toolNames: ['Read'],
+				reasoningChars: 6,
+				firstTokenMs: 250,
+				sessionKey: 'sess',
+				turnIndex: 3
+			});
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('allows downstream cancellation after upstream DONE without cancelling a released reader', async () => {
@@ -443,6 +568,8 @@ describe('streaming-minimax-stream-handler', () => {
 		const reader = stream.getReader();
 		await reader.read();
 		await expect(reader.cancel('client closed after completion')).resolves.toBeUndefined();
+		expect(recordMock).toHaveBeenCalledTimes(1);
+		expect(recordMock.mock.calls[0][0]).toMatchObject({ stopReason: 'end_turn' });
 	});
 
 	it('throws when upstream response has no body', () => {

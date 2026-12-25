@@ -505,7 +505,11 @@ describe('OpenAiClient streamed responses', () => {
 
 		expect(upstreamCancel).toHaveBeenCalledWith('client abort');
 		expect(record).toHaveBeenCalledTimes(1);
-		expect(record.mock.calls[0][0]).toMatchObject({ source: 'error', error: 'Client cancelled stream' });
+		expect(record.mock.calls[0][0]).toMatchObject({
+			source: 'openai',
+			stopReason: 'aborted',
+			error: 'Client cancelled stream'
+		});
 	});
 
 	it('allows downstream cancellation after upstream completion without cancelling a released reader', async () => {

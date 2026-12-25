@@ -142,12 +142,6 @@ export interface SessionInsight {
 	toolCalls: number;
 }
 
-export interface ContextGrowthPoint {
-	turnIndex: number;
-	medianInputTokens: number;
-	samples: number;
-}
-
 export interface ContextSample {
 	turnIndex: number;
 	inputTokens: number;
@@ -196,7 +190,6 @@ export interface UsageInsights {
 	sessions: {
 		top: SessionInsight[];
 		turnsHistogram: CountByKey[];
-		contextGrowth: ContextGrowthPoint[];
 		contextSamples: ContextSample[];
 		/** Median per-session input growth per turn (tokens), from first to last tracked turn. */
 		medianGrowthPerTurn: number | null;

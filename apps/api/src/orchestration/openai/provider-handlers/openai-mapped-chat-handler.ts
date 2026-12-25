@@ -2,7 +2,7 @@ import { CompletionRequestTelemetry } from 'src/metrics';
 import { CompletionErrorMapper, CompletionModelRouting, CompletionStreamingGateway } from 'src/orchestration/openai';
 import { proxyOpenAIRequest } from 'src/proxy/proxy-client';
 
-import type { ModelMappingConfig, RequestTelemetry } from '@ungate/shared';
+import type { ModelMappingConfig, RequestSource, RequestTelemetry } from '@ungate/shared';
 import type { FastifyReply } from 'fastify';
 import type { OpenAIChatRequest } from 'src/types/openai';
 
@@ -22,12 +22,17 @@ export class OpenAiMappedChatHandler {
 			const error = await CompletionErrorMapper.openAiUpstreamErrorPayload(response);
 			const errorMessage = error.message;
 			const latencyMs = Date.now() - context.startTime;
+			let source: RequestSource = 'error';
+
+			if (context.telemetry.stopReason === 'aborted') {
+				source = context.source;
+			}
 
 			CompletionRequestTelemetry.recordAndApplyProxyHeaders(reply, latencyMs, {
 				stopReason: 'error',
 				...context.telemetry,
 				model: context.model,
-				source: 'error',
+				source,
 				inputTokens: 0,
 				outputTokens: 0,
 				stream: false,

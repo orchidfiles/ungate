@@ -99,7 +99,13 @@ export class OpenAiClient {
 			if (signal?.aborted) {
 				logger.log('ChatGPT Codex request aborted by client; fallback stopped');
 
-				return this.errorResult(model, startTime, 499, { message: 'Client closed request', type: 'client_closed_request' });
+				const aborted = this.errorResult(model, startTime, 499, {
+					message: 'Client closed request',
+					type: 'client_closed_request'
+				});
+				aborted.context = { ...this.openAiContext(model, startTime), telemetry: { stopReason: 'aborted' } };
+
+				return aborted;
 			}
 
 			logger.error(`ChatGPT Codex request failed: ${String(error)}`);
@@ -471,13 +477,12 @@ export class OpenAiClient {
 		let source = context.source;
 		let override: 'failed' | 'aborted' | undefined;
 
-		if (error) {
-			source = 'error';
-			override = 'failed';
-		}
-
+		// A client cancel is not an account failure, so the row keeps the provider as its source.
 		if (aborted) {
 			override = 'aborted';
+		} else if (error) {
+			source = 'error';
+			override = 'failed';
 		}
 
 		Requests.record({
