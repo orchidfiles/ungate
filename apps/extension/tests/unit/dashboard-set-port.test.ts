@@ -4,6 +4,8 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TestHelper } from './helpers/test-helper';
 
+import type { LogSource } from '@ungate/shared/frontend';
+
 const createWebviewPanelMock = vi.fn();
 const executeCommandMock = vi.fn();
 const getConfigurationMock = vi.fn();
@@ -16,7 +18,8 @@ const fileUriMock = vi.fn((value: string) => {
 });
 const sharedLogs = {
 	api: [] as { timestamp: number; level: 'info' | 'warn' | 'error'; message: string }[],
-	tunnel: [] as { timestamp: number; level: 'info' | 'warn' | 'error'; message: string }[]
+	tunnel: [] as { timestamp: number; level: 'info' | 'warn' | 'error'; message: string }[],
+	proxy: [] as { timestamp: number; level: 'info' | 'warn' | 'error'; message: string }[]
 };
 
 vi.mock('node:fs', () => {
@@ -28,21 +31,21 @@ vi.mock('node:fs', () => {
 vi.mock('src/runtime-state/shared-log-store', () => {
 	return {
 		SharedLogStore: {
-			append(source: 'api' | 'tunnel', entry: { timestamp: number; level: 'info' | 'warn' | 'error'; message: string }) {
+			append(source: LogSource, entry: { timestamp: number; level: 'info' | 'warn' | 'error'; message: string }) {
 				sharedLogs[source].push(entry);
 			},
-			readAll(source: 'api' | 'tunnel') {
+			readAll(source: LogSource) {
 				return [...sharedLogs[source]];
 			},
-			readSince(source: 'api' | 'tunnel', byteOffset: number) {
+			readSince(source: LogSource, byteOffset: number) {
 				const entries = sharedLogs[source].slice(byteOffset);
 
 				return { entries, nextOffset: sharedLogs[source].length };
 			},
 			getFileSize() {
-				return Math.max(sharedLogs.api.length, sharedLogs.tunnel.length);
+				return Math.max(sharedLogs.api.length, sharedLogs.tunnel.length, sharedLogs.proxy.length);
 			},
-			clear(source: 'api' | 'tunnel') {
+			clear(source: LogSource) {
 				sharedLogs[source] = [];
 			}
 		}

@@ -87,6 +87,8 @@ export class TunnelManager {
 		}
 
 		if (adopted) {
+			this.stopLeftoverProcesses();
+
 			return;
 		}
 
@@ -95,6 +97,7 @@ export class TunnelManager {
 		}
 
 		this.stopProcesses();
+		this.stopLeftoverProcesses();
 
 		const provider = RuntimeStateStore.read().tunnelProvider;
 
@@ -118,8 +121,9 @@ export class TunnelManager {
 	}
 
 	/**
-	 * Stops whatever this manager runs and the detached cloudflared recorded in the runtime state,
-	 * which a crashed extension host may have left behind without any window adopting it.
+	 * Stops whatever this manager runs, the detached cloudflared recorded in the runtime state,
+	 * which a crashed extension host may have left behind without any window adopting it, and
+	 * older ones the state no longer records.
 	 */
 	stop(): void {
 		this.generation++;
@@ -131,6 +135,7 @@ export class TunnelManager {
 
 		this.stopProcesses();
 		this.stopRecordedProcess();
+		this.stopLeftoverProcesses();
 		this.setState({ status: 'stopped', url: null, error: null });
 	}
 
@@ -190,6 +195,31 @@ export class TunnelManager {
 		}
 
 		this.retirePid(pid);
+	}
+
+	/**
+	 * The runtime state records one pid, so a tunnel replaced without being stopped would run
+	 * forever. Kills every quick tunnel Ungate started except the one this manager holds.
+	 */
+	private stopLeftoverProcesses(): void {
+		const currentPid = this.cloudflared?.getPid() ?? null;
+		const leftovers = CloudflaredProcess.findByLogPath(config.paths.cloudflaredLogPath).filter(
+			(pid) => pid !== currentPid && !this.retiredPids.has(pid)
+		);
+
+		if (leftovers.length === 0) {
+			return;
+		}
+
+		for (const pid of leftovers) {
+			this.retirePid(pid);
+		}
+
+		this.onLog({
+			timestamp: Date.now(),
+			level: 'info',
+			message: `Stopped cloudflared left from earlier sessions: ${leftovers.join(', ')}`
+		});
 	}
 
 	private retirePid(pid: number): void {

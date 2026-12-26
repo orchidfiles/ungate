@@ -1,4 +1,5 @@
 <script lang="ts">
+import CursorProxyPanel from '../cursor-proxy/CursorProxyPanel.svelte';
 import { getTunnelStore } from '../tunnel/tunnel-store.svelte';
 import TunnelPanel from '../tunnel/TunnelPanel.svelte';
 
@@ -85,6 +86,8 @@ $effect(() => {
 
 	{#if store.settings}
 		<TunnelPanel />
+
+		<CursorProxyPanel />
 
 		<div class="card preset-tonal-surface border border-surface-700/30 p-5 space-y-4">
 			<div class="flex items-center justify-between gap-3">

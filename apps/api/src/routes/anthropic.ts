@@ -13,7 +13,7 @@ const plugin: FastifyPluginCallback = (app) => {
 
 	app.post('/v1/messages', { onRequest: apiKeyAuth(config) }, async (request, reply) => {
 		try {
-			HeadersExtractor.logRequestDetails(request.headers, request.url, request.method, 'Anthropic /v1/messages');
+			HeadersExtractor.logRequest(request.headers, 'Anthropic /v1/messages');
 
 			const body = request.body as AnthropicRequest;
 			const headers = HeadersExtractor.extractAnthropicHeaders(request.headers);

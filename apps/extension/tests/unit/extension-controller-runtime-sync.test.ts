@@ -32,6 +32,7 @@ interface MockDashboard {
 	sendTunnelConfig: ReturnType<typeof vi.fn>;
 	sendPlacementState: ReturnType<typeof vi.fn>;
 	sendCursorProviderState: ReturnType<typeof vi.fn>;
+	sendCursorProxyState: ReturnType<typeof vi.fn>;
 	show: ReturnType<typeof vi.fn>;
 }
 
@@ -158,6 +159,7 @@ vi.mock('src/dashboard', () => {
 			sendTunnelConfig = vi.fn();
 			sendPlacementState = vi.fn();
 			sendCursorProviderState = vi.fn();
+			sendCursorProxyState = vi.fn();
 			pushLog = vi.fn();
 			setPort = vi.fn();
 			sendTunnelState = vi.fn();
@@ -275,6 +277,7 @@ function createController(windowId: string): {
 		sendTunnelConfig: vi.fn(),
 		sendPlacementState: vi.fn(),
 		sendCursorProviderState: vi.fn(),
+		sendCursorProxyState: vi.fn(),
 		show: vi.fn()
 	};
 	const statusBar = {
@@ -310,6 +313,10 @@ function createController(windowId: string): {
 			isEnabled: () => false,
 			reconcile: vi.fn().mockResolvedValue(undefined),
 			onTunnelUrl: vi.fn().mockResolvedValue(undefined)
+		},
+		cursorProxy: {
+			reconcile: vi.fn().mockResolvedValue(undefined),
+			dispose: vi.fn()
 		},
 		ngrokToken: {
 			isSet: () => Promise.resolve(false)

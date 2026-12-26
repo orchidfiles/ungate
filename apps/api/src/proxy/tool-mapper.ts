@@ -101,10 +101,29 @@ const VALID_CLAUDE_CODE_TOOLS = new Set([
 ]);
 
 export class ToolMapper {
+	/** Clients resend the same tools with every request, so each distinct summary is logged once per process. */
+	private static readonly loggedSummaries = new Set<string>();
+
+	private static logSummary(mapped: string[], dropped: string[]): void {
+		if (mapped.length === 0 && dropped.length === 0) {
+			return;
+		}
+
+		const summary = `[tools] mapped: ${mapped.join(', ') || 'none'} | dropped: ${dropped.join(', ') || 'none'}`;
+
+		if (this.loggedSummaries.has(summary)) {
+			return;
+		}
+
+		this.loggedSummaries.add(summary);
+		logger.log(summary);
+	}
+
 	static map(tools: Tool[]): ToolMapResult {
 		const usedNames = new Set<string>();
 		const filteredTools: Tool[] = [];
 		const reverseMapping: Record<string, string> = {};
+		const mapped: string[] = [];
 		const dropped: string[] = [];
 
 		for (const tool of tools) {
@@ -141,7 +160,7 @@ export class ToolMapper {
 				usedNames.add(uniqueName);
 				reverseMapping[uniqueName] = originalName;
 
-				logger.log(`Mapped tool: ${tool.name} -> ${uniqueName}`);
+				mapped.push(`${tool.name} -> ${uniqueName}`);
 				filteredTools.push({ ...tool, name: uniqueName });
 				continue;
 			}
@@ -150,9 +169,7 @@ export class ToolMapper {
 			dropped.push(tool.name);
 		}
 
-		if (dropped.length > 0) {
-			logger.log(`Dropped tools: ${dropped.join(', ')}`);
-		}
+		this.logSummary(mapped, dropped);
 
 		return { tools: filteredTools, reverseMapping };
 	}

@@ -12,6 +12,9 @@ pnpm --filter @ungate/shared run build
 echo "Building api..."
 pnpm --filter @ungate/api run build:bundle
 
+echo "Building cursor proxy..."
+pnpm --filter @ungate/cursor-proxy run build:bundle
+
 echo "Building web..."
 pnpm --filter @ungate/web run build
 
@@ -31,6 +34,9 @@ mkdir -p "$BUNDLED_DIR/api/bundle" "$BUNDLED_DIR/api/node_modules" "$BUNDLED_DIR
 # api: tsup bundle (single file) + drizzle migrations
 cp -r "$REPO_DIR/apps/api/bundle/." "$BUNDLED_DIR/api/bundle/"
 cp -r "$REPO_DIR/apps/api/drizzle" "$BUNDLED_DIR/api/drizzle"
+
+# cursor-proxy: tsup bundle (single file)
+cp -r "$REPO_DIR/apps/cursor-proxy/bundle" "$BUNDLED_DIR/cursor-proxy"
 
 # web: static build
 cp -r "$REPO_DIR/apps/web/dist/." "$BUNDLED_DIR/web/dist/"

@@ -2,8 +2,19 @@ import { z } from 'zod';
 
 export const runtimeApiStatusSchema = z.enum(['starting', 'running', 'stopped', 'error']);
 export const runtimeTunnelStatusSchema = z.enum(['starting', 'running', 'installing', 'stopped', 'error']);
-export const runtimeCommandActionSchema = z.enum(['start-tunnel', 'stop-tunnel', 'restart-tunnel', 'restart-api', 'clear-logs']);
+export const runtimeCommandActionSchema = z.enum([
+	'start-tunnel',
+	'stop-tunnel',
+	'restart-tunnel',
+	'restart-api',
+	'restart-cursor-proxy',
+	'clear-logs'
+]);
 export const runtimeLogLevelSchema = z.enum(['info', 'warn', 'error']);
+
+export const LOG_SOURCES = ['api', 'tunnel', 'proxy'] as const;
+
+export const logSourceSchema = z.enum(LOG_SOURCES);
 
 export const runtimeCommandSchema = z.object({
 	id: z.string(),
@@ -13,7 +24,7 @@ export const runtimeCommandSchema = z.object({
 	payload: z
 		.object({
 			port: z.number().optional(),
-			logSource: z.enum(['api', 'tunnel']).optional()
+			logSource: logSourceSchema.optional()
 		})
 		.optional()
 });
@@ -63,6 +74,16 @@ export const runtimeCursorProviderStateSchema = z.object({
 	enabled: z.boolean()
 });
 
+export const runtimeCursorProxyStatusSchema = z.enum(['stopped', 'starting', 'running', 'error']);
+
+/** Local proxy between Cursor and its server. `pid` lets another window adopt the detached process. */
+export const runtimeCursorProxyStateSchema = z.object({
+	enabled: z.boolean(),
+	status: runtimeCursorProxyStatusSchema,
+	pid: z.number().nullable(),
+	lastError: z.string().nullable()
+});
+
 /** `quick` is the Cloudflare quick tunnel. `ngrok` keeps one account dev domain across restarts. */
 export const TUNNEL_PROVIDERS = ['quick', 'ngrok'] as const;
 
@@ -76,6 +97,8 @@ export const runtimeStateSchema = z.object({
 	autoTunnel: runtimeAutoTunnelStateSchema.default({ enabled: false, lastAppliedUrl: null }),
 	// Opt-in for routing requests through the signed-in Cursor session; off unless the user connects.
 	cursorProvider: runtimeCursorProviderStateSchema.default({ enabled: false }),
+	// Off unless the user turns it on: it decrypts Cursor's own traffic on this machine.
+	cursorProxy: runtimeCursorProxyStateSchema.default({ enabled: false, status: 'stopped', pid: null, lastError: null }),
 	// State files written before ngrok existed have no `tunnelProvider`; quick keeps their rotating URL.
 	tunnelProvider: runtimeTunnelProviderSchema.default('quick'),
 	// Optional domain the user owns at ngrok, passed as `--url`. Null keeps the account's dev domain.

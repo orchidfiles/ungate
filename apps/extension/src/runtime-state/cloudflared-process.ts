@@ -38,6 +38,24 @@ export class CloudflaredProcess {
 		return null;
 	}
 
+	/**
+	 * Pids of every quick tunnel Ungate started, recognized by its log file argument, so a
+	 * cloudflared the user runs on their own never matches.
+	 */
+	public static findByLogPath(logPath: string): number[] {
+		const pids: number[] = [];
+
+		for (const { pid, command } of this.listCommands()) {
+			const hasLogPath = command.includes(`--logfile ${logPath}`) || command.includes(`--logfile "${logPath}"`);
+
+			if (hasLogPath && command.includes('cloudflared') && command.includes(' tunnel ')) {
+				pids.push(pid);
+			}
+		}
+
+		return pids;
+	}
+
 	public static terminate(pid: number): void {
 		try {
 			process.kill(pid);
@@ -90,7 +108,26 @@ export class CloudflaredProcess {
 			return this.listLinuxCommands();
 		}
 
+		if (process.platform === 'win32') {
+			return this.listWindowsCommands();
+		}
+
 		return this.listPsCommands();
+	}
+
+	private static listWindowsCommands(): ServingCloudflared[] {
+		const query =
+			'Get-CimInstance Win32_Process -Filter "Name=\'cloudflared.exe\'" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }';
+		const listed = cp.spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], {
+			encoding: 'utf8',
+			windowsHide: true
+		});
+
+		if (listed.status !== 0 || !listed.stdout) {
+			return [];
+		}
+
+		return this.parseCommands(listed.stdout);
 	}
 
 	private static listLinuxCommands(): ServingCloudflared[] {
@@ -121,15 +158,20 @@ export class CloudflaredProcess {
 	}
 
 	private static listPsCommands(): ServingCloudflared[] {
-		const listed = cp.spawnSync('ps', ['-ax', '-o', 'pid=,command='], { encoding: 'utf8' });
+		const listed = cp.spawnSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' });
 
 		if (listed.status !== 0 || !listed.stdout) {
 			return [];
 		}
 
+		return this.parseCommands(listed.stdout);
+	}
+
+	/** Parses lines of `<pid> <command line>`. */
+	private static parseCommands(output: string): ServingCloudflared[] {
 		const commands: ServingCloudflared[] = [];
 
-		for (const line of listed.stdout.split('\n')) {
+		for (const line of output.split(/\r?\n/)) {
 			const match = /^\s*(\d+)\s+(.*)$/.exec(line);
 
 			if (!match) {

@@ -34,6 +34,12 @@ export class RuntimeStateDefaults {
 			cursorProvider: {
 				enabled: false
 			},
+			cursorProxy: {
+				enabled: false,
+				status: 'stopped',
+				pid: null,
+				lastError: null
+			},
 			tunnelProvider: 'quick',
 			ngrokDomain: null,
 			clients: {},

@@ -33,9 +33,13 @@ export interface AutoTunnelContext {
  * base URL to the user. Cursor exposes no command to write the OpenAI base URL or key, so the
  * URL is copied and Cursor's model settings are one click away. A tunnel flagged with a warning
  * (a hostname the word filter rejects) is never copied or announced.
+ *
+ * With the Cursor proxy on, the tunnel starts regardless of the toggle and nothing is announced:
+ * the proxy puts the current URL into every request itself.
  */
 export class AutoTunnel {
 	private enabled = DEFAULT_AUTO_TUNNEL_ENABLED;
+	private cursorProxyEnabled = false;
 	private startedForApi: string | null = null;
 	private announcing: string | null = null;
 
@@ -67,8 +71,9 @@ export class AutoTunnel {
 	/** Called on every runtime sync tick; never waits for the tunnel to come up. */
 	public async reconcile(runtimeState: RuntimeState, context: AutoTunnelContext): Promise<void> {
 		this.applyEnabled(runtimeState.autoTunnel.enabled);
+		this.applyCursorProxy(runtimeState.cursorProxy.enabled);
 
-		if (!this.enabled || !context.ownsTunnel) {
+		if ((!this.enabled && !this.cursorProxyEnabled) || !context.ownsTunnel) {
 			return;
 		}
 
@@ -101,7 +106,7 @@ export class AutoTunnel {
 	}
 
 	public async onTunnelUrl(url: string): Promise<void> {
-		if (!this.enabled || this.announcing === url) {
+		if (!this.enabled || this.cursorProxyEnabled || this.announcing === url) {
 			return;
 		}
 
@@ -150,6 +155,14 @@ export class AutoTunnel {
 					await vscode.env.clipboard.writeText(apiUrl);
 				}
 			});
+	}
+
+	private applyCursorProxy(enabled: boolean): void {
+		if (enabled && !this.cursorProxyEnabled) {
+			this.startedForApi = null;
+		}
+
+		this.cursorProxyEnabled = enabled;
 	}
 
 	private applyEnabled(enabled: boolean): void {

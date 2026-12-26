@@ -119,6 +119,8 @@ interface ApiServerInternals {
 	startPromise: Promise<void> | null;
 	runHealthCheckCycle(): Promise<void>;
 	onExit(code: number | null, signal: NodeJS.Signals | null): void;
+	onStdout(data: Buffer): void;
+	onStderr(data: Buffer): void;
 	spawn(): void;
 	ensureNativeDeps(): Promise<void>;
 	checkPortHealth(port: number): Promise<boolean>;
@@ -527,6 +529,21 @@ describe('ApiServer.runHealthCheckCycle', () => {
 		await internals.runHealthCheckCycle();
 
 		expect(stopSpy).not.toHaveBeenCalled();
+	});
+});
+
+describe('ApiServer log levels', () => {
+	it('takes the level from the stream, not from words in the message', () => {
+		const { server, onLog } = createServer();
+		const internals = getInternals(server);
+
+		internals.onStdout(Buffer.from('[EMIT TOOL CALL CHUNK] args={"pattern":"error|fatal|warn"}\n'));
+		internals.onStderr(Buffer.from('Upstream failed\n'));
+
+		expect(onLog.mock.calls).toEqual([
+			['info', '[EMIT TOOL CALL CHUNK] args={"pattern":"error|fatal|warn"}'],
+			['error', 'Upstream failed']
+		]);
 	});
 });
 
