@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import { ClientKeys } from 'src/database/client-keys';
-import { clientKeyAuth } from 'src/plugins/auth';
+import { ClientKeyAuth } from 'src/plugins/auth';
 
 import { createTestApp } from '../test-harness';
 
 async function appWith(apiKey: string | undefined) {
 	const app = createTestApp({ apiKey });
-	app.get('/x', { onRequest: clientKeyAuth({ port: 0, hosts: [], apiKey, quietMode: true }) }, async (request) => ({
+	app.get('/x', { onRequest: ClientKeyAuth.getHook({ port: 0, hosts: [], apiKey, quietMode: true }) }, async (request) => ({
 		clientId: request.clientId
 	}));
 	await app.ready();
@@ -37,6 +37,9 @@ describe('plugins-auth', () => {
 
 		const bearer = await app.inject({ method: 'GET', url: '/x', headers: { authorization: 'Bearer secret' } });
 		expect(bearer.json()).toEqual({ clientId: 'cursor' });
+
+		const lowercase = await app.inject({ method: 'GET', url: '/x', headers: { authorization: 'bearer secret' } });
+		expect(lowercase.json()).toEqual({ clientId: 'cursor' });
 
 		const header = await app.inject({ method: 'GET', url: '/x', headers: { 'x-api-key': 'secret' } });
 		expect(header.json()).toEqual({ clientId: 'cursor' });

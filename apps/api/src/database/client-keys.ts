@@ -2,8 +2,9 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 
-import { isClientKind, type ClientKeyView, type ClientUsage } from '@ungate/shared';
+import { CLIENT_KINDS, type ClientKeyView, type ClientUsage } from '@ungate/shared';
 
+import { ClientKeyError } from './client-key-error';
 import { clientKeys, requests } from './schema';
 
 import { getDb } from './index';
@@ -20,43 +21,13 @@ export type ClientResolution =
 	| { kind: 'open' }
 	| { kind: 'refused' };
 
-export class ClientNotFoundError extends Error {
-	constructor(readonly clientId: string) {
-		super(`Client "${clientId}" not found`);
-		this.name = 'ClientNotFoundError';
-	}
-}
-
-/** The settings client's key lives in Settings; it is rotated there, not revoked here. */
-export class SettingsClientImmutableError extends Error {
-	constructor() {
-		super('The settings client is managed from Settings and cannot be revoked');
-		this.name = 'SettingsClientImmutableError';
-	}
-}
-
-function hashKey(key: string): string {
-	return createHash('sha256').update(key).digest('hex');
-}
-
-function sameKey(presented: string, expected: string): boolean {
-	const a = Buffer.from(presented);
-	const b = Buffer.from(expected);
-
-	return a.length === b.length && timingSafeEqual(a, b);
-}
-
 type ClientKeyRow = typeof clientKeys.$inferSelect;
-
-function view(row: ClientKeyRow): ClientKeyView {
-	if (!isClientKind(row.kind)) throw new Error(`client_keys row "${row.id}" has unknown kind "${row.kind}"`);
-
-	return { id: row.id, kind: row.kind, label: row.label, createdAt: row.createdAt, revokedAt: row.revokedAt };
-}
 
 export class ClientKeys {
 	static list(): ClientKeyView[] {
-		return getDb().select().from(clientKeys).orderBy(asc(clientKeys.createdAt), asc(clientKeys.id)).all().map(view);
+		const rows = getDb().select().from(clientKeys).orderBy(asc(clientKeys.createdAt), asc(clientKeys.id)).all();
+
+		return rows.map((row) => this.view(row));
 	}
 
 	/** Mints a key for a new client. The returned key is the only copy; only its hash is stored. */
@@ -66,32 +37,45 @@ export class ClientKeys {
 			id: randomUUID(),
 			kind: 'minted',
 			label,
-			keyHash: hashKey(key),
+			keyHash: this.hashKey(key),
 			createdAt: Date.now(),
 			revokedAt: null
 		};
 
 		getDb().insert(clientKeys).values(row).run();
 
-		return { client: view(row), key };
+		return { client: this.view(row), key };
 	}
 
 	static rename(id: string, label: string): ClientKeyView {
 		const row = getDb().update(clientKeys).set({ label }).where(eq(clientKeys.id, id)).returning().get();
-		if (!row) throw new ClientNotFoundError(id);
 
-		return view(row);
+		if (!row) {
+			throw this.notFound(id);
+		}
+
+		return this.view(row);
 	}
 
 	/** Revoked keys are refused at once; the row stays so past requests keep their label. */
 	static revoke(id: string): ClientKeyView {
 		const db = getDb();
 		const row = db.select().from(clientKeys).where(eq(clientKeys.id, id)).get();
-		if (!row) throw new ClientNotFoundError(id);
-		if (row.kind === 'settings') throw new SettingsClientImmutableError();
-		if (row.revokedAt !== null) return view(row);
 
-		return view(db.update(clientKeys).set({ revokedAt: Date.now() }).where(eq(clientKeys.id, id)).returning().get());
+		if (!row) {
+			throw this.notFound(id);
+		}
+
+		// The settings client's key lives in Settings; it is rotated there, not revoked here.
+		if (row.kind === 'settings') {
+			throw new ClientKeyError('settings_client', 'The settings client is managed from Settings and cannot be revoked');
+		}
+
+		if (row.revokedAt !== null) {
+			return this.view(row);
+		}
+
+		return this.view(db.update(clientKeys).set({ revokedAt: Date.now() }).where(eq(clientKeys.id, id)).returning().get());
 	}
 
 	/**
@@ -102,17 +86,51 @@ export class ClientKeys {
 	 */
 	static resolve(presented: string | undefined, settingsKey: string | undefined): ClientResolution {
 		if (presented !== undefined && presented !== '') {
-			if (settingsKey && sameKey(presented, settingsKey)) return { kind: 'client', clientId: SETTINGS_CLIENT_ID };
+			if (settingsKey && this.isSameKey(presented, settingsKey)) {
+				return { kind: 'client', clientId: SETTINGS_CLIENT_ID };
+			}
 
 			const minted = getDb()
 				.select({ id: clientKeys.id })
 				.from(clientKeys)
-				.where(and(eq(clientKeys.keyHash, hashKey(presented)), eq(clientKeys.kind, 'minted'), isNull(clientKeys.revokedAt)))
+				.where(and(eq(clientKeys.keyHash, this.hashKey(presented)), eq(clientKeys.kind, 'minted'), isNull(clientKeys.revokedAt)))
 				.get();
-			if (minted) return { kind: 'client', clientId: minted.id };
+
+			if (minted) {
+				return { kind: 'client', clientId: minted.id };
+			}
 		}
 
-		return settingsKey || this.everMinted() ? { kind: 'refused' } : { kind: 'open' };
+		if (settingsKey || this.everMinted()) {
+			return { kind: 'refused' };
+		}
+
+		return { kind: 'open' };
+	}
+
+	private static hashKey(key: string): string {
+		return createHash('sha256').update(key).digest('hex');
+	}
+
+	private static isSameKey(presented: string, expected: string): boolean {
+		const a = Buffer.from(presented);
+		const b = Buffer.from(expected);
+
+		return a.length === b.length && timingSafeEqual(a, b);
+	}
+
+	private static notFound(id: string): ClientKeyError {
+		return new ClientKeyError('client_not_found', `Client "${id}" not found`);
+	}
+
+	private static view(row: ClientKeyRow): ClientKeyView {
+		const kind = CLIENT_KINDS.find((known) => known === row.kind);
+
+		if (!kind) {
+			throw new Error(`client_keys row "${row.id}" has unknown kind "${row.kind}"`);
+		}
+
+		return { id: row.id, kind, label: row.label, createdAt: row.createdAt, revokedAt: row.revokedAt };
 	}
 
 	private static everMinted(): boolean {

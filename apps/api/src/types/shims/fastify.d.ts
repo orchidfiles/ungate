@@ -5,7 +5,7 @@ declare module 'fastify' {
 		config: Config;
 	}
 	interface FastifyRequest {
-		/** Set by `clientKeyAuth` on model routes; null when the routes are open or the route is not a model route. */
+		/** Set by `ClientKeyAuth` on model routes; null when the routes are open or the route is not a model route. */
 		clientId: string | null;
 	}
 }

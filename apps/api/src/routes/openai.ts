@@ -7,7 +7,7 @@ import {
 	MiniMaxChatHandler,
 	OpenAiMappedChatHandler
 } from 'src/orchestration/openai/provider-handlers';
-import { clientKeyAuth } from 'src/plugins/auth';
+import { ClientKeyAuth } from 'src/plugins/auth';
 import { logger } from 'src/utils/logger';
 
 import type { FastifyPluginCallback } from 'fastify';
@@ -16,7 +16,7 @@ import type { OpenAIChatRequest } from 'src/types/openai';
 const plugin: FastifyPluginCallback = (app) => {
 	const { config } = app;
 
-	app.post('/v1/chat/completions', { onRequest: clientKeyAuth(config) }, async (request, reply) => {
+	app.post('/v1/chat/completions', { onRequest: ClientKeyAuth.getHook(config) }, async (request, reply) => {
 		try {
 			const openaiBody = request.body as OpenAIChatRequest;
 			const resolvedModel = ModelMappings.resolveForChatCompletion(

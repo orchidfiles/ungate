@@ -7,7 +7,15 @@ import { Formatter } from '$shared/formatter';
 
 import type { ClientKeyView } from '@ungate/shared/frontend';
 
-let clients = $state<ClientKeyView[]>([]);
+interface Props {
+	/** Whether a key is saved in Server Configuration; without one, minting the first key locks Cursor out. */
+	settingsKeySet: boolean;
+	clients: ClientKeyView[];
+}
+
+let { settingsKeySet, clients = $bindable() }: Props = $props();
+
+const everMinted = $derived(clients.some((client) => client.kind === 'minted'));
 let newLabel = $state('');
 let minted = $state<{ label: string; key: string } | null>(null);
 let busy = $state(false);
@@ -56,6 +64,18 @@ $effect(() => {
 			analytics; those answer only this machine.
 		</p>
 	</div>
+
+	{#if !settingsKeySet}
+		<p class="card preset-tonal-warning p-3 text-xs">
+			{#if everMinted}
+				No API key is set in Server Configuration, so only client keys are accepted. Cursor gets 403 until you set an API key
+				there and paste it into Cursor. Revoking client keys does not reopen access.
+			{:else}
+				No API key is set in Server Configuration, so access is open. Creating the first client key closes it: requests without a
+				key, including Cursor's, get 403, and revoking the key does not reopen access. Set an API key for Cursor first.
+			{/if}
+		</p>
+	{/if}
 
 	{#if error}
 		<p class="text-xs text-error-400">{error}</p>

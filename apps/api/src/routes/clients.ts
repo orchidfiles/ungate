@@ -1,13 +1,16 @@
 import { z } from 'zod';
 
-import { ClientKeys, ClientNotFoundError, SettingsClientImmutableError } from '../database/client-keys';
+import { ClientKeyError, type ClientKeyErrorCode } from '../database/client-key-error';
+import { ClientKeys } from '../database/client-keys';
 
-import { periodWindow } from './analytics';
+import { AnalyticsPeriod } from './analytics-period';
 
 import type { ClientKeyCreateResponse, ClientKeyListResponse } from '@ungate/shared';
 import type { FastifyPluginCallback } from 'fastify';
 
 const labelSchema = z.object({ label: z.string().trim().min(1).max(100) });
+
+const ERROR_STATUS: Record<ClientKeyErrorCode, number> = { client_not_found: 404, settings_client: 409 };
 
 interface IdParams {
 	Params: { id: string };
@@ -16,6 +19,14 @@ interface IdParams {
 /** Client keys for the model routes. Registered in the direct-local admin scope (see `ApiRoutes`). */
 const plugin: FastifyPluginCallback = (app) => {
 	const list = (): ClientKeyListResponse => ({ clients: ClientKeys.list() });
+
+	app.setErrorHandler((error, _request, reply) => {
+		if (error instanceof ClientKeyError) {
+			return reply.code(ERROR_STATUS[error.code]).send({ error: error.message, code: error.code });
+		}
+
+		throw error;
+	});
 
 	app.get('/clients', async (_request, reply) => reply.send(list()));
 
@@ -35,32 +46,19 @@ const plugin: FastifyPluginCallback = (app) => {
 		if (!parsed.success)
 			return reply.code(400).send({ error: 'A label of 1–100 characters is required', code: 'invalid_request' });
 
-		try {
-			ClientKeys.rename(request.params.id, parsed.data.label);
-		} catch (error) {
-			if (error instanceof ClientNotFoundError) return reply.code(404).send({ error: error.message, code: 'client_not_found' });
-			throw error;
-		}
+		ClientKeys.rename(request.params.id, parsed.data.label);
 
 		return reply.send(list());
 	});
 
 	app.post<IdParams>('/clients/:id/revoke', async (request, reply) => {
-		try {
-			ClientKeys.revoke(request.params.id);
-		} catch (error) {
-			if (error instanceof ClientNotFoundError) return reply.code(404).send({ error: error.message, code: 'client_not_found' });
-			if (error instanceof SettingsClientImmutableError) {
-				return reply.code(409).send({ error: error.message, code: 'settings_client' });
-			}
-			throw error;
-		}
+		ClientKeys.revoke(request.params.id);
 
 		return reply.send(list());
 	});
 
 	app.get('/analytics/clients', async (request, reply) => {
-		const { period, since, until } = periodWindow((request.query as Record<string, string>).period);
+		const { period, since, until } = AnalyticsPeriod.getWindow(request.query);
 
 		return reply.send({ period, clients: ClientKeys.usage(since, until) });
 	});

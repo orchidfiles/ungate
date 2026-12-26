@@ -13,9 +13,9 @@ vi.mock('src/proxy/anthropic-client', () => ({
 }));
 
 /** The real route table from `startServer`, so the admin scope is what production registers. */
-async function server(apiKey = 'settings-key') {
+async function server(apiKey: string | null = 'settings-key') {
 	const app = Fastify({ logger: false });
-	app.decorate('config', { port: 0, hosts: [], apiKey, quietMode: true });
+	app.decorate('config', { port: 0, hosts: [], apiKey: apiKey ?? undefined, quietMode: true });
 	await ApiRoutes.register(app);
 	await app.ready();
 
@@ -54,9 +54,14 @@ describe('routes-clients', () => {
 
 		const settings = await app.inject({ method: 'POST', url: '/clients/cursor/revoke' });
 		expect(settings.statusCode).toBe(409);
+		expect(settings.json()).toMatchObject({ code: 'settings_client' });
 
 		const missing = await app.inject({ method: 'POST', url: '/clients/nope/revoke' });
 		expect(missing.statusCode).toBe(404);
+		expect(missing.json()).toEqual({ error: 'Client "nope" not found', code: 'client_not_found' });
+
+		const missingRename = await app.inject({ method: 'PATCH', url: '/clients/nope', payload: { label: 'x' } });
+		expect(missingRename.statusCode).toBe(404);
 
 		const blank = await app.inject({ method: 'POST', url: '/clients', payload: { label: '  ' } });
 		expect(blank.statusCode).toBe(400);
@@ -67,7 +72,14 @@ describe('routes-clients', () => {
 		const { key } = ClientKeys.create('coda-agent');
 		const app = await server();
 
-		for (const url of ['/settings', '/clients', '/analytics', '/analytics/clients', '/auth/claude/accounts', '/auth/cursor/status']) {
+		for (const url of [
+			'/settings',
+			'/clients',
+			'/analytics',
+			'/analytics/clients',
+			'/auth/claude/accounts',
+			'/auth/cursor/status'
+		]) {
 			for (const headers of [{}, { 'x-api-key': key }, { authorization: 'Bearer settings-key' }]) {
 				const remote = await app.inject({ method: 'GET', url, headers, ...REMOTE });
 				expect(remote.statusCode, `${url} from the container`).toBe(403);
@@ -77,7 +89,13 @@ describe('routes-clients', () => {
 			expect(tunnelled.statusCode, `${url} through the tunnel`).toBe(403);
 		}
 
-		const mint = await app.inject({ method: 'POST', url: '/clients', payload: { label: 'x' }, headers: { 'x-api-key': key }, ...REMOTE });
+		const mint = await app.inject({
+			method: 'POST',
+			url: '/clients',
+			payload: { label: 'x' },
+			headers: { 'x-api-key': key },
+			...REMOTE
+		});
 		expect(mint.statusCode).toBe(403);
 
 		expect((await app.inject({ method: 'GET', url: '/settings' })).statusCode).toBe(200);
@@ -87,10 +105,18 @@ describe('routes-clients', () => {
 
 	it('lets a minted key reach model routes from the container', async () => {
 		const { key } = ClientKeys.create('coda-agent');
-		proxyRequestMock.mockResolvedValueOnce({ response: new Response('{}', { status: 200 }), context: {} });
+		proxyRequestMock.mockResolvedValueOnce({
+			response: new Response('{}', { status: 200 }),
+			context: { model: 'm', source: 'claude', startTime: Date.now(), reverseToolMapping: {} }
+		});
 		const app = await server();
 
-		const refused = await app.inject({ method: 'POST', url: '/v1/messages', payload: { model: 'm', max_tokens: 1, messages: [] }, ...REMOTE });
+		const refused = await app.inject({
+			method: 'POST',
+			url: '/v1/messages',
+			payload: { model: 'm', max_tokens: 1, messages: [] },
+			...REMOTE
+		});
 		expect(refused.statusCode).toBe(403);
 
 		const ok = await app.inject({
@@ -121,6 +147,112 @@ describe('routes-clients', () => {
 		ClientKeys.revoke(client.id);
 		const revoked = await app.inject({ method: 'GET', url: '/v1/client', headers: { 'x-api-key': key }, ...REMOTE });
 		expect(revoked.statusCode).toBe(403);
+		await app.close();
+	});
+
+	it('names no client on /v1/client while the routes are open', async () => {
+		const app = await server(null);
+
+		const open = await app.inject({ method: 'GET', url: '/v1/client', ...REMOTE });
+		expect(open.statusCode).toBe(200);
+		expect(open.json()).toEqual({ client: null });
+		await app.close();
+	});
+
+	it('keeps the label on a blank rename and the first revocation time on a repeated revoke', async () => {
+		const { client } = ClientKeys.create('coda-agent');
+		const app = await server();
+		const stored = () => ClientKeys.list().find(({ id }) => id === client.id);
+
+		const blank = await app.inject({ method: 'PATCH', url: `/clients/${client.id}`, payload: { label: '  ' } });
+		expect(blank.statusCode).toBe(400);
+		expect(stored()?.label).toBe('coda-agent');
+
+		await app.inject({ method: 'POST', url: `/clients/${client.id}/revoke` });
+		getSqlite().prepare('UPDATE client_keys SET revoked_at = 1000 WHERE id = ?').run(client.id);
+		const repeated = await app.inject({ method: 'POST', url: `/clients/${client.id}/revoke` });
+		expect(repeated.statusCode).toBe(200);
+		expect(stored()?.revokedAt).toBe(1000);
+		await app.close();
+	});
+
+	it('answers 500 when the clients cannot be read', async () => {
+		const app = await server();
+		const list = vi.spyOn(ClientKeys, 'list').mockImplementation(() => {
+			throw new Error('database is locked');
+		});
+
+		try {
+			const response = await app.inject({ method: 'GET', url: '/clients' });
+			expect(response.statusCode).toBe(500);
+			expect(response.json()).toMatchObject({ message: 'database is locked' });
+		} finally {
+			list.mockRestore();
+			await app.close();
+		}
+	});
+
+	it.each([
+		{ period: 'hour', requests: 1 },
+		{ period: 'day', requests: 2 },
+		{ period: 'week', requests: 3 },
+		{ period: 'month', requests: 4 },
+		{ period: 'all', requests: 5 },
+		{ period: 'unknown', requests: 2 }
+	])('counts $requests requests for period=$period', async ({ period, requests }) => {
+		const hour = 3_600_000;
+
+		for (const age of [hour / 2, 2 * hour, 48 * hour, 240 * hour, 960 * hour]) {
+			const id = Requests.record({
+				model: 'claude-opus-4-8',
+				source: 'claude',
+				stream: true,
+				latencyMs: 1,
+				inputTokens: 1,
+				outputTokens: 1,
+				clientId: 'cursor'
+			});
+			getSqlite()
+				.prepare('UPDATE requests SET timestamp = ? WHERE id = ?')
+				.run(Date.now() - age, id);
+		}
+
+		const app = await server();
+		const response = await app.inject({ method: 'GET', url: `/analytics/clients?period=${period}` });
+		const { clients } = response.json<{ clients: unknown[] }>();
+		expect(clients).toEqual([expect.objectContaining({ clientId: 'cursor', requests })]);
+		await app.close();
+	});
+
+	it.each([
+		{ period: 'day', requests: 1 },
+		{ period: 'week', requests: 2 }
+	])('limits every analytics route to period=$period', async ({ period, requests }) => {
+		const hour = 3_600_000;
+
+		for (const age of [hour / 2, 48 * hour]) {
+			const id = Requests.record({
+				model: 'claude-opus-4-8',
+				source: 'claude',
+				stream: true,
+				latencyMs: 1,
+				inputTokens: 10,
+				outputTokens: 1
+			});
+			getSqlite()
+				.prepare('UPDATE requests SET timestamp = ? WHERE id = ?')
+				.run(Date.now() - age, id);
+		}
+
+		const app = await server();
+		const summary = await app.inject({ method: 'GET', url: `/analytics?period=${period}` });
+		const tokens = await app.inject({ method: 'GET', url: `/analytics/tokens?period=${period}` });
+		const insights = await app.inject({ method: 'GET', url: `/analytics/insights?period=${period}` });
+
+		expect(summary.json<{ totalRequests: number }>().totalRequests).toBe(requests);
+		const { series } = tokens.json<{ series: { inputTokens: number }[] }>();
+		expect(series.reduce((sum, point) => sum + point.inputTokens, 0)).toBe(requests * 10);
+		expect(insights.json<{ totals: { requests: number } }>().totals.requests).toBe(requests);
 		await app.close();
 	});
 
