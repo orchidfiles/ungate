@@ -3,27 +3,12 @@ import * as http2 from 'node:http2';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Inference is blocked by the billing policy; these tests cover the path behind that block.
-vi.mock('@ungate/shared', async (importOriginal) => {
-	const shared = await importOriginal<typeof import('@ungate/shared')>();
+import { ConnectFrameDecoder } from '../../src/cursor/connect-frame-decoder';
+import { ConnectTransport } from '../../src/cursor/connect-transport';
+import { CursorBridge, type BridgeChild } from '../../src/cursor/cursor-bridge';
+import { CursorSession } from '../../src/cursor/cursor-session';
+import { RequestPacer } from '../../src/cursor/request-pacer';
 
-	return {
-		...shared,
-		CursorBridgeProtocol: class extends shared.CursorBridgeProtocol {
-			static override getBillingError() {
-				return null;
-			}
-		}
-	};
-});
-
-const { ConnectFrameDecoder } = await import('../../src/cursor/connect-frame-decoder');
-const { ConnectTransport } = await import('../../src/cursor/connect-transport');
-const { CursorBridge } = await import('../../src/cursor/cursor-bridge');
-const { CursorSession } = await import('../../src/cursor/cursor-session');
-const { RequestPacer } = await import('../../src/cursor/request-pacer');
-
-import type { BridgeChild } from '../../src/cursor/cursor-bridge';
 import type { AddressInfo } from 'node:net';
 
 type JsonRecord = Record<string, unknown>;
@@ -96,6 +81,7 @@ function start() {
 	const bridge = new CursorBridge({
 		session,
 		isEnabled: () => true,
+		isBillingGuardOn: () => false,
 		connect: () => http2.connect(`http://127.0.0.1:${port}`),
 		pacer: new RequestPacer({ maxConcurrent: 1, minIntervalMs: 0, maxWaitMs: 1_000 }),
 		retryDelaysMs: [5, 5]
@@ -127,7 +113,7 @@ afterEach(async () => {
 	await new Promise((resolve) => server.close(resolve));
 });
 
-describe('Cursor inference behind the billing block', () => {
+describe('Cursor inference with the billing guard off', () => {
 	it('invokes the model after the handshake and finishes the run', async () => {
 		script = async (run) => {
 			await handshake(run);
