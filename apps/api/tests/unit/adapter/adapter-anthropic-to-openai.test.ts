@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { AnthropicToOpenai } from 'src/adapter/anthropic-to-openai';
 
@@ -117,5 +117,54 @@ describe('anthropic-to-openai', () => {
 			completion_tokens: 0,
 			total_tokens: 0
 		});
+	});
+
+	it('reports a refusal with its category and keeps text before it', () => {
+		const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const converted = AnthropicToOpenai.convert(
+			{
+				id: 'msg_refusal',
+				type: 'message',
+				role: 'assistant',
+				model: 'claude-sonnet-4-6',
+				stop_reason: 'refusal',
+				stop_sequence: null,
+				stop_details: { type: 'refusal', category: 'cyber', explanation: 'declined' },
+				content: [{ type: 'text', text: 'partial answer' }],
+				usage: { input_tokens: 10, output_tokens: 5 }
+			},
+			'gpt-5.4'
+		);
+		const logs = logSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
+		logSpy.mockRestore();
+
+		expect(converted.choices[0].finish_reason).toBe('content_filter');
+		expect(converted.choices[0].message.content).toBe('partial answer\n\nClaude declined this request (category: cyber).');
+		expect(logs).toContain('stop_reason=refusal');
+		expect(logs).toContain('category=cyber');
+	});
+
+	it('reports a refusal without a category', () => {
+		const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const converted = AnthropicToOpenai.convert(
+			{
+				id: 'msg_refusal_empty',
+				type: 'message',
+				role: 'assistant',
+				model: 'claude-sonnet-4-6',
+				stop_reason: 'refusal',
+				stop_sequence: null,
+				stop_details: null,
+				content: [],
+				usage: { input_tokens: 10, output_tokens: 0 }
+			},
+			'gpt-5.4'
+		);
+		const logs = logSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
+		logSpy.mockRestore();
+
+		expect(converted.choices[0].finish_reason).toBe('content_filter');
+		expect(converted.choices[0].message.content).toBe('Claude declined this request.');
+		expect(logs).toContain('category=none');
 	});
 });

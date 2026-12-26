@@ -354,6 +354,120 @@ describe('streaming-openai-stream-handler', () => {
 		}
 	);
 
+	it('emits a refusal notice and content_filter finish reason', async () => {
+		const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const event = (data: object) => `data: ${JSON.stringify(data)}`;
+		const response = createResponseWithSse([
+			event({ type: 'message_start', message: { usage: { input_tokens: 1, output_tokens: 0 } } }),
+			event({
+				type: 'message_delta',
+				delta: {
+					stop_reason: 'refusal',
+					stop_details: { type: 'refusal', category: 'cyber', explanation: 'declined' }
+				}
+			}),
+			event({ type: 'message_stop' })
+		]);
+		const { stream } = OpenAIStreamHandler.createStreamResponse(response, 'refusal', 'model', {
+			model: 'model',
+			source: 'claude',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+
+		const output = await readStream(stream);
+		const logs = logSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
+		logSpy.mockRestore();
+
+		expect(output).toContain('Claude declined this request (category: cyber).');
+		expect(output).toContain('"finish_reason":"content_filter"');
+		expect(output).not.toContain('"finish_reason":"stop"');
+		expect(output).not.toContain('"finish_reason":"tool_calls"');
+		expect(logs).toContain('stop_reason=refusal');
+		expect(logs).toContain('refusalCategory=cyber');
+	});
+
+	it('keeps text received before a refusal and appends the notice after it', async () => {
+		const event = (data: object) => `data: ${JSON.stringify(data)}`;
+		const response = createResponseWithSse([
+			event({ type: 'message_start', message: { usage: { input_tokens: 1, output_tokens: 0 } } }),
+			event({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'partial answer' } }),
+			event({
+				type: 'message_delta',
+				delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'bio' } }
+			}),
+			event({ type: 'message_stop' })
+		]);
+		const { stream } = OpenAIStreamHandler.createStreamResponse(response, 'refusal-text', 'model', {
+			model: 'model',
+			source: 'claude',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+
+		const output = await readStream(stream);
+		const textIndex = output.indexOf('partial answer');
+		const noticeIndex = output.indexOf('Claude declined this request (category: bio).');
+
+		expect(textIndex).toBeGreaterThanOrEqual(0);
+		expect(noticeIndex).toBeGreaterThan(textIndex);
+		expect(output).toContain('"content":"\\n\\nClaude declined this request (category: bio)."');
+		expect(output).toContain('"finish_reason":"content_filter"');
+	});
+
+	it('finishes as content_filter after a completed tool call before a refusal', async () => {
+		const event = (data: object) => `data: ${JSON.stringify(data)}`;
+		const response = createResponseWithSse([
+			event({ type: 'message_start' }),
+			event({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'done', name: 'Read' } }),
+			event({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"path":"done"}' } }),
+			event({ type: 'content_block_stop', index: 0 }),
+			event({
+				type: 'message_delta',
+				delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'cyber' } }
+			}),
+			event({ type: 'message_stop' })
+		]);
+		const { stream } = OpenAIStreamHandler.createStreamResponse(response, 'refusal-tool', 'model', {
+			model: 'model',
+			source: 'claude',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+
+		const output = await readStream(stream);
+
+		expect(output).toContain('\\"path\\":\\"done\\"');
+		expect(output).toContain('Claude declined this request (category: cyber).');
+		expect(output).toContain('"finish_reason":"content_filter"');
+		expect(output).not.toContain('"finish_reason":"tool_calls"');
+	});
+
+	it('uses a generic refusal notice when the category is missing', async () => {
+		const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const event = (data: object) => `data: ${JSON.stringify(data)}`;
+		const response = createResponseWithSse([
+			event({ type: 'message_start' }),
+			event({ type: 'message_delta', delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', category: null } } }),
+			event({ type: 'message_stop' })
+		]);
+		const { stream } = OpenAIStreamHandler.createStreamResponse(response, 'refusal-no-category', 'model', {
+			model: 'model',
+			source: 'claude',
+			startTime: Date.now(),
+			reverseToolMapping: {}
+		});
+
+		const output = await readStream(stream);
+		const logs = logSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
+		logSpy.mockRestore();
+
+		expect(output).toContain('Claude declined this request.');
+		expect(output).not.toContain('Claude declined this request (category:');
+		expect(output).toContain('"finish_reason":"content_filter"');
+		expect(logs).toContain('refusalCategory=none');
+	});
+
 	it.each(['message_stop', 'done'])('finishes as length for a single open tool on %s', async (ending) => {
 		const event = (data: object) => `data: ${JSON.stringify(data)}`;
 		const response = createResponseWithSse([

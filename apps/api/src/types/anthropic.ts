@@ -94,6 +94,12 @@ export type AnthropicStopReason =
 	| 'refusal'
 	| 'model_context_window_exceeded';
 
+export interface AnthropicRefusalDetails {
+	type?: string;
+	category?: string | null;
+	explanation?: string | null;
+}
+
 export interface AnthropicResponse {
 	id: string;
 	type: 'message';
@@ -102,6 +108,7 @@ export interface AnthropicResponse {
 	model: string;
 	stop_reason: AnthropicStopReason | null;
 	stop_sequence: string | null;
+	stop_details?: AnthropicRefusalDetails | null;
 	usage: {
 		input_tokens: number;
 		output_tokens: number;
