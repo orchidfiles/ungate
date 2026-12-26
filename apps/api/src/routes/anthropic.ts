@@ -1,9 +1,11 @@
 import { logger } from 'src/utils/logger';
 
 import { HeadersExtractor } from '../handlers/headers-extractor';
+import { CompletionRequestTelemetry } from '../metrics';
 import { CompletionStreamingGateway } from '../orchestration/openai';
-import { apiKeyAuth } from '../plugins/auth';
+import { ClientKeyAuth } from '../plugins/auth';
 import { proxyRequest } from '../proxy/anthropic-client';
+import { AnthropicSseTap } from '../streaming/anthropic-sse-tap';
 
 import type { AnthropicRequest, AnthropicError } from '../types';
 import type { FastifyPluginCallback } from 'fastify';
@@ -11,7 +13,7 @@ import type { FastifyPluginCallback } from 'fastify';
 const plugin: FastifyPluginCallback = (app) => {
 	const { config } = app;
 
-	app.post('/v1/messages', { onRequest: apiKeyAuth(config) }, async (request, reply) => {
+	app.post('/v1/messages', { onRequest: ClientKeyAuth.getHook(config) }, async (request, reply) => {
 		try {
 			HeadersExtractor.logRequestDetails(request.headers, request.url, request.method, 'Anthropic /v1/messages');
 
@@ -22,6 +24,7 @@ const plugin: FastifyPluginCallback = (app) => {
 
 			const signal = CompletionStreamingGateway.clientAbortSignal(reply);
 			const { response, context } = await proxyRequest('/v1/messages', body, headers, signal);
+			context.telemetry = { ...context.telemetry, clientId: request.clientId };
 
 			for (const [key, value] of response.headers.entries()) {
 				if (key.toLowerCase() !== 'content-encoding') {
@@ -31,14 +34,22 @@ const plugin: FastifyPluginCallback = (app) => {
 
 			reply.code(response.status);
 
-			if (response.body) {
+			const isStream = (response.headers.get('content-type') ?? '').includes('text/event-stream');
+
+			if (response.ok && isStream && response.body) {
 				// Passthrough is byte-for-byte; a post-commit in-stream usage limit still cools the account down.
-				const isStream = (response.headers.get('content-type') ?? '').includes('text/event-stream');
+				const tap = new AnthropicSseTap({
+					signal,
+					onError: context.onStreamError,
+					onEnd: (summary) => CompletionRequestTelemetry.recordMessagesStream(context, summary)
+				});
 
-				if (isStream && context.onStreamError) {
-					return reply.send(CompletionStreamingGateway.observeStreamErrors(response.body, context.onStreamError));
-				}
+				return reply.send(tap.observe(response.body));
+			}
 
+			await CompletionRequestTelemetry.recordMessagesResponse(context, response);
+
+			if (response.body) {
 				return reply.send(response.body);
 			}
 

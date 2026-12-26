@@ -91,6 +91,12 @@ When the proxy toggle is off, Cursor's built-in models use Cursor's normal routi
 
 Claude credentials refresh automatically. ChatGPT sessions expire after a while; when that happens, reconnect the account from the dashboard.
 
+### Separate keys for other tools
+
+To let a script or another tool use the proxy, create a key for it under `Clients` in the dashboard settings instead of sharing Cursor's key. The key is shown once, usage appears per client in Analytics, and you can revoke it without touching the others. Send it as `Authorization: Bearer <key>` or `x-api-key`; `GET /v1/client` checks a key without spending tokens.
+
+If the API key in Server Configuration is empty, creating the first client key closes open access, so set an API key for Cursor first. Client keys work only for model requests: accounts, settings, and analytics are not reachable through the tunnel with any key.
+
 ## Ungate vs official provider extensions
 
 Claude Code (`anthropic.claude-code`) and Codex (`openai.chatgpt`) each bring their own agent into the editor. Ungate takes the opposite approach and plugs provider models into the agent workflow Cursor already has.
@@ -150,7 +156,7 @@ Using a subscription through a third-party client may violate the provider's ter
 | --- | --- |
 | Nothing appears in Ungate logs | Select a custom model copied from Ungate. Check that the Base URL override is enabled and points to the current public URL ending in `/v1`, not `localhost`. |
 | Cursor stops using the proxy | Check the OpenAI API key toggle. Enable OpenAI Key Fix if Cursor keeps disabling it. |
-| Proxy returns `401` | Copy the proxy key from the dashboard into Cursor again. |
+| Proxy returns `403` with `Invalid API key` | Copy the proxy key from the dashboard into Cursor again. If the API key in Server Configuration is empty and a client key was ever created, set an API key there first. |
 | Provider authentication fails | Check provider status and reconnect the affected account. ChatGPT sessions require a new login when they expire. |
 | Tunnel returns `404`, times out, or chat shows `Reconnecting...` | Check API and tunnel state. Restart the tunnel after network interruptions and update Cursor if the URL changes. |
 | Model is missing in Cursor | Add the exact ID from Ungate's Models settings as a custom model. |

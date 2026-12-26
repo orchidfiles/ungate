@@ -2,17 +2,21 @@
 import { getTunnelStore } from '../tunnel/tunnel-store.svelte';
 import TunnelPanel from '../tunnel/TunnelPanel.svelte';
 
+import ClientsPanel from './ClientsPanel.svelte';
 import ModelsSection from './ModelsSection.svelte';
 import ProviderPanel from './ProviderPanel.svelte';
 import { getSettingsFormStore } from './settings-form-store.svelte';
 import { getSettingsStore } from './settings-store.svelte';
 import { getSettingsUiStore } from './settings-ui-store.svelte';
 
+import type { ClientKeyView } from '@ungate/shared/frontend';
+
 const store = getSettingsStore();
 const formStore = getSettingsFormStore();
 const uiStore = getSettingsUiStore();
 const tunnelStore = getTunnelStore();
 
+let clients = $state<ClientKeyView[]>([]);
 let showAdvanced = $state(false);
 let validationError = $state<string | null>(null);
 
@@ -113,7 +117,9 @@ $effect(() => {
 						type="text"
 						value={formStore.apiKey}
 						oninput={(event) => formStore.setApiKey(event.currentTarget.value)}
-						placeholder="No key (open access)" />
+						placeholder={clients.some((client) => client.kind === 'minted')
+							? 'No key (client keys only)'
+							: 'No key (open access)'} />
 				</label>
 			</div>
 		</div>
@@ -133,6 +139,10 @@ $effect(() => {
 				Bottom panel stays available in Agent layout when the editor is hidden. Takes effect the next time you open the dashboard.
 			</p>
 		</div>
+
+		<ClientsPanel
+			settingsKeySet={Boolean(store.settings.apiKey)}
+			bind:clients={clients} />
 
 		<div class="card preset-tonal-surface border border-surface-700/30 p-5 space-y-4">
 			<div class="flex items-center justify-between gap-3">

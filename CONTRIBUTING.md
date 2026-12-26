@@ -33,7 +33,7 @@ cd apps/api
 DB_PATH=$HOME/.ungate/data-dev.db PORT=4784 node dist/main.js
 ```
 
-The API listens on `0.0.0.0` by default. `UNGATE_HOST` takes a comma-separated list of addresses instead, for example `UNGATE_HOST=127.0.0.1,10.0.0.5`. Keep `127.0.0.1` in the list for the dashboard, and do not put `0.0.0.0` or `::` first in a multi-address list: on Linux the wildcard takes the port and the other addresses fail with `EADDRINUSE`. `/auth/*`, `/analytics*` and `/settings*` answer only direct loopback requests on any address; requests through a tunnel or another reverse proxy, and browser requests from any origin except the dashboard webview, get `403`.
+The API listens on `0.0.0.0` by default. `UNGATE_HOST` takes a comma-separated list of addresses instead, for example `UNGATE_HOST=127.0.0.1,10.0.0.5`. Keep `127.0.0.1` in the list for the dashboard, and do not put `0.0.0.0` or `::` first in a multi-address list: on Linux the wildcard takes the port and the other addresses fail with `EADDRINUSE`. `/auth/*`, `/analytics*`, `/settings*` and `/clients*` answer only direct loopback requests on any address; requests through a tunnel or another reverse proxy, and browser requests from any origin except the dashboard webview, get `403`.
 
 ## Prerequisites
 

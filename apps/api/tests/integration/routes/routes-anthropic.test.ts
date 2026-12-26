@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import anthropicPlugin from 'src/routes/anthropic';
+
 import { withPlugin } from '../test-harness';
 
 const proxyRequestMock = vi.fn();
@@ -25,7 +26,8 @@ describe('routes-anthropic', () => {
 			response: new Response(upstreamBody, {
 				status: 201,
 				headers: { 'content-type': 'text/plain', 'content-encoding': 'gzip', 'x-up': '1' }
-			})
+			}),
+			context: { model: 'm', source: 'claude', startTime: Date.now(), reverseToolMapping: {} }
 		});
 
 		const app = await withPlugin(anthropicPlugin, { apiKey: 'secret' });
@@ -44,7 +46,10 @@ describe('routes-anthropic', () => {
 
 	it('uses arrayBuffer fallback when body is missing', async () => {
 		const noBodyResponse = new Response(null, { status: 202, headers: { 'x-up': 'x' } });
-		proxyRequestMock.mockResolvedValueOnce({ response: noBodyResponse });
+		proxyRequestMock.mockResolvedValueOnce({
+			response: noBodyResponse,
+			context: { model: 'm', source: 'claude', startTime: Date.now(), reverseToolMapping: {} }
+		});
 
 		const app = await withPlugin(anthropicPlugin, { apiKey: 'secret' });
 		const response = await app.inject({

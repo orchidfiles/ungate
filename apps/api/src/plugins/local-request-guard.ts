@@ -6,9 +6,9 @@ const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'forward
 const DASHBOARD_ORIGIN_PREFIX = 'vscode-webview://';
 
 /**
- * Restricts admin routes (`/auth/*`, `/analytics*`, `/settings*`) to direct loopback peers so
- * binding extra non-loopback `UNGATE_HOST` addresses or exposing the server through a tunnel never
- * opens account, analytics, or settings endpoints.
+ * Restricts admin routes (`/auth/*`, `/analytics*`, `/settings*`, `/clients*`) to direct loopback
+ * peers so binding extra non-loopback `UNGATE_HOST` addresses or exposing the server through a
+ * tunnel never opens account, analytics, settings, or client key endpoints.
  */
 export class LocalRequestGuard {
 	public static isDirectLocal(request: FastifyRequest): boolean {

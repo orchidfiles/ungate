@@ -10,7 +10,7 @@ Fastify v5, spawned by the extension as a child Node.js process. Bundled with `t
 ## Server
 
 - The extension finds the port by matching `localhost:(\d+)` in stdout. Keep the `[ungate] listening on localhost:<port>` line in `src/server.ts`, and keep it outside quiet mode.
-- Admin routes (`/auth/*`, `/analytics*`, `/settings*`) must stay unreachable through the tunnel. Register new ones inside the `LocalRequestGuard` scope in `src/routes/api-routes.ts`. The guard also rejects any `Origin` other than `vscode-webview://`, so websites open in the user's browser cannot call them.
+- Admin routes (`/auth/*`, `/analytics*`, `/settings*`, `/clients*`) must stay unreachable through the tunnel. Register new ones inside the `LocalRequestGuard` scope in `src/routes/api-routes.ts`. The guard also rejects any `Origin` other than `vscode-webview://`, so websites open in the user's browser cannot call them.
 
 ## Tests
 
@@ -33,6 +33,7 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 - SQLite through Drizzle and better-sqlite3. `~/.ungate/data.db` is the default, `~/.ungate/data-dev.db` is used in dev through `DB_PATH`. Check which one the running process uses before debugging auth or analytics.
 - Claude and ChatGPT logins live in `oauth_accounts` (tokens, cooldown, needs-login state, one row per account); `oauth_policies` holds the active account and auto-switch per provider. `provider_settings` holds the MiniMax key; Claude/OpenAI rows there come only from older builds and are adopted at startup.
 - Generate migrations with `pnpm drizzle-kit generate --name <index>`; files are named `_0000.sql`, `_0001.sql`, …
+- When a rebase renumbers a migration, change the file name and its `idx`, `tag` and `when` in `drizzle/meta/_journal.json`. `when` must be later than in the previous entry: Drizzle silently skips a migration whose `when` is not above the last applied one. A local database that already ran a later `when` from another branch skips it too.
 - Default models are seeded only by migrations, with `INSERT OR IGNORE`. There are no runtime defaults in code.
 
 ## Account rotation
@@ -59,6 +60,7 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 `GET /analytics/insights?period=` reads per-request telemetry from `requests` through `UsageInsightsQuery` in `src/database/insights.ts`. It is analysis-only and never influences routing or account selection.
 
 - `RequestHeuristics` runs once in `src/routes/openai.ts`; its result travels on `RequestContext.telemetry` to every `Requests.record` call. Merge into `context.telemetry`, do not replace it.
+- `/v1/messages` does not go through `RequestHeuristics`. `src/routes/anthropic.ts` adds `clientId` and leaves one row per request: `AnthropicSseTap` reads a stream without changing its bytes and records it at the end, other responses are recorded by `CompletionRequestTelemetry.recordMessagesResponse`. A failed write is logged and must not break the answer.
 - Sessions and continuations are estimates. `sessionKey` hashes the whole message that opened the chat, because Cursor's shared preamble makes a prefix collide across chats. If the preamble is a separate user message, the first one with `<user_query>` is used. The model is left out so switching models keeps the session.
 - Telemetry columns added in `_0013` are null for older rows; the dashboard shows them as not tracked, not as 0. `cacheReported` marks rows whose provider reported a cache split, and only those count toward the cache hit rate.
 - A request the client cancelled is stored with `stopReason: 'aborted'` and its provider as `source`. `source: 'error'` is only for failures, because it feeds the account error counts.

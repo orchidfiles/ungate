@@ -6,6 +6,7 @@ vi.mock('$shared/api', () => ({
 	Api: {
 		fetchAnalytics: () => Promise.resolve(null),
 		fetchTokenSeries: () => Promise.resolve({ period: 'day', series: [] }),
+		fetchClientUsage: () => Promise.resolve({ period: 'day', clients: [] }),
 		fetchSettings: () =>
 			Promise.resolve({
 				models: [

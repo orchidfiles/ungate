@@ -1,32 +1,14 @@
-import { hoursToMilliseconds } from 'date-fns';
-
 import { Analytics } from '../database/analytics';
 
-import type { Period } from '@ungate/shared';
+import { AnalyticsPeriod } from './analytics-period';
+
 import type { FastifyPluginCallback } from 'fastify';
-
-const PERIOD_OFFSETS: Record<Exclude<Period, 'all'>, number> = {
-	hour: hoursToMilliseconds(1),
-	day: hoursToMilliseconds(24),
-	week: hoursToMilliseconds(24 * 7),
-	month: hoursToMilliseconds(24 * 30)
-};
-
-function toPeriod(value: string | undefined): Period {
-	if (value === 'hour' || value === 'day' || value === 'week' || value === 'month' || value === 'all') {
-		return value;
-	}
-
-	return 'day';
-}
 
 const plugin: FastifyPluginCallback = (app) => {
 	app.get('/analytics', async (request, reply) => {
-		const period = toPeriod((request.query as Record<string, string>).period);
-		const now = Date.now();
-		const since = period === 'all' ? 0 : now - PERIOD_OFFSETS[period];
+		const { period, since, until } = AnalyticsPeriod.getWindow(request.query);
 
-		const analytics = Analytics.getSummary(since, now);
+		const analytics = Analytics.getSummary(since, until);
 
 		return reply.send({
 			period,
@@ -44,20 +26,16 @@ const plugin: FastifyPluginCallback = (app) => {
 	});
 
 	app.get('/analytics/tokens', async (request, reply) => {
-		const period = toPeriod((request.query as Record<string, string>).period);
-		const now = Date.now();
-		const since = period === 'all' ? 0 : now - PERIOD_OFFSETS[period];
-		const series = Analytics.getTokenSeries(period, since, now);
+		const { period, since, until } = AnalyticsPeriod.getWindow(request.query);
+		const series = Analytics.getTokenSeries(period, since, until);
 
 		return reply.send({ period, series });
 	});
 
 	app.get('/analytics/insights', async (request, reply) => {
-		const period = toPeriod((request.query as Record<string, string>).period);
-		const now = Date.now();
-		const since = period === 'all' ? 0 : now - PERIOD_OFFSETS[period];
+		const { period, since, until } = AnalyticsPeriod.getWindow(request.query);
 
-		return reply.send(Analytics.getInsights(period, since, now));
+		return reply.send(Analytics.getInsights(period, since, until));
 	});
 
 	app.post('/analytics/reset', async (_request, reply) => {

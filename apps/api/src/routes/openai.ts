@@ -7,7 +7,7 @@ import {
 	MiniMaxChatHandler,
 	OpenAiMappedChatHandler
 } from 'src/orchestration/openai/provider-handlers';
-import { apiKeyAuth } from 'src/plugins/auth';
+import { ClientKeyAuth } from 'src/plugins/auth';
 import { logger } from 'src/utils/logger';
 
 import type { FastifyPluginCallback } from 'fastify';
@@ -16,14 +16,17 @@ import type { OpenAIChatRequest } from 'src/types/openai';
 const plugin: FastifyPluginCallback = (app) => {
 	const { config } = app;
 
-	app.post('/v1/chat/completions', { onRequest: apiKeyAuth(config) }, async (request, reply) => {
+	app.post('/v1/chat/completions', { onRequest: ClientKeyAuth.getHook(config) }, async (request, reply) => {
 		try {
 			const openaiBody = request.body as OpenAIChatRequest;
 			const resolvedModel = ModelMappings.resolveForChatCompletion(
 				openaiBody.model,
 				openaiBody.reasoning_effort ?? openaiBody.reasoning?.effort ?? null
 			);
-			const telemetry = CompletionRequestTelemetry.fromRequest(openaiBody, resolvedModel);
+			const telemetry = {
+				...CompletionRequestTelemetry.fromRequest(openaiBody, resolvedModel),
+				clientId: request.clientId
+			};
 
 			// Branch order matters: MiniMax (mapping or name prefix) -> DB-mapped OpenAI -> DB-mapped Cursor -> default Claude.
 			// A Cursor mapping never falls through to Claude.
