@@ -153,7 +153,6 @@ export class RequestBuilder {
 				prepared.context_management = {
 					edits: CLAUDE_CODE_OPUS_PACKET.contextManagement.edits.map((edit) => ({ type: edit.type, keep: edit.keep }))
 				};
-				logger.log(`Reasoning budget (${budgetValue}) → adaptive thinking (effort: ${effort})`);
 			} else {
 				logger.log(`Reasoning budget (${budgetValue}) ignored — no matching effort tier`);
 			}

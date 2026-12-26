@@ -222,4 +222,44 @@ describe('database-model-mappings', () => {
 			expect(ModelMappings.resolveForChatCompletion('custom')).toBeNull();
 		});
 	});
+
+	describe('when Cursor proxy sends a built-in Claude model', () => {
+		it.each(['low', 'medium', 'high', 'xhigh', 'max'])('takes the model and %s from the name, not from the table', (effort) => {
+			const id = `ungate2-opus-5-6-${effort}`;
+			ModelMappings.replace([
+				{
+					id,
+					label: 'Conflicting row',
+					provider: 'openai',
+					upstreamModel: 'gpt-5.5',
+					sortOrder: 0,
+					reasoningBudget: null,
+					serviceTier: null
+				}
+			]);
+
+			expect(ModelMappings.resolveForChatCompletion(id)).toMatchObject({
+				id,
+				provider: 'claude',
+				upstreamModel: 'claude-opus-5-6',
+				reasoningBudget: effort
+			});
+		});
+
+		it.each([
+			['ungate2-haiku-4-5', 'claude-haiku-4-5'],
+			['ungate2-opus-4-5', 'claude-opus-4-5'],
+			['ungate2-sonnet-4', 'claude-sonnet-4-20250514']
+		])('resolves %s without an effort', (id, upstreamModel) => {
+			expect(ModelMappings.resolveForChatCompletion(id)).toMatchObject({
+				provider: 'claude',
+				upstreamModel,
+				reasoningBudget: null
+			});
+		});
+
+		it.each(['ungate2-high', 'ungate2-opus-5-6-turbo'])('rejects the malformed name %s', (id) => {
+			expect(() => ModelMappings.resolveForChatCompletion(id)).toThrow(id);
+		});
+	});
 });

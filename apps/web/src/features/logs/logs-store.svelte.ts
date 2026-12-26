@@ -1,46 +1,30 @@
 import { postExtensionMessage } from '$shared/vscode';
 
-import type { ExtensionToWebview, LogEntry } from '@ungate/shared/frontend';
+import type { ExtensionToWebview, LogEntry, LogSource } from '@ungate/shared/frontend';
 
 const MAX_LOG_ENTRIES = 500;
 
 interface LogsStore {
-	readonly apiLogs: LogEntry[];
-	readonly tunnelLogs: LogEntry[];
-	clearApi(): void;
-	clearTunnel(): void;
-	copyApi(): Promise<void>;
-	copyTunnel(): Promise<void>;
+	readonly logs: Record<LogSource, LogEntry[]>;
+	clear(source: LogSource): void;
+	copy(source: LogSource): Promise<void>;
 }
 
-let apiLogs = $state<LogEntry[]>([]);
-let tunnelLogs = $state<LogEntry[]>([]);
+const logs = $state<Record<LogSource, LogEntry[]>>({ api: [], tunnel: [], proxy: [] });
 
 function handleMessage(event: MessageEvent): void {
 	const message = event.data as ExtensionToWebview;
 
 	if (message.type === 'log') {
-		if (message.source === 'api') {
-			apiLogs = trimLogEntries([...apiLogs, message.entry]);
-		} else {
-			tunnelLogs = trimLogEntries([...tunnelLogs, message.entry]);
-		}
+		logs[message.source] = trimLogEntries([...logs[message.source], message.entry]);
 	}
 
 	if (message.type === 'log-bulk') {
-		if (message.source === 'api') {
-			apiLogs = trimLogEntries([...apiLogs, ...message.entries]);
-		} else {
-			tunnelLogs = trimLogEntries([...tunnelLogs, ...message.entries]);
-		}
+		logs[message.source] = trimLogEntries([...logs[message.source], ...message.entries]);
 	}
 
 	if (message.type === 'logs-cleared') {
-		if (message.source === 'api') {
-			apiLogs = [];
-		} else {
-			tunnelLogs = [];
-		}
+		logs[message.source] = [];
 	}
 }
 
@@ -54,22 +38,13 @@ function trimLogEntries(entries: LogEntry[]): LogEntry[] {
 
 window.addEventListener('message', handleMessage);
 
-function clearApi(): void {
-	apiLogs = [];
-	postExtensionMessage({ type: 'clear-logs', source: 'api' });
+function clear(source: LogSource): void {
+	logs[source] = [];
+	postExtensionMessage({ type: 'clear-logs', source });
 }
 
-function clearTunnel(): void {
-	tunnelLogs = [];
-	postExtensionMessage({ type: 'clear-logs', source: 'tunnel' });
-}
-
-async function copyApi(): Promise<void> {
-	await navigator.clipboard.writeText(formatLogs(apiLogs));
-}
-
-async function copyTunnel(): Promise<void> {
-	await navigator.clipboard.writeText(formatLogs(tunnelLogs));
+async function copy(source: LogSource): Promise<void> {
+	await navigator.clipboard.writeText(formatLogs(logs[source]));
 }
 
 function formatLogs(entries: LogEntry[]): string {
@@ -78,16 +53,11 @@ function formatLogs(entries: LogEntry[]): string {
 
 export function getLogsStore(): LogsStore {
 	const store: LogsStore = {
-		get apiLogs() {
-			return apiLogs;
+		get logs() {
+			return logs;
 		},
-		get tunnelLogs() {
-			return tunnelLogs;
-		},
-		clearApi,
-		clearTunnel,
-		copyApi,
-		copyTunnel
+		clear,
+		copy
 	};
 
 	return store;

@@ -234,7 +234,7 @@ export class ApiServer {
 		this.stdoutBuffer += text;
 
 		for (const line of text.split('\n').filter((l) => l.trim())) {
-			this.callbacks.onLog(this.parseLogLevel(line), line);
+			this.callbacks.onLog('info', line);
 		}
 
 		const match = /localhost:(\d+)/.exec(this.stdoutBuffer);
@@ -531,20 +531,6 @@ export class ApiServer {
 		}
 
 		return path.join(this.context.extensionPath, 'bundled', 'api');
-	}
-
-	private parseLogLevel(line: string): LogEntry['level'] {
-		const lower = line.toLowerCase();
-
-		if (lower.includes('error') || lower.includes('fatal')) {
-			return 'error';
-		}
-
-		if (lower.includes('warn')) {
-			return 'warn';
-		}
-
-		return 'info';
 	}
 
 	private async ensureNativeDeps(): Promise<void> {

@@ -119,6 +119,29 @@ describe('CloudflaredProcess', () => {
 		expect(CloudflaredProcess.servesApiPort('cloudflared tunnel --url http://localhost:47821', 47821)).toBe(false);
 	});
 
+	it.each(['darwin', 'win32'])('finds only the tunnels Ungate started on %s', (platform) => {
+		Object.defineProperty(process, 'platform', { value: platform });
+		const logPath = '/home/some user/.ungate/cloudflared.log';
+		const args = 'tunnel --url http://127.0.0.1:47821 --config /dev/null --metrics 127.0.0.1:5000';
+		vi.mocked(cp.spawnSync).mockReturnValueOnce({
+			pid: 0,
+			output: [],
+			stdout: [
+				`  11 /home/some user/.ungate/bin/cloudflared ${args} --logfile ${logPath}`,
+				`12 "C:\\bin\\cloudflared.exe" ${args} --logfile "${logPath}"`,
+				`13 cloudflared ${args}`,
+				`14 cloudflared ${args} --logfile /other/cloudflared.log`,
+				`15 tail -f ${logPath}`,
+				''
+			].join('\r\n'),
+			stderr: '',
+			status: 0,
+			signal: null
+		});
+
+		expect(CloudflaredProcess.findByLogPath(logPath)).toEqual([11, 12]);
+	});
+
 	it('reads a live process command line and rejects a pid that is not cloudflared', () => {
 		const command = CloudflaredProcess.commandOf(process.pid);
 

@@ -3,15 +3,28 @@ import * as path from 'node:path';
 
 import * as vscode from 'vscode';
 
+import {
+	LOG_SOURCES,
+	type LogSource,
+	type DashboardPlacement,
+	type LogEntry,
+	type RuntimeCursorProxyState,
+	type TunnelState,
+	type WebviewToExtension
+} from '@ungate/shared/frontend';
+
 import { SharedLogStore } from './runtime-state/shared-log-store';
-import { LogRingBuffer } from './utils/log-ring-buffer';
 
-import type { DashboardPlacement, LogEntry, TunnelState, WebviewToExtension } from '@ungate/shared/frontend';
-
-const LOG_BUFFER_SIZE = 500;
 const LOG_POLL_INTERVAL_MS = 500;
 
-const MSGS_SIMPLE = ['webview-ready', 'restart-server', 'start-tunnel', 'stop-tunnel', 'restart-tunnel'] as const;
+const MSGS_SIMPLE = [
+	'webview-ready',
+	'restart-server',
+	'start-tunnel',
+	'stop-tunnel',
+	'restart-tunnel',
+	'restart-cursor-proxy'
+] as const;
 
 export type Msg =
 	| { type: 'open-external-url'; url: string }
@@ -22,7 +35,8 @@ export type Msg =
 	| { type: 'set-dashboard-placement'; placement: DashboardPlacement }
 	| { type: 'set-ngrok-domain'; domain: string | null }
 	| { type: 'set-cursor-provider-enabled'; enabled: boolean }
-	| { type: 'clear-logs'; source: 'api' | 'tunnel' }
+	| { type: 'set-cursor-proxy-enabled'; enabled: boolean }
+	| { type: 'clear-logs'; source: LogSource }
 	| Extract<WebviewToExtension, { type: (typeof MSGS_SIMPLE)[number] }>;
 
 const DASHBOARD_VIEW_ID = 'ungate.dashboard';
@@ -33,11 +47,8 @@ const LEGACY_DASHBOARD_PLACEMENT_SETTING = 'dashboardPlacement';
 export class Dashboard implements vscode.WebviewViewProvider {
 	private panel: vscode.WebviewPanel | null = null;
 	private view: vscode.WebviewView | null = null;
-	private readonly apiLogBuffer = new LogRingBuffer(LOG_BUFFER_SIZE);
-	private readonly tunnelLogBuffer = new LogRingBuffer(LOG_BUFFER_SIZE);
 	private currentPort: number | null = null;
-	private apiLogFileOffset = 0;
-	private tunnelLogFileOffset = 0;
+	private readonly logFileOffsets: Record<LogSource, number> = { api: 0, tunnel: 0, proxy: 0 };
 	private logPollTimer: NodeJS.Timeout | null = null;
 
 	constructor(
@@ -53,8 +64,7 @@ export class Dashboard implements vscode.WebviewViewProvider {
 
 		webviewView.onDidChangeVisibility(() => {
 			if (webviewView.visible) {
-				this.sendBufferedLogs('api');
-				this.sendBufferedLogs('tunnel');
+				this.sendAllBufferedLogs();
 			}
 		});
 
@@ -124,17 +134,13 @@ export class Dashboard implements vscode.WebviewViewProvider {
 		this.rebuildHtml();
 	}
 
-	pushLog(source: 'api' | 'tunnel', entry: LogEntry): void {
-		const buffer = source === 'api' ? this.apiLogBuffer : this.tunnelLogBuffer;
-		buffer.push(entry);
+	pushLog(source: LogSource, entry: LogEntry): void {
 		SharedLogStore.append(source, entry);
 
 		this.postToWebviews({ type: 'log', source, entry });
 	}
 
-	clearLogs(source: 'api' | 'tunnel'): void {
-		const buffer = source === 'api' ? this.apiLogBuffer : this.tunnelLogBuffer;
-		buffer.clear();
+	clearLogs(source: LogSource): void {
 		SharedLogStore.clear(source);
 		this.syncLogFileOffsets();
 		this.postToWebviews({ type: 'logs-cleared', source });
@@ -142,9 +148,12 @@ export class Dashboard implements vscode.WebviewViewProvider {
 
 	sendInitialState(tunnelState: TunnelState): void {
 		this.sendPort();
-		this.sendBufferedLogs('api');
-		this.sendBufferedLogs('tunnel');
+		this.sendAllBufferedLogs();
 		this.postToWebviews({ type: 'tunnel-status', state: tunnelState });
+	}
+
+	sendCursorProxyState(state: RuntimeCursorProxyState): void {
+		this.postToWebviews({ type: 'cursor-proxy-state', state });
 	}
 
 	sendKeyFixState(enabled: boolean): void {
@@ -189,8 +198,7 @@ export class Dashboard implements vscode.WebviewViewProvider {
 
 		this.panel.onDidChangeViewState(() => {
 			if (this.panel?.visible) {
-				this.sendBufferedLogs('api');
-				this.sendBufferedLogs('tunnel');
+				this.sendAllBufferedLogs();
 			}
 		});
 
@@ -236,7 +244,12 @@ export class Dashboard implements vscode.WebviewViewProvider {
 			return { type: 'open-external-url', url };
 		}
 
-		if (type === 'set-key-fix-enabled' || type === 'set-auto-tunnel-enabled' || type === 'set-cursor-provider-enabled') {
+		if (
+			type === 'set-key-fix-enabled' ||
+			type === 'set-auto-tunnel-enabled' ||
+			type === 'set-cursor-provider-enabled' ||
+			type === 'set-cursor-proxy-enabled'
+		) {
 			const enabled = record.enabled;
 
 			if (typeof enabled !== 'boolean') {
@@ -291,9 +304,9 @@ export class Dashboard implements vscode.WebviewViewProvider {
 		}
 
 		if (type === 'clear-logs') {
-			const source = record.source;
+			const source = LOG_SOURCES.find((item) => item === record.source);
 
-			if (source !== 'api' && source !== 'tunnel') {
+			if (source === undefined) {
 				return null;
 			}
 
@@ -349,7 +362,13 @@ export class Dashboard implements vscode.WebviewViewProvider {
 		}
 	}
 
-	private sendBufferedLogs(source: 'api' | 'tunnel'): void {
+	private sendAllBufferedLogs(): void {
+		for (const source of LOG_SOURCES) {
+			this.sendBufferedLogs(source);
+		}
+	}
+
+	private sendBufferedLogs(source: LogSource): void {
 		const entries = SharedLogStore.readAll(source);
 
 		if (entries.length > 0) {
@@ -365,8 +384,9 @@ export class Dashboard implements vscode.WebviewViewProvider {
 		}
 
 		this.logPollTimer = setInterval(() => {
-			this.pollSharedLogs('api');
-			this.pollSharedLogs('tunnel');
+			for (const source of LOG_SOURCES) {
+				this.pollSharedLogs(source);
+			}
 		}, LOG_POLL_INTERVAL_MS);
 	}
 
@@ -381,15 +401,9 @@ export class Dashboard implements vscode.WebviewViewProvider {
 		}
 	}
 
-	private pollSharedLogs(source: 'api' | 'tunnel'): void {
-		const offset = source === 'api' ? this.apiLogFileOffset : this.tunnelLogFileOffset;
-		const { entries, nextOffset } = SharedLogStore.readSince(source, offset);
-
-		if (source === 'api') {
-			this.apiLogFileOffset = nextOffset;
-		} else {
-			this.tunnelLogFileOffset = nextOffset;
-		}
+	private pollSharedLogs(source: LogSource): void {
+		const { entries, nextOffset } = SharedLogStore.readSince(source, this.logFileOffsets[source]);
+		this.logFileOffsets[source] = nextOffset;
 
 		for (const entry of entries) {
 			this.postToWebviews({ type: 'log', source, entry });
@@ -399,8 +413,9 @@ export class Dashboard implements vscode.WebviewViewProvider {
 	private syncLogFileOffsets(): void {
 		const fileSize = SharedLogStore.getFileSize();
 
-		this.apiLogFileOffset = fileSize;
-		this.tunnelLogFileOffset = fileSize;
+		for (const source of LOG_SOURCES) {
+			this.logFileOffsets[source] = fileSize;
+		}
 	}
 
 	private buildHtml(webview: vscode.Webview): string {
