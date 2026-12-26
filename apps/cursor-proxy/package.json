@@ -1,0 +1,23 @@
+{
+	"name": "@ungate/cursor-proxy",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build:bundle": "tsup",
+		"lint": "eslint .",
+		"lint:fix": "eslint . --fix",
+		"test": "vitest run",
+		"typecheck": "tsc --noEmit -p ."
+	},
+	"dependencies": {
+		"tslib": "~2.8.1"
+	},
+	"devDependencies": {
+		"@types/node": "~22.15.35",
+		"@ungate/dev-kit": "workspace:*",
+		"tsup": "~8.5.1",
+		"typescript": "~5.7.0",
+		"vite-tsconfig-paths": "~5.1.4",
+		"vitest": "~4.0.18"
+	}
+}

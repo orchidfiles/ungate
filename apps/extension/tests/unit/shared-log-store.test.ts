@@ -39,6 +39,17 @@ describe('SharedLogStore', () => {
 		expect(SharedLogStore.readAll('tunnel')).toEqual([{ timestamp: 2, level: 'info', message: 'tunnel-1' }]);
 	});
 
+	it('keeps proxy entries when another source is trimmed', () => {
+		SharedLogStore.append('proxy', { timestamp: 0, level: 'info', message: 'proxy-1' });
+
+		for (let index = 1; index < 505; index += 1) {
+			SharedLogStore.append('tunnel', { timestamp: index, level: 'info', message: `tunnel-${index}` });
+		}
+
+		expect(SharedLogStore.readAll('proxy')).toEqual([{ timestamp: 0, level: 'info', message: 'proxy-1' }]);
+		expect(SharedLogStore.readAll('tunnel')).toHaveLength(500);
+	});
+
 	it('keeps at most 500 entries per source', () => {
 		for (let index = 0; index < 505; index += 1) {
 			SharedLogStore.append('api', { timestamp: index, level: 'info', message: `api-${index}` });

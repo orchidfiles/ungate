@@ -40,6 +40,12 @@ export class TestHelper {
 				enabled: false,
 				billingGuard: true
 			},
+			cursorProxy: {
+				enabled: false,
+				status: 'stopped',
+				pid: null,
+				lastError: null
+			},
 			tunnelProvider: 'quick',
 			ngrokDomain: null,
 			clients,

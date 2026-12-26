@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => {
 			}
 		>(),
 		isRunningCommandMock: vi.fn<(pid: number, port: number | null) => boolean>(() => false),
+		findByLogPathMock: vi.fn<(logPath: string) => number[]>(() => []),
 		readHostnameMock: vi.fn<() => Promise<string | null> | null>(() => null)
 	};
 });
@@ -53,6 +54,7 @@ vi.mock('node:fs', async (importOriginal) => {
 vi.mock('../../src/runtime-state', () => {
 	return {
 		CloudflaredProcess: {
+			findByLogPath: (logPath: string) => mocks.findByLogPathMock(logPath),
 			isRunningCommand: (pid: number, port: number | null) => mocks.isRunningCommandMock(pid, port),
 			terminate: (pid: number) => process.kill(pid)
 		},
@@ -91,6 +93,8 @@ describe('TunnelManager quick tunnel adoption and retry', () => {
 		mocks.readHostnameMock.mockReturnValue(null);
 		mocks.isRunningCommandMock.mockReset();
 		mocks.isRunningCommandMock.mockReturnValue(false);
+		mocks.findByLogPathMock.mockReset();
+		mocks.findByLogPathMock.mockReturnValue([]);
 		mocks.runtimeReadMock.mockReset();
 		mocks.runtimeReadMock.mockReturnValue({
 			clients: {},
@@ -127,6 +131,40 @@ describe('TunnelManager quick tunnel adoption and retry', () => {
 			expect.objectContaining({ pid: 42, metricsPort: 45000, originPort: 47821 })
 		]);
 		expect(mocks.killMock).not.toHaveBeenCalled();
+	});
+
+	it('start and stop kill tunnels left by earlier sessions that the state no longer records', async () => {
+		mocks.findByLogPathMock.mockReturnValue([51, 52]);
+		const manager = createManager();
+
+		await manager.start(47821);
+
+		expect(mocks.findByLogPathMock).toHaveBeenCalledWith(config.paths.cloudflaredLogPath);
+		expect(mocks.killMock.mock.calls).toEqual([[51], [52]]);
+		expect(FakeDetachedCloudflared.starts).toHaveLength(1);
+
+		mocks.killMock.mockReset();
+		mocks.findByLogPathMock.mockReturnValue([53]);
+		manager.stop();
+
+		expect(mocks.killMock.mock.calls).toEqual([[53]]);
+	});
+
+	it('keeps the adopted tunnel while killing the other leftovers', async () => {
+		mocks.isRunningCommandMock.mockReturnValue(true);
+		mocks.findByLogPathMock.mockReturnValue([42, 51]);
+		FakeDetachedCloudflared.reportedHostname = 'kept.trycloudflare.com';
+		mocks.runtimeReadMock.mockReturnValue({
+			clients: {},
+			tunnelProvider: 'quick',
+			tunnel: { url: KEPT_URL, pid: 42, metricsPort: 45000 }
+		});
+		const manager = createManager();
+
+		await manager.start(47821);
+
+		expect(manager.getState().status).toBe('running');
+		expect(mocks.killMock.mock.calls).toEqual([[51]]);
 	});
 
 	it('starts a new tunnel when the metrics hostname does not match the recorded url', async () => {

@@ -1,26 +1,26 @@
 import * as fs from 'node:fs';
 
-import { config } from './config';
+import { LOG_SOURCES, type LogEntry, type LogSource } from '@ungate/shared/frontend';
 
-import type { LogEntry } from '@ungate/shared/frontend';
+import { config } from './config';
 
 const MAX_LOG_ENTRIES_PER_SOURCE = 500;
 const sharedLogPath = config.paths.sharedLogPath;
 
 interface SharedLogRecord {
-	source: 'api' | 'tunnel';
+	source: LogSource;
 	entry: LogEntry;
 }
 
 export class SharedLogStore {
-	public static append(source: 'api' | 'tunnel', entry: LogEntry): void {
+	public static append(source: LogSource, entry: LogEntry): void {
 		this.ensureDirectory();
 		const record: SharedLogRecord = { source, entry };
 		fs.appendFileSync(sharedLogPath, `${JSON.stringify(record)}\n`, 'utf8');
 		this.trimIfNeeded();
 	}
 
-	public static clear(source: 'api' | 'tunnel'): void {
+	public static clear(source: LogSource): void {
 		this.ensureDirectory();
 
 		if (!fs.existsSync(sharedLogPath)) {
@@ -33,7 +33,7 @@ export class SharedLogStore {
 		this.writeRecords(kept);
 	}
 
-	public static readAll(source: 'api' | 'tunnel'): LogEntry[] {
+	public static readAll(source: LogSource): LogEntry[] {
 		return this.readFromDisk(source);
 	}
 
@@ -47,7 +47,7 @@ export class SharedLogStore {
 		return fs.statSync(sharedLogPath).size;
 	}
 
-	public static readSince(source: 'api' | 'tunnel', byteOffset: number): { entries: LogEntry[]; nextOffset: number } {
+	public static readSince(source: LogSource, byteOffset: number): { entries: LogEntry[]; nextOffset: number } {
 		this.ensureDirectory();
 
 		if (!fs.existsSync(sharedLogPath)) {
@@ -76,7 +76,7 @@ export class SharedLogStore {
 		return { entries, nextOffset };
 	}
 
-	private static readFromDisk(source: 'api' | 'tunnel'): LogEntry[] {
+	private static readFromDisk(source: LogSource): LogEntry[] {
 		this.ensureDirectory();
 
 		if (!fs.existsSync(sharedLogPath)) {
@@ -88,7 +88,7 @@ export class SharedLogStore {
 		return this.parseContent(source, content);
 	}
 
-	private static parseContent(source: 'api' | 'tunnel', content: string): LogEntry[] {
+	private static parseContent(source: LogSource, content: string): LogEntry[] {
 		const entries: LogEntry[] = [];
 		const lines = content.split('\n').filter((line) => line.trim());
 
@@ -133,18 +133,15 @@ export class SharedLogStore {
 
 	private static trimIfNeeded(): void {
 		const records = this.readAllRecords();
-		const api = records.filter((record) => record.source === 'api');
-		const tunnel = records.filter((record) => record.source === 'tunnel');
-		const nextApi = api.length > MAX_LOG_ENTRIES_PER_SOURCE ? api.slice(-MAX_LOG_ENTRIES_PER_SOURCE) : api;
-		const nextTunnel = tunnel.length > MAX_LOG_ENTRIES_PER_SOURCE ? tunnel.slice(-MAX_LOG_ENTRIES_PER_SOURCE) : tunnel;
+		const kept = LOG_SOURCES.flatMap((source) =>
+			records.filter((record) => record.source === source).slice(-MAX_LOG_ENTRIES_PER_SOURCE)
+		);
 
-		if (nextApi.length === api.length && nextTunnel.length === tunnel.length) {
+		if (kept.length === records.length) {
 			return;
 		}
 
-		const merged = [...nextApi, ...nextTunnel].sort((left, right) => left.entry.timestamp - right.entry.timestamp);
-
-		this.writeRecords(merged);
+		this.writeRecords(kept.sort((left, right) => left.entry.timestamp - right.entry.timestamp));
 	}
 
 	private static ensureDirectory(): void {

@@ -440,8 +440,6 @@ export async function proxyRequest(
 	const claudeResult = await AnthropicClient.request(endpoint, body, caller, signal);
 
 	if (claudeResult.success) {
-		logger.log('✓ Request served via Claude Code');
-
 		const usage = await AnthropicClient.extractUsage(claudeResult.response, stream, claudeResult.reverseToolMapping);
 		const { inputTokens, outputTokens } = usage;
 

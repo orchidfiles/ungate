@@ -4,6 +4,7 @@ import type {
 	runtimeApiStatusSchema,
 	runtimeClientEntrySchema,
 	runtimeCursorProviderStateSchema,
+	runtimeCursorProxyStateSchema,
 	runtimeTunnelProviderSchema,
 	runtimeCommandActionSchema,
 	runtimeCommandSchema,
@@ -26,5 +27,6 @@ export type RuntimeTunnelState = z.infer<typeof runtimeTunnelStateSchema>;
 export type RuntimeAutoTunnelState = z.infer<typeof runtimeAutoTunnelStateSchema>;
 export type TunnelWarning = z.infer<typeof runtimeTunnelWarningSchema>;
 export type RuntimeCursorProviderState = z.infer<typeof runtimeCursorProviderStateSchema>;
+export type RuntimeCursorProxyState = z.infer<typeof runtimeCursorProxyStateSchema>;
 export type TunnelProvider = z.infer<typeof runtimeTunnelProviderSchema>;
 export type RuntimeState = z.infer<typeof runtimeStateSchema>;

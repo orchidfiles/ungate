@@ -10,8 +10,10 @@
 	"scripts": {
 		"tunnel": "pnpm --filter @ungate/scripts run tunnel",
 		"package:build": "bash scripts/build-package/run.sh",
+		"package:reinstall": "bash scripts/reinstall-extension/run.sh",
+		"cursor:models": "bash scripts/list-cursor-models/run.sh",
 		"lint:fix": "pnpm -r --parallel run lint:fix",
-		"test": "pnpm --filter ungate test && pnpm --filter @ungate/web test && pnpm --filter @ungate/api test",
+		"test": "pnpm --filter ungate test && pnpm --filter @ungate/web test && pnpm --filter @ungate/cursor-proxy test && pnpm --filter @ungate/api test",
 		"prepare": "husky"
 	},
 	"devDependencies": {

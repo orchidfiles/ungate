@@ -30,6 +30,7 @@ vi.mock('node:child_process', () => {
 vi.mock('src/runtime-state', () => {
 	return {
 		CloudflaredProcess: {
+			findByLogPath: () => [],
 			findServing: () => null
 		},
 		RuntimeStateStore: {

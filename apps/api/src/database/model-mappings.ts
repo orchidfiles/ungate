@@ -16,6 +16,12 @@ import { modelMappings } from './schema';
 
 import { getDb } from './index';
 
+/** Set by the Cursor proxy (`apps/cursor-proxy`) on built-in Claude models instead of `claude-`. */
+const builtInPrefix = 'ungate2-';
+const builtInPattern = /^ungate2-([a-z]+(?:-\d+)+)(?:-([a-z]+))?$/;
+/** Cursor's name differs from the Anthropic id only for these models. */
+const builtInUpstreamModels = new Map([['sonnet-4', 'claude-sonnet-4-20250514']]);
+
 export class DuplicateModelIdError extends Error {
 	constructor(readonly modelId: string) {
 		super(`Model ID "${modelId}" is used more than once`);
@@ -132,7 +138,6 @@ export class ModelMappings {
 	}
 
 	static resolveForChatCompletion(requestedModel: string, requestedEffort: string | null = null): ModelMappingConfig | null {
-		const mappings = this.list();
 		const t = requestedModel.trim();
 
 		if (!t) {
@@ -140,6 +145,12 @@ export class ModelMappings {
 		}
 
 		const lower = t.toLowerCase();
+
+		if (lower.startsWith(builtInPrefix)) {
+			return this.resolveBuiltIn(lower);
+		}
+
+		const mappings = this.list();
 
 		// Ids are what users configure in Cursor, so every id match outranks upstream matches.
 		const byId = mappings.find((m) => m.id === t) ?? mappings.find((m) => m.id.toLowerCase() === lower);
@@ -165,6 +176,31 @@ export class ModelMappings {
 		}
 
 		return null;
+	}
+
+	/** Resolves `ungate2-<name>[-<effort>]` to `claude-<name>` from the name alone, so user mappings cannot redirect it. */
+	private static resolveBuiltIn(id: string): ModelMappingConfig {
+		const match = builtInPattern.exec(id);
+		const effort = match?.[2] ?? null;
+
+		if (match === null || (effort !== null && !isReasoningBudgetTier(effort))) {
+			throw new Error(`Unknown model name "${id}"`);
+		}
+
+		const name = match[1];
+
+		const model: ModelMappingConfig = {
+			id,
+			label: id,
+			provider: 'claude',
+			upstreamModel: builtInUpstreamModels.get(name) ?? `claude-${name}`,
+			sortOrder: 0,
+			reasoningBudget: effort,
+			serviceTier: null,
+			toolMode: null
+		};
+
+		return model;
 	}
 
 	/** Appends one mapping after the existing rows. Throws DuplicateModelIdError on an id collision. */

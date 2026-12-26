@@ -158,6 +158,64 @@ describe('AutoTunnel.reconcile', () => {
 	});
 });
 
+describe('AutoTunnel with the Cursor proxy on', () => {
+	const url = 'https://a.trycloudflare.com';
+
+	function proxyState(autoTunnelEnabled = false): RuntimeState {
+		const state = TestHelper.createRuntimeState(['window-a']);
+		state.autoTunnel.enabled = autoTunnelEnabled;
+		state.cursorProxy.enabled = true;
+
+		return state;
+	}
+
+	beforeEach(() => {
+		mocks.state = proxyState();
+		mocks.clipboardWriteMock.mockClear();
+		mocks.showInfoMock.mockClear();
+	});
+
+	it('starts the tunnel although the toggle is off', async () => {
+		const { autoTunnel, deps } = createAutoTunnel();
+
+		await autoTunnel.reconcile(proxyState(), { port: 4783, ownsTunnel: true });
+
+		expect(deps.startTunnel).toHaveBeenCalledExactlyOnceWith(4783);
+		expect(autoTunnel.isEnabled()).toBe(false);
+	});
+
+	it('starts the tunnel again when the proxy is turned on after the tunnel was stopped', async () => {
+		const { autoTunnel, deps } = createAutoTunnel();
+		await autoTunnel.reconcile(enabledState(), { port: 4783, ownsTunnel: true });
+
+		await autoTunnel.reconcile(proxyState(true), { port: 4783, ownsTunnel: true });
+		await autoTunnel.reconcile(proxyState(true), { port: 4783, ownsTunnel: true });
+
+		expect(deps.startTunnel).toHaveBeenCalledTimes(2);
+	});
+
+	it('announces the URL only after the proxy is turned off', async () => {
+		const { autoTunnel, deps } = createAutoTunnel();
+		const state = proxyState(true);
+		state.tunnel.status = 'running';
+		state.tunnel.url = url;
+		mocks.state = structuredClone(state);
+
+		await autoTunnel.reconcile(state, { port: 4783, ownsTunnel: true });
+		await autoTunnel.onTunnelUrl(url);
+
+		expect(mocks.clipboardWriteMock).not.toHaveBeenCalled();
+		expect(mocks.showInfoMock).not.toHaveBeenCalled();
+		expect(deps.ensureKeyEnabled).not.toHaveBeenCalled();
+		expect(mocks.state?.autoTunnel.lastAppliedUrl).toBeNull();
+
+		state.cursorProxy.enabled = false;
+		await autoTunnel.reconcile(state, { port: 4783, ownsTunnel: true });
+
+		expect(mocks.clipboardWriteMock).toHaveBeenCalledExactlyOnceWith(`${url}/v1`);
+	});
+});
+
 describe('AutoTunnel with a flagged tunnel hostname', () => {
 	const flaggedUrl = 'https://acre-idiot-case.ngrok-free.dev';
 

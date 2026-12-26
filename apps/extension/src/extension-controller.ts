@@ -11,6 +11,7 @@ import {
 	type DashboardPlacement,
 	NgrokDomain,
 	type LogEntry,
+	type LogSource,
 	type RuntimeCommandAction,
 	type RuntimeState,
 	type TunnelState
@@ -24,6 +25,8 @@ import { CursorDiskSession } from './cursor/cursor-disk-session';
 import { CursorSession } from './cursor/cursor-session';
 import { CursorTokenDecryptor } from './cursor/cursor-token-decryptor';
 import { StateDbItemReader } from './cursor/state-db-item-reader';
+import { CursorProxyManager } from './cursor-proxy-manager';
+import { CursorProxySetting } from './cursor-proxy-setting';
 import { Dashboard, type Msg } from './dashboard';
 import { extensionCommands } from './extension-commands';
 import { ExtensionStatusBar } from './extension-status-bar';
@@ -32,6 +35,7 @@ import { OpenAiKeyFix } from './openai-key-fix';
 import { RuntimeStateStore } from './runtime-state';
 import { config } from './runtime-state/config';
 import { TunnelManager } from './tunnel-manager';
+import { NodeResolver } from './utils/node-resolver';
 
 import type { BridgeSocket } from './cursor/bridge-socket';
 
@@ -45,6 +49,7 @@ export class ExtensionController {
 	private autoTunnel!: AutoTunnel;
 	private ngrokToken!: NgrokTokenStore;
 	private cursorBridge!: CursorBridge;
+	private cursorProxy!: CursorProxyManager;
 	/** The bridge socket of an API this window adopted; null while it serves a spawned child or nothing. */
 	private adoptedBridge: { port: number; socket: BridgeSocket } | null = null;
 	private adoptingBridge = false;
@@ -142,6 +147,8 @@ export class ExtensionController {
 			}
 		});
 
+		this.cursorProxy = this.createCursorProxy();
+
 		this.apiServer = new ApiServer(this.context, {
 			onChildSpawned: (child) => {
 				this.cursorBridge.attach(child);
@@ -233,6 +240,7 @@ export class ExtensionController {
 		}
 
 		this.keyFix?.stop();
+		this.cursorProxy?.dispose();
 		this.cursorBridge?.detach();
 		this.adoptedBridge?.socket.close();
 		this.adoptedBridge = null;
@@ -246,6 +254,66 @@ export class ExtensionController {
 
 	private log(msg: string): void {
 		this.outputChannel.appendLine(`[${new Date().toISOString()}] ${msg}`);
+	}
+
+	private createCursorProxy(): CursorProxyManager {
+		const setting = new CursorProxySetting();
+
+		return new CursorProxyManager({
+			getScriptPath: () => {
+				if (this.context.extensionMode === vscode.ExtensionMode.Development) {
+					return path.join(this.context.extensionPath, '..', 'cursor-proxy', 'bundle', 'main.cjs');
+				}
+
+				return path.join(this.context.extensionPath, 'bundled', 'cursor-proxy', 'main.cjs');
+			},
+			getRuntime: () => NodeResolver.resolve(process.env.UNGATE_NODE_BIN),
+			applySetting: () => setting.apply(),
+			removeSetting: () => setting.remove(),
+			onLog: (entry) => {
+				this.log(`[proxy] ${entry.message}`);
+				this.dashboard.pushLog('proxy', entry);
+			},
+			onGaveUp: () => {
+				void this.askAboutBrokenCursorProxy();
+			}
+		});
+	}
+
+	private async askAboutBrokenCursorProxy(): Promise<void> {
+		const restart = 'Restart proxy';
+		const turnOff = 'Turn proxy off';
+		const choice = await vscode.window.showErrorMessage(
+			'The Ungate Cursor proxy keeps stopping, so Cursor cannot reach its server.',
+			restart,
+			turnOff
+		);
+
+		if (choice === restart) {
+			this.enqueueCommand('restart-cursor-proxy');
+		}
+
+		if (choice === turnOff) {
+			await this.setCursorProxyByUser(false);
+		}
+	}
+
+	private async setCursorProxyByUser(enabled: boolean): Promise<void> {
+		try {
+			await this.cursorProxy.setEnabledByUser(enabled);
+		} catch (error: unknown) {
+			void vscode.window.showErrorMessage(`Could not change the Cursor proxy: ${this.formatError(error)}`);
+		}
+
+		this.dashboard.sendCursorProxyState(RuntimeStateStore.read().cursorProxy);
+	}
+
+	private async reconcileCursorProxy(runtimeState: RuntimeState): Promise<void> {
+		try {
+			await this.cursorProxy.reconcile(runtimeState, this.isLeaderWindow(runtimeState));
+		} catch (error: unknown) {
+			this.log(`[proxy] reconcile failed: ${this.formatError(error)}`);
+		}
 	}
 
 	/** Fallback session source for Cursor builds that block `vscode.cursor` for extensions. */
@@ -430,6 +498,19 @@ export class ExtensionController {
 			void this.sendTunnelConfig();
 			this.dashboard.sendPlacementState();
 			this.dashboard.sendCursorProviderState(RuntimeStateStore.read().cursorProvider);
+			this.dashboard.sendCursorProxyState(RuntimeStateStore.read().cursorProxy);
+
+			return;
+		}
+
+		if (message.type === 'set-cursor-proxy-enabled') {
+			void this.setCursorProxyByUser(message.enabled);
+
+			return;
+		}
+
+		if (message.type === 'restart-cursor-proxy') {
+			this.enqueueCommand('restart-cursor-proxy');
 
 			return;
 		}
@@ -704,7 +785,9 @@ export class ExtensionController {
 	}
 
 	private async bootstrapRuntime(): Promise<void> {
-		await RuntimeStateStore.touchClient(this.windowId);
+		// Cursor cannot reach its server until the proxy is up, so it goes before the API and the tunnel.
+		const touchedState = await RuntimeStateStore.touchClient(this.windowId);
+		await this.reconcileCursorProxy(touchedState);
 		const runtimeState = await RuntimeStateStore.prepareApiForBootstrap();
 		this.startApiAsLeaderIfNeeded(runtimeState);
 		await this.syncFromRuntimeState();
@@ -745,7 +828,8 @@ export class ExtensionController {
 			runtimeState = await RuntimeStateStore.touchClient(this.windowId);
 		}
 
-		runtimeState = await RuntimeStateStore.reconcileOrphanedTunnel(runtimeState);
+		await this.reconcileCursorProxy(runtimeState);
+		runtimeState = await RuntimeStateStore.reconcileOrphanedTunnel(RuntimeStateStore.read());
 		await this.adoptOrphanedTunnel(runtimeState);
 		runtimeState = await this.recoverDeadApi(runtimeState);
 
@@ -808,6 +892,7 @@ export class ExtensionController {
 		this.dashboard.sendAutoTunnelState(runtimeState.autoTunnel.enabled);
 		void this.sendTunnelConfig(runtimeState);
 		this.dashboard.sendCursorProviderState(runtimeState.cursorProvider);
+		this.dashboard.sendCursorProxyState(runtimeState.cursorProxy);
 		if (!runtimeState.cursorProvider.enabled) {
 			this.cursorBridge?.disconnectProvider();
 		} else if (runtimeState.cursorProvider.billingGuard) {
@@ -816,7 +901,7 @@ export class ExtensionController {
 		this.updateStatusBar();
 	}
 
-	private enqueueCommand(action: RuntimeCommandAction, payload: { port?: number; logSource?: 'api' | 'tunnel' } = {}): void {
+	private enqueueCommand(action: RuntimeCommandAction, payload: { port?: number; logSource?: LogSource } = {}): void {
 		void RuntimeStateStore.enqueueCommand({
 			id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
 			action,
@@ -859,10 +944,23 @@ export class ExtensionController {
 			return;
 		}
 
+		if (command.action === 'restart-cursor-proxy') {
+			if (!this.isLeaderWindow(runtimeState)) {
+				return;
+			}
+
+			void this.cursorProxy.restart().catch((err: unknown) => {
+				this.log(`[proxy] restart failed: ${this.formatError(err)}`);
+			});
+			this.ackCommand(command.id);
+
+			return;
+		}
+
 		if (command.action === 'clear-logs') {
 			const logSource = command.payload?.logSource;
 
-			if (logSource === 'api' || logSource === 'tunnel') {
+			if (logSource) {
 				this.dashboard.clearLogs(logSource);
 			}
 
