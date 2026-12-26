@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "a29b5a0f-9b5b-4a0a-bda2-332c804f6dff",
+  "id": "80e9d96d-e36d-4493-9dfb-7a054571b206",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "tables": {
     "app_settings": {
@@ -572,6 +572,13 @@
         "cache_reported": {
           "name": "cache_reported",
           "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "mapping_id": {
+          "name": "mapping_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false

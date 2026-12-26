@@ -7,6 +7,7 @@ vi.mock('src/database/app-settings', () => ({
 
 import { OAuthAccounts } from 'src/database/oauth-accounts';
 import { Requests } from 'src/database/requests';
+import { OpenAiMappedChatHandler } from 'src/orchestration/openai/provider-handlers/openai-mapped-chat-handler';
 import { CompletionStreamingGateway } from 'src/orchestration/openai/streaming-gateway';
 import { OpenAiClient } from 'src/proxy/openai-client';
 
@@ -176,6 +177,46 @@ describe('OpenAiClient streamed responses', () => {
 			expect(result.body).toContain('"finish_reason":"length"');
 			expect(result.body).toContain('data: [DONE]');
 			expect(result.body).not.toContain('unfinished');
+		} finally {
+			await app.close();
+		}
+	});
+
+	it('records the mapping id of a streamed request', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				responseFor([
+					{ type: 'response.output_text.delta', delta: 'hello' },
+					{ type: 'response.completed', response: { usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 } } }
+				])
+			)
+		);
+		const record = vi.spyOn(Requests, 'record');
+		const app = Fastify();
+		app.get('/stream', (_request, reply) =>
+			OpenAiMappedChatHandler.handle(
+				{ model: 'gpt-fast', messages: [{ role: 'user', content: 'hi' }], stream: true },
+				{
+					id: 'gpt-fast',
+					label: 'GPT Fast',
+					provider: 'openai',
+					upstreamModel: 'gpt-test',
+					sortOrder: 0,
+					reasoningBudget: null,
+					serviceTier: null
+				},
+				reply,
+				{ mappingId: 'gpt-fast' }
+			)
+		);
+
+		try {
+			const result = await app.inject({ method: 'GET', url: '/stream' });
+			expect(result.statusCode).toBe(200);
+			expect(result.body).toContain('data: [DONE]');
+			expect(record).toHaveBeenCalledTimes(1);
+			expect(record.mock.calls[0][0]).toMatchObject({ mappingId: 'gpt-fast', source: 'openai', stream: true });
 		} finally {
 			await app.close();
 		}

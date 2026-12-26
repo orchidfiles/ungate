@@ -1,7 +1,8 @@
 <script lang="ts">
 import { Formatter } from '$shared/formatter';
 
-import { formatModelName, getAnalyticsStore } from './analytics-store.svelte';
+import { getAnalyticsStore } from './analytics-store.svelte';
+import { RequestModel } from './request-model';
 
 const limits = [20, 50, 100];
 const store = getAnalyticsStore();
@@ -68,9 +69,15 @@ function handleLimitChange(event: Event) {
 		<div class="p-8 text-center text-surface-400 text-sm">No requests yet</div>
 	{:else}
 		{#each store.filteredRequests as req (req.id)}
+			{@const slug = RequestModel.getSlug(req, store.configuredModels)}
 			<div class="p-4 border-b border-surface-700/30 last:border-b-0">
 				<div class="flex items-center justify-between mb-2">
-					<span class="text-primary-500 font-medium text-sm">{formatModelName(req.model)}</span>
+					<span class="min-w-0">
+						<span class="text-primary-500 font-medium text-sm">{RequestModel.getName(req, store.configuredModels)}</span>
+						{#if slug}
+							<span class="ml-2 font-mono text-xs text-surface-400">{slug}</span>
+						{/if}
+					</span>
 					<span class="badge text-xs {sourceClasses[req.source] || 'preset-tonal-surface'}">{req.source}</span>
 				</div>
 				<div class="text-surface-400 text-xs">

@@ -473,6 +473,48 @@ describe('Cursor handler conversation context', () => {
 	});
 });
 
+describe('Cursor request record', () => {
+	const failure: CursorBridgeEventBody[] = [{ kind: 'end', error: { kind: 'billing_blocked', message: 'blocked' } }];
+	const success: CursorBridgeEventBody[] = [
+		{ kind: 'text', text: 'hi' },
+		{ kind: 'end', error: null }
+	];
+
+	it.each([
+		{ outcome: 'a failure before output', events: failure, source: 'error' },
+		{ outcome: 'a buffered response', events: success, source: 'cursor' }
+	])('keeps the mapping id for $outcome', async ({ events, source }) => {
+		const client = { invoke: () => from(events) } as unknown as CursorBridgeClient;
+		const reply = {
+			raw: { once: vi.fn() },
+			request: { headers: {} },
+			header: vi.fn().mockReturnThis(),
+			code: vi.fn().mockReturnThis(),
+			send: vi.fn().mockReturnThis()
+		} as unknown as FastifyReply;
+
+		await CursorChatHandler.handle(
+			{ model: 'cursor-grok', messages: [{ role: 'user', content: 'hello' }] },
+			{
+				id: 'cursor-grok',
+				upstreamModel: 'grok-4.7-low-fast',
+				provider: 'cursor',
+				label: 'Grok',
+				sortOrder: 0,
+				reasoningBudget: null,
+				serviceTier: null,
+				toolMode: null
+			},
+			reply,
+			{ mappingId: 'cursor-grok' },
+			client
+		);
+
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(record.mock.calls[0][0]).toMatchObject({ mappingId: 'cursor-grok', source });
+	});
+});
+
 describe('Cursor error mapping', () => {
 	it.each([false, true])('returns encrypted-session failure before output with stream=%s', async (stream) => {
 		const message = 'Encrypted Cursor session cannot be read. Use another provider.';

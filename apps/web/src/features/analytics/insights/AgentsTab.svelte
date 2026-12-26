@@ -1,7 +1,8 @@
 <script lang="ts">
 import { BarChart, defaultChartPadding, ScatterChart } from 'layerchart';
 
-import { formatModelName } from '../analytics-store.svelte';
+import { getAnalyticsStore } from '../analytics-store.svelte';
+import { RequestModel } from '../request-model';
 
 import ChartCard from './ChartCard.svelte';
 import { compact, duration, pivot, SERIES_COLORS, seriesFor } from './insights-format';
@@ -13,6 +14,8 @@ interface Props {
 }
 
 let { insights }: Props = $props();
+
+const store = getAnalyticsStore();
 
 const padding = defaultChartPadding({ top: 10, right: 10, bottom: 30, left: 64 });
 
@@ -127,11 +130,17 @@ let tools = $derived([...insights.tools.top].reverse());
 				</thead>
 				<tbody>
 					{#each sessions.top as session (session.sessionKey)}
+						{@const slug = RequestModel.getSlug(session, store.configuredModels)}
 						<tr class="border-t border-surface-700/30">
 							<td
 								class="py-2 pr-3 font-mono text-xs"
 								title={new Date(session.firstSeen).toLocaleString()}>{session.sessionKey.slice(0, 8)}</td>
-							<td class="py-2 pr-3">{formatModelName(session.model)}</td>
+							<td class="py-2 pr-3">
+								<div>{RequestModel.getName(session, store.configuredModels)}</div>
+								{#if slug}
+									<div class="font-mono text-[10px] text-surface-400">{slug}</div>
+								{/if}
+							</td>
 							<td class="py-2 pr-3 text-right">{session.turns}</td>
 							<td class="py-2 pr-3 text-right">{compact(session.totalTokens)}</td>
 							<td class="py-2 pr-3 text-right">{compact(session.maxInputTokens)}</td>

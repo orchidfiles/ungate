@@ -31,6 +31,7 @@ export class Requests {
 			.values({
 				timestamp: Date.now(),
 				model: record.model,
+				mappingId: record.mappingId ?? null,
 				source: record.source,
 				inputTokens: record.inputTokens,
 				outputTokens: record.outputTokens,

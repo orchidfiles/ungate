@@ -41,6 +41,12 @@ const TRACKED = 'stop_reason IS NOT NULL';
 /** Rows with a known prompt size; failed and early-cancelled requests are stored with 0 input tokens. */
 const MEASURED = "source != 'error' AND input_tokens > 0";
 
+/**
+ * Groups requests by mapping. Rows without a mapping id fall back to `model`, which for some providers
+ * already holds the mapping id, so older rows join the group of their mapping.
+ */
+const MODEL_KEY = 'COALESCE(mapping_id, model)';
+
 interface Range {
 	since: number;
 	until: number;
@@ -189,16 +195,17 @@ export class UsageInsightsQuery {
 	}
 
 	private cacheHitRate(): CacheHitPoint[] {
-		const rows = this.all<{ bucket: string; model: string; cacheRead: number; input: number }>(`
-			SELECT ${this.bucketSql()} AS bucket, model,
+		const rows = this.all<{ bucket: string; model: string; mappingId: string | null; cacheRead: number; input: number }>(`
+			SELECT ${this.bucketSql()} AS bucket, MAX(model) AS model, MAX(mapping_id) AS mappingId,
 				SUM(cache_read_tokens) AS cacheRead, SUM(input_tokens) AS input
 			FROM requests WHERE ${this.where('cache_reported = 1')}
-			GROUP BY bucket, model ORDER BY bucket ASC
+			GROUP BY bucket, ${MODEL_KEY} ORDER BY bucket ASC
 		`);
 
 		return rows.map((row) => ({
 			bucket: row.bucket,
 			model: row.model,
+			mappingId: row.mappingId,
 			hitRate: row.input > 0 ? row.cacheRead / row.input : null
 		}));
 	}
@@ -298,7 +305,9 @@ export class UsageInsightsQuery {
 
 	private models(): ModelInsight[] {
 		const rows = this.all<{
+			modelKey: string;
 			model: string;
+			mappingId: string | null;
 			reasoningTier: string | null;
 			requests: number;
 			inputTokens: number;
@@ -308,24 +317,25 @@ export class UsageInsightsQuery {
 			cacheRead: number | null;
 			cacheInput: number | null;
 		}>(`
-			SELECT model, reasoning_tier AS reasoningTier, COUNT(*) AS requests,
+			SELECT ${MODEL_KEY} AS modelKey, MAX(model) AS model, MAX(mapping_id) AS mappingId,
+				reasoning_tier AS reasoningTier, COUNT(*) AS requests,
 				SUM(input_tokens) AS inputTokens, SUM(output_tokens) AS outputTokens,
 				SUM(COALESCE(reasoning_tokens, 0)) AS reasoningTokens,
 				SUM(COALESCE(reasoning_chars, 0)) AS reasoningChars,
 				SUM(cache_read_tokens) AS cacheRead,
 				SUM(CASE WHEN cache_reported = 1 THEN input_tokens END) AS cacheInput
 			FROM requests WHERE ${this.where("source != 'error'")}
-			GROUP BY model, reasoning_tier
+			GROUP BY ${MODEL_KEY}, reasoning_tier
 			ORDER BY inputTokens + outputTokens DESC
 		`);
 		const latencyStmt = this.sqlite.prepare(`
 			SELECT latency_ms AS latency, first_token_ms AS firstToken FROM requests
-			WHERE ${this.where("source != 'error' AND stop_reason IS NOT 'aborted'")} AND model = @model AND reasoning_tier IS @tier
+			WHERE ${this.where("source != 'error' AND stop_reason IS NOT 'aborted'")} AND ${MODEL_KEY} = @modelKey AND reasoning_tier IS @tier
 			ORDER BY timestamp DESC LIMIT ${LATENCY_SAMPLE_LIMIT}
 		`);
 
 		return rows.map((row) => {
-			const samples = latencyStmt.all({ ...this.range, model: row.model, tier: row.reasoningTier }) as {
+			const samples = latencyStmt.all({ ...this.range, modelKey: row.modelKey, tier: row.reasoningTier }) as {
 				latency: number | null;
 				firstToken: number | null;
 			}[];
@@ -334,6 +344,7 @@ export class UsageInsightsQuery {
 
 			return {
 				model: row.model,
+				mappingId: row.mappingId,
 				reasoningTier: row.reasoningTier,
 				requests: row.requests,
 				inputTokens: row.inputTokens,
@@ -376,7 +387,10 @@ export class UsageInsightsQuery {
 				GROUP BY session_key
 			)
 			SELECT s.session_key AS sessionKey, s.*,
-				(SELECT model FROM requests r WHERE r.session_key = s.session_key AND r.timestamp = s.lastSeen LIMIT 1) AS model,
+				(SELECT model FROM requests r
+					WHERE r.session_key = s.session_key AND r.timestamp = s.lastSeen ORDER BY r.id DESC LIMIT 1) AS model,
+				(SELECT mapping_id FROM requests r
+					WHERE r.session_key = s.session_key AND r.timestamp = s.lastSeen ORDER BY r.id DESC LIMIT 1) AS mappingId,
 				(SELECT input_tokens FROM requests r
 					WHERE r.session_key = s.session_key AND r.timestamp = s.firstMeasured AND ${MEASURED} LIMIT 1) AS firstInput,
 				(SELECT input_tokens FROM requests r
@@ -408,6 +422,7 @@ export class UsageInsightsQuery {
 			top: rows.slice(0, TOP_SESSIONS).map((row) => ({
 				sessionKey: row.sessionKey,
 				model: row.model,
+				mappingId: row.mappingId,
 				turns: row.turns,
 				requests: row.requests,
 				totalTokens: row.totalTokens,

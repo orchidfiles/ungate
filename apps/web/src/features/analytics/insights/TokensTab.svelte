@@ -1,7 +1,8 @@
 <script lang="ts">
 import { AreaChart, BarChart, defaultChartPadding, LineChart } from 'layerchart';
 
-import { formatModelName } from '../analytics-store.svelte';
+import { getAnalyticsStore } from '../analytics-store.svelte';
+import { RequestModel } from '../request-model';
 
 import ChartCard from './ChartCard.svelte';
 import { bucketLabel, CHARS_PER_TOKEN, compact, percent, pivot, SERIES_COLORS, seriesFor } from './insights-format';
@@ -13,6 +14,8 @@ interface Props {
 }
 
 let { insights }: Props = $props();
+
+const store = getAnalyticsStore();
 
 const padding = defaultChartPadding({ top: 10, right: 10, bottom: 30, left: 64 });
 
@@ -31,11 +34,13 @@ let hasMix = $derived(mix.some((point) => point.requests > 0));
 let hit = $derived(
 	pivot(
 		insights.cacheHitRate,
-		(point) => point.model,
+		(point) => RequestModel.getKey(point),
 		(point) => point.hitRate,
 		null
 	)
 );
+
+let modelNames = $derived(RequestModel.getChartNames([...insights.cacheHitRate, ...insights.models], store.configuredModels));
 
 let reasoning = $derived(
 	insights.models
@@ -46,7 +51,7 @@ let reasoning = $derived(
 			const reasoningTokens = estimated ? Math.round(model.reasoningChars / CHARS_PER_TOKEN) : model.reasoningTokens;
 
 			return {
-				name: `${formatModelName(model.model)}${model.reasoningTier ? ` · ${model.reasoningTier}` : ''}${estimated ? ' (est.)' : ''}`,
+				name: `${modelNames.get(RequestModel.getKey(model))}${model.reasoningTier ? ` · ${model.reasoningTier}` : ''}${estimated ? ' (est.)' : ''}`,
 				// Both providers count reasoning inside output_tokens.
 				visible: Math.max(model.outputTokens - reasoningTokens, 0),
 				reasoning: reasoningTokens
@@ -83,7 +88,7 @@ let reasoning = $derived(
 			<LineChart
 				data={hit.rows}
 				x="bucket"
-				series={seriesFor(hit.keys, formatModelName)}
+				series={seriesFor(hit.keys, (key) => modelNames.get(key) ?? key)}
 				yDomain={[0, 1]}
 				props={{ yAxis: { format: (value: number) => percent(value) } }}
 				legend
