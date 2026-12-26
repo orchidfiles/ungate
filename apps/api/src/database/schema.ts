@@ -94,7 +94,9 @@ export const requests = sqliteTable(
 		continuation: integer({ mode: 'boolean' }),
 		firstTokenMs: integer(),
 		// The cache columns default to 0, so this tells a reported zero from a provider that reports no cache split.
-		cacheReported: integer({ mode: 'boolean' })
+		cacheReported: integer({ mode: 'boolean' }),
+		/** `model_mappings.id` that served the request; `model` can hold the upstream name shared by several mappings. */
+		mappingId: text()
 	},
 	(table) => [
 		index('requests_timestamp_idx').on(table.timestamp),

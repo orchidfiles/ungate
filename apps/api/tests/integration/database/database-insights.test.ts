@@ -184,6 +184,56 @@ describe('Analytics.getInsights', () => {
 		expect(stops).toEqual({ max_tokens: 1, tool_use: 1, end_turn: 2, error: 1 });
 	});
 
+	it('keeps mappings that share an upstream model apart', () => {
+		const shared: Partial<RequestRecord> = { model: 'claude-opus-5-5', cacheCreationTokens: 0 };
+		row(0, { ...shared, mappingId: 'opus-5.5-low', cacheReadTokens: 100, latencyMs: 1000, sessionKey: 'low', turnIndex: 0 });
+		row(1, { ...shared, mappingId: 'opus-5.5-high', cacheReadTokens: 900, latencyMs: 5000, sessionKey: 'high', turnIndex: 0 });
+		row(2, { ...shared, cacheReadTokens: 500, latencyMs: 3000, sessionKey: 'old', turnIndex: 0 });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+		const byMapping = (a: { mappingId: string | null }, b: { mappingId: string | null }) =>
+			String(a.mappingId).localeCompare(String(b.mappingId));
+		const model = 'claude-opus-5-5';
+
+		expect(insights.cacheHitRate.sort(byMapping)).toEqual([
+			{ bucket: '2026-11-02', model, mappingId: null, hitRate: 0.5 },
+			{ bucket: '2026-11-02', model, mappingId: 'opus-5.5-high', hitRate: 0.9 },
+			{ bucket: '2026-11-02', model, mappingId: 'opus-5.5-low', hitRate: 0.1 }
+		]);
+		expect(
+			insights.models.sort(byMapping).map(({ mappingId, requests, latencyP50 }) => ({ mappingId, requests, latencyP50 }))
+		).toEqual([
+			{ mappingId: null, requests: 1, latencyP50: 3000 },
+			{ mappingId: 'opus-5.5-high', requests: 1, latencyP50: 5000 },
+			{ mappingId: 'opus-5.5-low', requests: 1, latencyP50: 1000 }
+		]);
+		expect(Object.fromEntries(insights.sessions.top.map((session) => [session.sessionKey, session.mappingId]))).toEqual({
+			low: 'opus-5.5-low',
+			high: 'opus-5.5-high',
+			old: null
+		});
+	});
+
+	it('takes the model and mapping of a session from its last row when timestamps are equal', () => {
+		row(0, { model: 'up-a', mappingId: 'map-a', sessionKey: 'tie', turnIndex: 0 });
+		row(0, { model: 'up-b', mappingId: 'map-b', sessionKey: 'tie', turnIndex: 0 });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.sessions.top[0]).toMatchObject({ model: 'up-b', mappingId: 'map-b' });
+	});
+
+	it('merges older rows stored under a mapping id with the rows of that mapping', () => {
+		row(0, { model: 'gpt-fast', source: 'openai', cacheReadTokens: 200 });
+		row(1, { model: 'gpt-fast', source: 'openai', mappingId: 'gpt-fast', cacheReadTokens: 400 });
+
+		const insights = Analytics.getInsights('all', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.cacheHitRate).toEqual([{ bucket: '2026-11-02', model: 'gpt-fast', mappingId: 'gpt-fast', hitRate: 0.3 }]);
+		expect(insights.models).toHaveLength(1);
+		expect(insights.models[0]).toMatchObject({ mappingId: 'gpt-fast', requests: 2 });
+	});
+
 	it('counts rotation reasons only inside the period', () => {
 		const limited: Partial<RequestRecord> = { source: 'error', stopReason: 'error', error: 'limit', attempts: 1 };
 		row(-600, { ...limited, rotationReason: 'seven_day' });

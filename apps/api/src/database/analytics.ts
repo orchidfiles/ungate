@@ -60,6 +60,7 @@ export class Analytics {
 				id: row.id,
 				timestamp: row.timestamp,
 				model: row.model,
+				mappingId: row.mappingId,
 				source: row.source,
 				inputTokens: row.inputTokens,
 				outputTokens: row.outputTokens,

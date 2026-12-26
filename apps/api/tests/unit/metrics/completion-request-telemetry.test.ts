@@ -13,7 +13,7 @@ vi.mock('src/database/requests', () => ({
 import { CompletionRequestTelemetry } from 'src/metrics/completion-request-telemetry';
 
 describe('CompletionRequestTelemetry', () => {
-	it('returns empty telemetry instead of throwing when the session lookup fails', () => {
+	it('keeps only the mapping id instead of throwing when the session lookup fails', () => {
 		lastStopReasonMock.mockImplementationOnce(() => {
 			throw new Error('database is locked');
 		});
@@ -27,11 +27,29 @@ describe('CompletionRequestTelemetry', () => {
 					{ role: 'user', content: 'next' }
 				]
 			},
-			null
+			{
+				id: 'opus-5.5-low',
+				label: 'Opus 5.5 Low',
+				provider: 'claude',
+				upstreamModel: 'claude-opus-5-5',
+				sortOrder: 0,
+				reasoningBudget: 'low',
+				serviceTier: null
+			}
 		);
 
 		expect(lastStopReasonMock).toHaveBeenCalledTimes(1);
-		expect(telemetry).toEqual({});
+		expect(telemetry).toEqual({ mappingId: 'opus-5.5-low' });
+	});
+
+	it('computes telemetry without a mapping id when the model has no mapping', () => {
+		const telemetry = CompletionRequestTelemetry.fromRequest(
+			{ model: 'unknown', messages: [{ role: 'user', content: 'hi' }] },
+			null
+		);
+
+		expect(telemetry.sessionKey).toEqual(expect.any(String));
+		expect(telemetry).not.toHaveProperty('mappingId');
 	});
 
 	it('calls record before apply with the same reply and latency', () => {

@@ -75,6 +75,23 @@ describe('database-requests', () => {
 		expect(row?.cacheCreationTokens).toBe(3);
 	});
 
+	it.each([
+		['opus-5.5-low', 'opus-5.5-low'],
+		[undefined, null]
+	])('returns mapping id %s of a recorded request as %s', (mappingId, expected) => {
+		const id = Requests.record({
+			model: 'claude-opus-5-5',
+			mappingId,
+			source: 'claude',
+			inputTokens: 1,
+			outputTokens: 2,
+			stream: false,
+			latencyMs: null
+		});
+
+		expect(Analytics.getRecent().find((row) => row.id === id)).toMatchObject({ model: 'claude-opus-5-5', mappingId: expected });
+	});
+
 	it('updates tokens and recalculates cost', () => {
 		const id = Requests.record({
 			model: 'claude-sonnet-4-6',

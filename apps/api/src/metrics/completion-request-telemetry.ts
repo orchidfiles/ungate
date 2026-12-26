@@ -3,23 +3,34 @@ import { logger } from 'src/utils/logger';
 
 import { RequestHeuristics } from './request-heuristics';
 
-import type { RequestRecord, RequestTelemetry } from '@ungate/shared';
+import type { ModelMappingConfig, RequestRecord, RequestTelemetry } from '@ungate/shared';
 import type { FastifyReply } from 'fastify';
 import type { OpenAIChatRequest } from 'src/types/openai';
 
 export class CompletionRequestTelemetry {
-	/** Session, turn and continuation estimates. Never throws: telemetry must not block a completion. */
-	static fromRequest(body: OpenAIChatRequest, reasoningTier: string | null | undefined): RequestTelemetry {
+	/**
+	 * Mapping id plus session, turn and continuation estimates. Never throws: telemetry must not block a
+	 * completion. The mapping id is kept even when the estimates fail.
+	 */
+	static fromRequest(body: OpenAIChatRequest, mapping: ModelMappingConfig | null): RequestTelemetry {
+		const telemetry: RequestTelemetry = {};
+
+		if (mapping) {
+			telemetry.mappingId = mapping.id;
+		}
+
 		try {
-			return RequestHeuristics.compute({
+			const heuristics = RequestHeuristics.compute({
 				body,
-				reasoningTier,
+				reasoningTier: mapping?.reasoningBudget,
 				previousStopReason: (sessionKey) => Requests.lastStopReasonForSession(sessionKey)
 			});
+
+			return { ...telemetry, ...heuristics };
 		} catch (error) {
 			logger.error(`Request heuristics failed: ${String(error)}`);
 
-			return {};
+			return telemetry;
 		}
 	}
 

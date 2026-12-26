@@ -23,6 +23,8 @@ export interface RequestRecord {
 	id?: number;
 	timestamp?: number;
 	model: string;
+	/** Id of the model mapping that served the request; null for unmapped requests and rows recorded before it was stored. */
+	mappingId?: string | null;
 	source: RequestSource;
 	inputTokens: number;
 	outputTokens: number;
@@ -77,6 +79,7 @@ export interface TokenMixPoint {
 export interface CacheHitPoint {
 	bucket: string;
 	model: string;
+	mappingId: string | null;
 	hitRate: number | null;
 }
 
@@ -120,6 +123,7 @@ export interface CountByKey {
 
 export interface ModelInsight {
 	model: string;
+	mappingId: string | null;
 	reasoningTier: string | null;
 	requests: number;
 	inputTokens: number;
@@ -136,6 +140,7 @@ export interface ModelInsight {
 export interface SessionInsight {
 	sessionKey: string;
 	model: string;
+	mappingId: string | null;
 	turns: number;
 	requests: number;
 	totalTokens: number;

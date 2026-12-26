@@ -196,7 +196,12 @@ describe('routes-openai', () => {
 		'records request telemetry for $provider after $previous with continuation=$continuation',
 		async ({ provider, proxyMock, previous, continuation }) => {
 			const sessionKey = RequestHeuristics.sessionKey('first prompt');
-			resolveForChatCompletionMock.mockReturnValueOnce({ provider, upstreamModel: 'up', reasoningBudget: 'high' });
+			resolveForChatCompletionMock.mockReturnValueOnce({
+				id: 'mapped-id',
+				provider,
+				upstreamModel: 'up',
+				reasoningBudget: 'high'
+			});
 			lastStopReasonMock.mockReturnValueOnce(previous);
 			proxyMock.mockResolvedValueOnce({
 				response: new Response(
@@ -239,7 +244,9 @@ describe('routes-openai', () => {
 				turnIndex: 1,
 				messageCount: 3,
 				continuation,
-				reasoningTier: 'high'
+				reasoningTier: 'high',
+				model: 'up',
+				mappingId: 'mapped-id'
 			});
 			await app.close();
 		}
@@ -598,6 +605,55 @@ describe('routes-openai', () => {
 		expect(response.statusCode).toBe(200);
 		expect(response.headers['content-type']).toContain('text/event-stream');
 		expect(requestsRecordMock).toHaveBeenCalled();
+		await app.close();
+	});
+
+	it.each([
+		{
+			outcome: 'a MiniMax error',
+			provider: 'minimax',
+			proxyMock: proxyMiniMaxRequestMock,
+			createResponse: () => new Response(null, { status: 502 }),
+			expected: { source: 'error', stopReason: 'error' }
+		},
+		{
+			outcome: 'a MiniMax stream',
+			provider: 'minimax',
+			proxyMock: proxyMiniMaxRequestMock,
+			createResponse: () =>
+				anthropicSseResponse(['data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}', 'data: [DONE]']),
+			expected: { source: 'minimax', stream: true }
+		},
+		{
+			outcome: 'a Claude stream',
+			provider: 'claude',
+			proxyMock: proxyRequestMock,
+			createResponse: () =>
+				anthropicSseResponse([
+					'data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":0}}}',
+					'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}',
+					'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}',
+					'data: {"type":"message_stop"}'
+				]),
+			expected: { source: 'claude', stream: true }
+		}
+	])('records the mapping id of $outcome', async ({ provider, proxyMock, createResponse, expected }) => {
+		resolveForChatCompletionMock.mockReturnValueOnce({ id: 'mapped-id', provider, upstreamModel: 'up' });
+		proxyMock.mockResolvedValueOnce({
+			response: createResponse(),
+			context: { startTime: Date.now(), model: 'up', source: provider, reverseToolMapping: {} }
+		});
+
+		const app = await withPlugin(openaiPlugin, { apiKey: 'secret' });
+		await app.inject({
+			method: 'POST',
+			url: '/v1/chat/completions',
+			headers: { 'x-api-key': 'secret' },
+			payload: { model: 'alias', messages: [{ role: 'user', content: 'hi' }], stream: true }
+		});
+
+		expect(requestsRecordMock).toHaveBeenCalledTimes(1);
+		expect(requestsRecordMock.mock.calls[0][0]).toMatchObject({ mappingId: 'mapped-id', ...expected });
 		await app.close();
 	});
 

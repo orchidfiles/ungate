@@ -23,7 +23,7 @@ const plugin: FastifyPluginCallback = (app) => {
 				openaiBody.model,
 				openaiBody.reasoning_effort ?? openaiBody.reasoning?.effort ?? null
 			);
-			const telemetry = CompletionRequestTelemetry.fromRequest(openaiBody, resolvedModel?.reasoningBudget);
+			const telemetry = CompletionRequestTelemetry.fromRequest(openaiBody, resolvedModel);
 
 			// Branch order matters: MiniMax (mapping or name prefix) -> DB-mapped OpenAI -> DB-mapped Cursor -> default Claude.
 			// A Cursor mapping never falls through to Claude.

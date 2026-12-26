@@ -13,6 +13,7 @@ import { Api } from '$shared/api';
 import { DEFAULTS } from '$shared/constants';
 
 import { insightsStore } from './insights/insights-store.svelte';
+import { RequestModel, type ConfiguredModel } from './request-model';
 
 interface AnalyticsStore {
 	readonly summary: AnalyticsSummary | null;
@@ -21,6 +22,8 @@ interface AnalyticsStore {
 	readonly tokenSeries: TokenSeriesPoint[];
 	readonly availableProviders: ProviderOption[];
 	readonly availableModels: ModelOption[];
+	/** Models from the settings; the source of the labels shown for requests. */
+	readonly configuredModels: ConfiguredModel[];
 	period: Period;
 	requestLimit: number;
 	providerFilter: ProviderFilter;
@@ -33,17 +36,10 @@ interface AnalyticsStore {
 
 export type ProviderFilter = 'all' | ModelMappingProvider;
 
-interface ConfiguredModelEntry {
-	id: string;
-	label: string;
-	upstreamModel: string;
-	provider: ModelMappingProvider;
-}
-
 let summary = $state<AnalyticsSummary | null>(null);
 let requests = $state<RequestRecord[]>([]);
 let tokenSeries = $state<TokenSeriesPoint[]>([]);
-let configuredModels = $state<ConfiguredModelEntry[]>([]);
+let configuredModels = $state<ConfiguredModel[]>([]);
 let period = $state<Period>(DEFAULTS.period);
 let requestLimit = $state(DEFAULTS.requestLimit);
 let providerFilter = $state<ProviderFilter>('all');
@@ -129,22 +125,7 @@ function filteredRequests(): RequestRecord[] {
 	}
 
 	if (modelFilter) {
-		const configuredMatch = configuredModels.find((model) => model.id === modelFilter);
-
-		if (!configuredMatch) {
-			result = result.filter((r) => r.model === modelFilter);
-		} else if (configuredMatch.provider !== 'openai') {
-			result = result.filter((r) => r.model === modelFilter);
-		} else {
-			const candidateModels = new SvelteSet<string>();
-			candidateModels.add(modelFilter);
-
-			if (configuredMatch.upstreamModel.trim().length > 0) {
-				candidateModels.add(configuredMatch.upstreamModel);
-			}
-
-			result = result.filter((r) => candidateModels.has(r.model));
-		}
+		result = result.filter((r) => RequestModel.isMatch(r, modelFilter, configuredModels));
 	}
 
 	return result.slice(0, requestLimit);
@@ -168,91 +149,6 @@ const PROVIDER_OPTIONS: ProviderOption[] = [
 	{ value: 'cursor', label: getProviderLabel('cursor') }
 ];
 
-// Labels map — exact model names from DB (after normalizeModelName).
-// Dated variants are the actual stored names for 4.5 models.
-const MODEL_LABELS: Record<string, string> = {
-	'gpt-6-astra': 'GPT-6 Astra',
-	'claude-opus-5-5': 'Claude Opus 5.5',
-	'claude-sonnet-5-5': 'Claude Sonnet 5.5',
-	'claude-haiku-5-5': 'Claude Haiku 5.5',
-	'claude-fable-5-2': 'Claude Fable 5.2',
-	// GPT-5.6 OpenAI series
-	'gpt-5.6': 'GPT-5.6',
-	'gpt-5.6-sol': 'GPT-5.6 Sol',
-	'gpt-5.6-terra': 'GPT-5.6 Terra',
-	'gpt-5.6-luna': 'GPT-5.6 Luna',
-	// 4.8 series (used as-is)
-	'claude-opus-4-8': 'Claude Opus 4.8',
-	// 4.7 series (used as-is)
-	'claude-opus-4-7': 'Claude Opus 4.7',
-	// 4.6 series (used as-is)
-	'claude-opus-4-6': 'Claude Opus 4.6',
-	'claude-sonnet-4-6': 'Claude Sonnet 4.6',
-	// 4.5 series — dated variants (these are what normalizeModelName actually stores)
-	'claude-opus-4-5-20251101': 'Claude Opus 4.5',
-	'claude-sonnet-4-5-20250929': 'Claude Sonnet 4.5',
-	'claude-haiku-4-5-20251001': 'Claude Haiku 4.5',
-	// 4 series (legacy)
-	'claude-opus-4': 'Claude Opus 4',
-	'claude-sonnet-4': 'Claude Sonnet 4',
-	'claude-haiku-4': 'Claude Haiku 4',
-	// 3.5 series
-	'claude-opus-3-5': 'Claude Opus 3.5',
-	'claude-sonnet-3-5': 'Claude Sonnet 3.5',
-	'claude-haiku-3-5': 'Claude Haiku 3.5',
-	// 3 series
-	'claude-opus-3': 'Claude Opus 3',
-	'claude-sonnet-3': 'Claude Sonnet 3',
-	'claude-haiku-3': 'Claude Haiku 3',
-	// MiniMax
-	'MiniMax-Lite': 'MiniMax Lite',
-	MiniMax: 'MiniMax'
-};
-
-// Pretty-print a raw model name.
-// Handles dated suffixes (e.g. "claude-sonnet-4-5-20250929" → "Claude Sonnet 4.5")
-// and legacy names without dates.
-export function formatModelName(raw: string): string {
-	const label = MODEL_LABELS[raw];
-
-	if (label) {
-		return label;
-	}
-
-	// Strip date suffix from Claude model names: "claude-sonnet-4-5-20250929" → try "claude-sonnet-4-5"
-	const datedMatch = /^((?:claude-[\w]+-[\w]+)-[\d]+)$/.exec(raw);
-	if (datedMatch) {
-		const withoutDate = datedMatch[1];
-
-		if (MODEL_LABELS[withoutDate]) {
-			return MODEL_LABELS[withoutDate];
-		}
-	}
-
-	// Generic Claude name cleanup: "claude-sonnet-4" → "Claude Sonnet 4"
-	const genericMatch = /^claude-(opus|sonnet|haiku)-(\d+)$/i.exec(raw);
-	if (genericMatch) {
-		const [, tier, version] = genericMatch;
-
-		return `Claude ${tier.charAt(0).toUpperCase() + tier.slice(1)} ${version}`;
-	}
-
-	const miniMaxMatch = /^MiniMax-([A-Za-z0-9.]+)$/i.exec(raw);
-	if (miniMaxMatch) {
-		return `MiniMax ${miniMaxMatch[1]}`;
-	}
-
-	return raw;
-}
-
-function withSlug(name: string, slug: string): string {
-	if (!slug || name === slug) {
-		return name;
-	}
-
-	return `${name} · ${slug}`;
-}
-
 function availableModels(): ModelOption[] {
 	const seen = new SvelteSet<string>();
 	const models: ModelOption[] = [];
@@ -266,7 +162,7 @@ function availableModels(): ModelOption[] {
 			seen.add(model.id);
 			models.push({
 				value: model.id,
-				label: withSlug(model.label.trim() || formatModelName(model.id), model.id)
+				label: RequestModel.getTitle({ model: model.id }, configuredModels)
 			});
 		}
 	}
@@ -276,9 +172,11 @@ function availableModels(): ModelOption[] {
 			continue;
 		}
 
-		if (!seen.has(r.model)) {
-			seen.add(r.model);
-			models.push({ value: r.model, label: withSlug(formatModelName(r.model), r.model) });
+		const key = RequestModel.getKey(r);
+
+		if (!seen.has(key)) {
+			seen.add(key);
+			models.push({ value: key, label: RequestModel.getTitle(r, configuredModels) });
 		}
 	}
 
@@ -286,7 +184,8 @@ function availableModels(): ModelOption[] {
 }
 
 function resolveProviderByRecord(record: RequestRecord): ModelMappingProvider {
-	const configured = configuredModels.find((item) => item.id === record.model);
+	const configured = RequestModel.getConfigured(record, configuredModels);
+
 	if (configured) {
 		return configured.provider;
 	}
@@ -321,6 +220,9 @@ export function getAnalyticsStore(): AnalyticsStore {
 		},
 		get availableModels() {
 			return availableModels();
+		},
+		get configuredModels() {
+			return configuredModels;
 		},
 		get period() {
 			return period;
