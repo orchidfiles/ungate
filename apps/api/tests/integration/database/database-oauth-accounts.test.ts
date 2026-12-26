@@ -214,7 +214,7 @@ describe('OAuth account repository', () => {
 		OAuthAccounts.markCooldown(b.id, now + 1_000, 'usage_limit', true);
 		expect(OAuthAccounts.get(b.id)?.cooldownUntil).toBe(now + 10_000);
 		expect(OAuthAccounts.markCooldown(c.id, now + 5_000, 'usage_limit', true, c.credentialVersion + 1)).toBe(false);
-		expect(OAuthAccounts.earliestCooldownEnd('openai', now)).toBe(now + 10_000);
+		expect(OAuthAccounts.get(c.id)?.cooldownUntil).toBeNull();
 		expect(OAuthAccounts.nextEligible('openai', a.id)?.id).toBe(c.id);
 		expect(OAuthAccounts.nextEligible('openai', a.id, [], now + 20_000)?.id).toBe(b.id);
 		expect(OAuthAccounts.view('openai').accounts.find((row) => row.id === b.id)).toMatchObject({

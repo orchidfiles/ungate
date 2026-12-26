@@ -76,8 +76,7 @@ export class UpgradeDetector {
 		return (
 			reason.startsWith('anthropic_usage_limit') ||
 			reason === 'codex_usage_limit_reached' ||
-			reason === 'codex_rate_limit_window_exhausted' ||
-			reason === 'gemini_quota_exhausted'
+			reason === 'codex_rate_limit_window_exhausted'
 		);
 	}
 

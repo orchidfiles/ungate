@@ -3,6 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { Requests } from 'src/database/requests';
 import { logger } from 'src/utils/logger';
 
+import { UsageLimitClassifier } from '../proxy/usage-limit-classifier';
+
+import { DEFAULT_STREAM_TIMING } from './openai-stream-handler';
+import { SseKeepalive } from './sse-keepalive';
+
+import type { GeminiPart } from '../adapter/openai-to-gemini';
 import type { RequestTelemetry, StopReason } from '@ungate/shared';
 import type { OpenAIToolCall } from 'src/types/openai';
 import type { RequestContext } from 'src/types/proxy';
@@ -31,6 +37,7 @@ export interface GeminiUsage {
 	cachedTokens: number | null;
 }
 
+const NORMAL_FINISH_REASONS = new Set(['STOP', 'MAX_TOKENS']);
 const CONTENT_FILTER_REASONS = new Set([
 	'SAFETY',
 	'RECITATION',
@@ -41,13 +48,8 @@ const CONTENT_FILTER_REASONS = new Set([
 	'LANGUAGE'
 ]);
 
-function record(value: unknown): Record<string, unknown> | undefined {
-	return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
-function count(value: unknown): number | undefined {
-	return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
+/** Receives the signature of each tool call, with the call as the client will replay it. */
+type ThoughtSignatureListener = (call: NonNullable<GeminiPart['functionCall']>, signature: string) => void;
 
 export class GeminiStreamConverter {
 	readonly id = `chatcmpl-${randomUUID()}`;
@@ -63,7 +65,10 @@ export class GeminiStreamConverter {
 	private buffer = '';
 	private roleSent = false;
 
-	constructor(private readonly model: string) {}
+	constructor(
+		private readonly model: string,
+		private readonly onSignature?: ThoughtSignatureListener
+	) {}
 
 	get toolNames(): string[] {
 		return this.toolCalls.map((call) => call.function.name);
@@ -83,7 +88,8 @@ export class GeminiStreamConverter {
 
 	/** Feeds decoded SSE text; returns the OpenAI chunks it completes. */
 	push(text: string): GeminiStreamResult[] {
-		this.buffer += text.replace(/\r\n/g, '\n');
+		// Normalized over the whole buffer: a read can end between the `\r` and `\n` of a separator.
+		this.buffer = (this.buffer + text).replaceAll('\r\n', '\n');
 		const events = this.buffer.split('\n\n');
 		this.buffer = events.pop() ?? '';
 
@@ -169,7 +175,7 @@ export class GeminiStreamConverter {
 		if (!data || data === '[DONE]') return [];
 		let parsed: Record<string, unknown> | undefined;
 		try {
-			parsed = record(JSON.parse(data));
+			parsed = UsageLimitClassifier.record(JSON.parse(data));
 		} catch {
 			logger.log(`[Gemini stream] skipped malformed SSE data (${data.length} chars)`);
 
@@ -177,38 +183,68 @@ export class GeminiStreamConverter {
 		}
 		if (!parsed) return [];
 
-		const error = record(parsed.error);
+		const error = UsageLimitClassifier.record(parsed.error);
 		if (error) return [this.error(error)];
 
-		const response = record(parsed.response) ?? parsed;
-		this.recordUsage(record(response.usageMetadata));
-		const candidate = (Array.isArray(response.candidates) ? response.candidates : []).map(record)[0];
+		const response = UsageLimitClassifier.record(parsed.response) ?? parsed;
+		this.recordUsage(UsageLimitClassifier.record(response.usageMetadata));
+		const candidates: unknown[] = Array.isArray(response.candidates) ? response.candidates : [];
+		const candidate = UsageLimitClassifier.record(candidates[0]);
 		if (!candidate) return [];
 
 		const results: GeminiStreamResult[] = [];
-		const parts = record(candidate.content)?.parts;
-		for (const part of Array.isArray(parts) ? parts.map(record) : []) {
+		const parts = UsageLimitClassifier.record(candidate.content)?.parts;
+		for (const part of Array.isArray(parts) ? parts.map((value) => UsageLimitClassifier.record(value)) : []) {
 			if (!part) continue;
 			const delta = this.partDelta(part);
 			if (delta) results.push({ type: 'chunk', data: this.chunk(delta, null) });
 		}
 		if (typeof candidate.finishReason === 'string' && candidate.finishReason !== 'FINISH_REASON_UNSPECIFIED') {
 			this.upstreamFinish = candidate.finishReason;
+
+			if (!NORMAL_FINISH_REASONS.has(candidate.finishReason) && !CONTENT_FILTER_REASONS.has(candidate.finishReason)) {
+				results.push(this.abnormalFinish(candidate));
+			}
 		}
 
 		return results;
 	}
 
+	/** Malformed tool calls and unknown reasons must not look like a completed turn. */
+	private abnormalFinish(candidate: Record<string, unknown>): GeminiStreamResult {
+		let message = `Gemini stopped without completing the response (${String(candidate.finishReason)})`;
+
+		if (typeof candidate.finishMessage === 'string' && candidate.finishMessage) {
+			message += `: ${candidate.finishMessage}`;
+		}
+
+		const failure = { message, type: 'api_error', code: String(candidate.finishReason).toLowerCase() };
+		this.failure = failure;
+
+		return { type: 'error', data: { error: failure }, upstreamError: undefined };
+	}
+
+	/** Empty delta that keeps the client's idle timer from firing while the upstream is silent. */
+	keepaliveChunk(): Record<string, unknown> {
+		return this.chunk({ content: '' }, null);
+	}
+
 	private partDelta(part: Record<string, unknown>): Record<string, unknown> | null {
-		const call = record(part.functionCall);
+		const call = UsageLimitClassifier.record(part.functionCall);
 		if (call && typeof call.name === 'string' && call.name) {
 			const index = this.toolCalls.length;
 			const toolCall: OpenAIToolCall = {
 				id: typeof call.id === 'string' && call.id ? call.id : `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
 				type: 'function',
-				function: { name: call.name, arguments: JSON.stringify(record(call.args) ?? {}) }
+				function: { name: call.name, arguments: JSON.stringify(UsageLimitClassifier.record(call.args) ?? {}) }
 			};
 			this.toolCalls.push(toolCall);
+
+			if (typeof part.thoughtSignature === 'string' && part.thoughtSignature) {
+				const args = UsageLimitClassifier.record(call.args) ?? {};
+				this.onSignature?.({ id: toolCall.id, name: call.name, args }, part.thoughtSignature);
+			}
+
 			this.markFirstToken();
 
 			return { tool_calls: [{ index, ...toolCall }] };
@@ -248,16 +284,16 @@ export class GeminiStreamConverter {
 
 	private recordUsage(metadata: Record<string, unknown> | undefined): void {
 		if (!metadata) return;
-		const prompt = count(metadata.promptTokenCount);
-		const candidates = count(metadata.candidatesTokenCount);
-		const thoughts = count(metadata.thoughtsTokenCount);
+		const prompt = UsageLimitClassifier.finiteNumber(metadata.promptTokenCount);
+		const candidates = UsageLimitClassifier.finiteNumber(metadata.candidatesTokenCount);
+		const thoughts = UsageLimitClassifier.finiteNumber(metadata.thoughtsTokenCount);
 		if (prompt === undefined && candidates === undefined && thoughts === undefined) return;
 		// Each event repeats the running totals; the last one wins.
 		this.usage = {
 			promptTokens: prompt ?? this.usage?.promptTokens ?? 0,
 			completionTokens: (candidates ?? 0) + (thoughts ?? 0),
 			thoughtsTokens: thoughts ?? null,
-			cachedTokens: count(metadata.cachedContentTokenCount) ?? null
+			cachedTokens: UsageLimitClassifier.finiteNumber(metadata.cachedContentTokenCount) ?? null
 		};
 	}
 
@@ -290,7 +326,8 @@ export class GeminiStreamHandler {
 		response: Response,
 		converter: GeminiStreamConverter,
 		context: RequestContext,
-		onStreamError: (error: Record<string, unknown> | undefined) => void
+		onStreamError: (error: Record<string, unknown> | undefined) => void,
+		signal?: AbortSignal
 	): Response {
 		const reader = response.body!.getReader();
 		const decoder = new TextDecoder();
@@ -305,7 +342,8 @@ export class GeminiStreamHandler {
 				...context.telemetry,
 				...converter.telemetry(aborted ? 'aborted' : error ? 'failed' : undefined),
 				model: context.model,
-				source: error ? 'error' : context.source,
+				// A client cancel is not an account failure, so the row keeps the provider as its source.
+				source: error && !aborted ? 'error' : context.source,
 				inputTokens: usage?.promptTokens ?? 0,
 				outputTokens: usage?.completionTokens ?? 0,
 				stream: true,
@@ -316,11 +354,35 @@ export class GeminiStreamHandler {
 		};
 
 		const encoder = new TextEncoder();
+		let keepalive: SseKeepalive | undefined;
+		let idleTimer: ReturnType<typeof setTimeout> | undefined;
+		const stopTimers = () => {
+			keepalive?.stop();
+			clearTimeout(idleTimer);
+		};
+
 		const body = new ReadableStream<Uint8Array>({
 			async start(controller) {
 				const emit = (text: string) => {
-					if (!cancelled) controller.enqueue(encoder.encode(text));
+					if (cancelled) return;
+					controller.enqueue(encoder.encode(text));
+					keepalive?.touch();
 				};
+				// Cancelling the reader unblocks a pending read; the loop then reports the stream as incomplete.
+				const armIdleTimer = () => {
+					clearTimeout(idleTimer);
+					idleTimer = setTimeout(() => {
+						logger.error(`[Gemini] upstream idle for ${DEFAULT_STREAM_TIMING.upstreamIdleTimeoutMs / 1000}s, aborting`);
+						keepalive?.stop();
+						void reader.cancel().catch(() => undefined);
+					}, DEFAULT_STREAM_TIMING.upstreamIdleTimeoutMs);
+				};
+				// Gemini sends a tool call only once its arguments are complete, so long silences are normal.
+				keepalive = new SseKeepalive(DEFAULT_STREAM_TIMING.keepaliveIntervalMs, () => {
+					emit(`data: ${JSON.stringify(converter.keepaliveChunk())}\n\n`);
+				});
+				keepalive.start();
+				armIdleTimer();
 				const forward = (results: GeminiStreamResult[]) => {
 					for (const result of results) {
 						if (result.type === 'error') onStreamError(result.upstreamError);
@@ -332,6 +394,7 @@ export class GeminiStreamHandler {
 					while (!cancelled && !converter.failure) {
 						const { done, value } = await reader.read();
 						if (done || cancelled) break;
+						armIdleTimer();
 						forward(converter.push(decoder.decode(value, { stream: true })));
 					}
 					if (cancelled) return;
@@ -339,6 +402,8 @@ export class GeminiStreamHandler {
 
 					if (converter.failure) {
 						recordOutcome(converter.failure.message);
+					} else if (!converter.upstreamFinish && signal?.aborted) {
+						recordOutcome('Client cancelled stream', true);
 					} else if (!converter.upstreamFinish) {
 						const message = 'Gemini stream ended before completion';
 						logger.error(`[Gemini] ${message}`);
@@ -352,15 +417,25 @@ export class GeminiStreamHandler {
 					controller.close();
 				} catch (error) {
 					if (cancelled) return;
-					logger.error(`[Gemini] stream processing failed: ${String(error)}`);
-					recordOutcome(`Stream processing failed: ${String(error)}`);
+
+					// The client's abort can fail the upstream read before the downstream cancel arrives.
+					if (signal?.aborted) {
+						logger.log('[Gemini] client aborted the stream');
+						recordOutcome('Client cancelled stream', true);
+					} else {
+						logger.error(`[Gemini] stream processing failed: ${String(error)}`);
+						recordOutcome(`Stream processing failed: ${String(error)}`);
+					}
+
 					controller.error(error);
 				} finally {
+					stopTimers();
 					await reader.cancel().catch(() => undefined);
 				}
 			},
 			cancel(reason) {
 				cancelled = true;
+				stopTimers();
 				logger.log(`[Gemini] downstream cancelled stream: ${String(reason)}`);
 				recordOutcome('Client cancelled stream', true);
 

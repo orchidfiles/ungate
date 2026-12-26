@@ -5,6 +5,7 @@ import { CodeAssistSetupClient, UNSUPPORTED_CLIENT_MESSAGE } from 'src/auth/gemi
 import { GeminiOAuthClient } from 'src/auth/gemini/gemini-oauth-client';
 import { GeminiOAuthService } from 'src/auth/gemini/gemini-oauth-service';
 import { OAuthAccounts } from 'src/database/oauth-accounts';
+import { ProviderSettings } from 'src/database/provider-settings';
 import authPlugin from 'src/routes/auth';
 
 import { withPlugin } from '../test-harness';
@@ -142,6 +143,59 @@ describe('auth-gemini-oauth-lifecycle', () => {
 			await app.close();
 		}
 	);
+
+	it('takes the OAuth client from the dashboard ahead of the environment and never returns its secret', async () => {
+		const app = await withPlugin(authPlugin);
+		const url = '/auth/gemini/client';
+		expect((await app.inject({ method: 'GET', url })).json()).toEqual({
+			source: 'environment',
+			clientId: 'test-client.apps.googleusercontent.com'
+		});
+
+		const payload = { clientId: ' saved.apps.googleusercontent.com ', clientSecret: ' saved-secret ' };
+		const saved = await app.inject({ method: 'POST', url, payload });
+		expect(saved.statusCode).toBe(200);
+		expect(saved.json()).toEqual({ source: 'dashboard', clientId: 'saved.apps.googleusercontent.com' });
+		expect(saved.body).not.toContain('saved-secret');
+
+		const { authUrl, sessionId } = await GeminiOAuthService.startLogin();
+		expect(new URL(authUrl).searchParams.get('client_id')).toBe('saved.apps.googleusercontent.com');
+		await GeminiOAuthService.cancelLogin(sessionId);
+
+		expect((await app.inject({ method: 'DELETE', url })).json()).toMatchObject({ source: 'environment' });
+		vi.stubEnv('UNGATE_GEMINI_OAUTH_CLIENT_ID', '');
+		expect((await app.inject({ method: 'GET', url })).json()).toEqual({ source: null, clientId: null });
+		await app.close();
+	});
+
+	it.each([
+		{ clientId: 'your-client-id', clientSecret: 'secret' },
+		{ clientId: 'a.apps.googleusercontent.com', clientSecret: ' ' },
+		{ clientId: 'a.apps.googleusercontent.com' }
+	])('rejects an invalid OAuth client %o', async (payload) => {
+		const app = await withPlugin(authPlugin);
+		const response = await app.inject({ method: 'POST', url: '/auth/gemini/client', payload });
+
+		expect(response.statusCode).toBe(400);
+		expect(response.json()).toMatchObject({ code: 'invalid_request' });
+		expect((await app.inject({ method: 'GET', url: '/auth/gemini/client' })).json()).toMatchObject({ source: 'environment' });
+		await app.close();
+	});
+
+	it('refreshes tokens with the dashboard client even when the environment has one', async () => {
+		ProviderSettings.saveGeminiOAuthClient('saved.apps.googleusercontent.com', 'saved-secret');
+		const calls = stubGoogle({ load: {} });
+
+		await expect(GeminiOAuthClient.refreshToken('g-refresh')).resolves.toMatchObject({ access_token: 'g-access' });
+
+		expect(calls).toHaveLength(1);
+		expect(Object.fromEntries(new URLSearchParams(calls[0].body))).toEqual({
+			grant_type: 'refresh_token',
+			client_id: 'saved.apps.googleusercontent.com',
+			client_secret: 'saved-secret',
+			refresh_token: 'g-refresh'
+		});
+	});
 
 	it('keeps an account signed in when a refresh finds no OAuth client', async () => {
 		vi.stubEnv('UNGATE_GEMINI_OAUTH_CLIENT_ID', '');

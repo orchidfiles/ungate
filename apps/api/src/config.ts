@@ -1,7 +1,6 @@
 import { MINIMAX_BASE_URLS, type AppSettings } from '@ungate/shared';
 
 import { CLAUDE_CODE_OPUS_PACKET } from './proxy/claude-code-packet';
-import { logger } from './utils/logger';
 
 import type { ProxyConfig } from './types';
 
@@ -48,7 +47,7 @@ export const config = {
 		usageUrl: 'https://chatgpt.com/backend-api/wham/usage'
 	},
 	gemini: {
-		/** Antigravity installed-app OAuth requires a complete client pair from the environment. */
+		/** The installed-app OAuth client is not bundled; `GeminiOAuthClient` reads the user's own. */
 		clientVersion: '2.33.0',
 		userAgent: `antigravity/hub/2.33.0 (aidev_client; os_type=${process.platform}; arch=${process.arch}; cl=1023160026)`,
 		oauth: {
@@ -64,8 +63,7 @@ export const config = {
 				'https://www.googleapis.com/auth/experimentsandconfigs'
 			].join(' '),
 			callbackPath: '/oauth2callback',
-			successUrl: 'https://developers.google.com/gemini-code-assist/auth_success_gemini',
-			failureUrl: 'https://developers.google.com/gemini-code-assist/auth_failure_gemini'
+			successUrl: 'https://developers.google.com/gemini-code-assist/auth_success_gemini'
 		},
 		/** Consumer Antigravity endpoint. Never fall back to the enterprise Code Assist host. */
 		codeAssistUrl: 'https://daily-cloudcode-pa.googleapis.com/v1internal'
@@ -73,35 +71,6 @@ export const config = {
 } as const;
 
 export type Config = ProxyConfig;
-
-export interface GeminiOAuthClientCredentials {
-	clientId: string;
-	clientSecret: string;
-}
-
-const GOOGLE_CLIENT_ID_SUFFIX = '.apps.googleusercontent.com';
-let warnedInvalidGeminiClientId = false;
-
-/**
- * Antigravity-compatible installed-app credentials come only from the environment.
- * Missing, partial or invalid pairs disable sign-in; no OAuth client is bundled.
- */
-export function geminiOAuthClient(): GeminiOAuthClientCredentials | null {
-	const clientId = process.env.UNGATE_GEMINI_OAUTH_CLIENT_ID?.trim();
-	const clientSecret = process.env.UNGATE_GEMINI_OAUTH_CLIENT_SECRET?.trim();
-	if (!clientId || !clientSecret) return null;
-
-	if (!clientId.endsWith(GOOGLE_CLIENT_ID_SUFFIX)) {
-		if (!warnedInvalidGeminiClientId) {
-			warnedInvalidGeminiClientId = true;
-			logger.warn(`UNGATE_GEMINI_OAUTH_CLIENT_ID does not end with ${GOOGLE_CLIENT_ID_SUFFIX}; Gemini sign-in stays off`);
-		}
-
-		return null;
-	}
-
-	return { clientId, clientSecret };
-}
 
 export function getConfig(settings: AppSettings): ProxyConfig {
 	let envPort: number | undefined;

@@ -1,6 +1,6 @@
 import { isSameDay } from 'date-fns';
 
-import type { SubscriptionAccount } from '@ungate/shared/frontend';
+import type { AccountModelCooldown, SubscriptionAccount } from '@ungate/shared/frontend';
 
 /** Usage-limit reasons produced by the API's usage-limit classifier (also stored as cooldown reasons). */
 const knownLimitReasons: Record<string, string> = {
@@ -110,13 +110,28 @@ export class AccountFormat {
 
 	/** e.g. "Retry after 14:05 (in 12 min)" — estimated resets are labelled as such, never as a known quota reset. */
 	static cooldown(account: SubscriptionAccount, now: number): string | null {
-		if (account.cooldownUntil === null || account.cooldownUntil <= now) {
+		return this.limitEnd(account.cooldownUntil, account.cooldownEstimated, now);
+	}
+
+	/** e.g. "gemini-4-carbon: Limit resets 14:05 (in 12 min) · Gemini quota used up"; null once it has passed. */
+	static modelCooldown(cooldown: AccountModelCooldown, now: number): string | null {
+		const end = this.limitEnd(cooldown.until, cooldown.estimated, now);
+
+		if (!end) {
 			return null;
 		}
 
-		const when = `${this.clock(account.cooldownUntil, now)} (in ${this.remaining(account.cooldownUntil - now)})`;
+		return `${cooldown.model}: ${end} · ${this.cooldownReason(cooldown.reason)}`;
+	}
 
-		if (account.cooldownEstimated) {
+	private static limitEnd(until: number | null, estimated: boolean, now: number): string | null {
+		if (until === null || until <= now) {
+			return null;
+		}
+
+		const when = `${this.clock(until, now)} (in ${this.remaining(until - now)})`;
+
+		if (estimated) {
 			return `Estimated retry after ${when}`;
 		}
 

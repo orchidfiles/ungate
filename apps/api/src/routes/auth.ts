@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { logger } from 'src/utils/logger';
 
 import { AccountAuthError } from '../auth/account-auth-error';
+import { GeminiOAuthClient } from '../auth/gemini/gemini-oauth-client';
 import { GeminiOAuthService } from '../auth/gemini/gemini-oauth-service';
 import { GeminiOAuthUtils } from '../auth/gemini/gemini-oauth-utils';
 import { OAuth } from '../auth/oauth';
@@ -20,6 +21,14 @@ const idSchema = z.string().min(1).max(200);
 const startSchema = z.object({ accountId: idSchema.optional() });
 const completeSchema = z.object({ code: z.string().trim().min(1).max(16384), sessionId: idSchema });
 const renameSchema = z.object({ label: z.string().trim().min(1).max(100) });
+const geminiClientSchema = z.object({
+	clientId: z
+		.string()
+		.trim()
+		.max(500)
+		.refine((value) => GeminiOAuthClient.isValidClientId(value)),
+	clientSecret: z.string().trim().min(1).max(500)
+});
 const selectSchema = z.object({ revision: z.number().int().nonnegative().optional() });
 const usageRefreshSchema = z.object({ accountId: idSchema.optional(), force: z.boolean().optional() });
 const policySchema = z.object({ autoSwitch: z.boolean(), revision: z.number().int().nonnegative().optional() });
@@ -309,6 +318,31 @@ const plugin: FastifyPluginCallback = (app) => {
 		if (result.ok) return reply.redirect(GeminiOAuthUtils.successRedirect());
 
 		return reply.code(400).type('text/html').send(GeminiOAuthUtils.callbackPage(false, result.error));
+	});
+
+	app.get('/auth/gemini/client', (_request, reply) => reply.send(GeminiOAuthClient.status()));
+
+	app.post('/auth/gemini/client', (request, reply) => {
+		const parsed = geminiClientSchema.safeParse(request.body);
+
+		if (!parsed.success) {
+			return AccountRoutes.fail(
+				reply,
+				400,
+				'invalid_request',
+				'Enter a client ID ending in .apps.googleusercontent.com and its client secret'
+			);
+		}
+
+		ProviderSettings.saveGeminiOAuthClient(parsed.data.clientId, parsed.data.clientSecret);
+
+		return reply.send(GeminiOAuthClient.status());
+	});
+
+	app.delete('/auth/gemini/client', (_request, reply) => {
+		ProviderSettings.removeGeminiOAuthClient();
+
+		return reply.send(GeminiOAuthClient.status());
 	});
 
 	app.get('/auth/gemini/status', (_request, reply) => {

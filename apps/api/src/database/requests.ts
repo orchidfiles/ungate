@@ -1,6 +1,7 @@
 import { and, desc, eq, lt } from 'drizzle-orm';
 
 import { Pricing } from './pricing';
+import { RequestCost } from './request-cost';
 import { requests } from './schema';
 
 import { getDb } from './index';
@@ -12,18 +13,17 @@ const MAX_TOOL_NAMES = 32;
 export class Requests {
 	static record(record: RequestRecord): number {
 		const db = getDb();
-		// The legacy NOT NULL column requires a placeholder for Cursor. It is not a price:
+		// The legacy NOT NULL column requires a placeholder when the price is unknown. It is not a price:
 		// analytics reads it as unknown via `RequestCost.unknownCondition`, including historical rows.
-		const estimatedCost =
-			record.source === 'cursor'
-				? 0
-				: Pricing.calculateCost(
-						record.model,
-						record.inputTokens,
-						record.outputTokens,
-						record.cacheReadTokens ?? 0,
-						record.cacheCreationTokens ?? 0
-					);
+		const estimatedCost = RequestCost.isUnknownSource(record.source)
+			? 0
+			: Pricing.calculateCost(
+					record.model,
+					record.inputTokens,
+					record.outputTokens,
+					record.cacheReadTokens ?? 0,
+					record.cacheCreationTokens ?? 0
+				);
 		const toolNames = record.toolNames?.length ? JSON.stringify(record.toolNames.slice(0, MAX_TOOL_NAMES)) : null;
 
 		const result = db
@@ -84,7 +84,9 @@ export class Requests {
 
 		if (!row) return;
 
-		const estimatedCost = row.source === 'cursor' ? 0 : Pricing.calculateCost(row.model, inputTokens, outputTokens);
+		const estimatedCost = RequestCost.isUnknownSource(row.source)
+			? 0
+			: Pricing.calculateCost(row.model, inputTokens, outputTokens);
 
 		db.update(requests).set({ inputTokens, outputTokens, estimatedCost }).where(eq(requests.id, id)).run();
 	}

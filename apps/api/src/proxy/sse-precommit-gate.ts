@@ -1,8 +1,5 @@
 import { logger } from 'src/utils/logger';
 
-import { OAuthAccounts } from '../database/oauth-accounts';
-import { UsageFetcher } from '../usage/usage-fetcher';
-
 import { AccountFallback, type InspectedAttempt } from './account-fallback';
 import { ResponsesSseProcessor } from './responses-stream-mapper';
 import { UsageLimitClassifier } from './usage-limit-classifier';
@@ -118,7 +115,8 @@ export class SsePrecommitGate {
 				buffered.push(result.value);
 				size += result.value.byteLength;
 
-				text += decoder.decode(result.value, { stream: true }).replaceAll('\r\n', '\n');
+				// Normalized over the whole buffer: a read can end between the `\r` and `\n` of a separator.
+				text = (text + decoder.decode(result.value, { stream: true })).replaceAll('\r\n', '\n');
 				const parts = text.split('\n\n');
 				text = parts.pop() ?? '';
 
@@ -183,7 +181,8 @@ export class SsePrecommitGate {
 		provider: SubscriptionProvider,
 		accountId: string,
 		credentialVersion: number | undefined,
-		headers: Headers
+		headers: Headers,
+		model?: string
 	): (error: Record<string, unknown> | undefined) => void {
 		let handled = false;
 
@@ -199,10 +198,7 @@ export class SsePrecommitGate {
 				return;
 			}
 
-			const until = limit.resetAt ?? Date.now();
-			if (OAuthAccounts.markCooldown(accountId, until, limit.reason, limit.estimated, credentialVersion)) {
-				UsageFetcher.refreshAfterCooldown(provider, accountId);
-			}
+			const until = AccountFallback.coolDown(provider, accountId, limit, credentialVersion, model);
 			logger.log(
 				`[accounts] ${provider} account ${accountId} usage limit after stream commit (${limit.reason}); no retry, cooldown until ${new Date(until).toISOString()}`
 			);

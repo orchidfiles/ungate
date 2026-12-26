@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { and, asc, eq, sql } from 'drizzle-orm';
 
+import { ModelCooldowns } from '../usage/model-cooldowns';
 import { AccountUsageStore } from '../usage/usage-store';
 import { logger } from '../utils/logger';
 
@@ -29,7 +30,7 @@ export interface AccountMetadata {
 export type LoginAccountSnapshot = OAuthAccountRow[];
 
 /** Why an account moved to needs-login. */
-export type NeedsLoginCause = 'no_refresh_token' | 'refresh_rejected';
+export type NeedsLoginCause = 'no_refresh_token' | 'refresh_rejected' | 'setup_rejected';
 
 /** Atomic read of the provider policy plus its active account, captured once per incoming request. */
 export interface AccountSelection {
@@ -113,19 +114,6 @@ export class OAuthAccounts {
 		return ordered.find((row) => row.id !== afterId && !skip.has(row.id) && this.isEligible(row, now));
 	}
 
-	/** Earliest future cooldown end among non-needs-login accounts, or null when none are cooling down. */
-	static earliestCooldownEnd(provider: SubscriptionProvider, now = Date.now()): number | null {
-		const ends = this.list(provider)
-			.filter((row) => !row.needsLogin && row.cooldownUntil !== null && row.cooldownUntil > now)
-			.map((row) => row.cooldownUntil!);
-
-		if (ends.length === 0) {
-			return null;
-		}
-
-		return Math.min(...ends);
-	}
-
 	private static availability(account: OAuthAccountRow, now: number): SubscriptionAccount['availability'] {
 		if (account.needsLogin) {
 			return 'needs_login';
@@ -157,6 +145,7 @@ export class OAuthAccounts {
 			cooldownUntil: account.cooldownUntil,
 			cooldownReason: account.cooldownReason,
 			cooldownEstimated: account.cooldownEstimated,
+			modelCooldowns: ModelCooldowns.list(account.id, now),
 			usage: AccountUsageStore.get(account.id) ?? null
 		};
 
@@ -284,6 +273,7 @@ export class OAuthAccounts {
 			const next = this.nextEligible(provider, id);
 			getDb().delete(oauthAccounts).where(eq(oauthAccounts.id, id)).run();
 			AccountUsageStore.delete(id);
+			ModelCooldowns.clear(id);
 			const policy = this.policy(provider);
 
 			// Emptying the list is recorded too: legacy adoption reads it as "the user removed these".
@@ -341,13 +331,18 @@ export class OAuthAccounts {
 			conditions.push(eq(oauthAccounts.credentialVersion, credentialVersion));
 		}
 
-		return (
+		const cleared =
 			getDb()
 				.update(oauthAccounts)
 				.set({ cooldownUntil: null, cooldownReason: null, cooldownEstimated: false, updatedAt: Date.now() })
 				.where(and(...conditions))
-				.run().changes === 1
-		);
+				.run().changes === 1;
+
+		if (cleared) {
+			ModelCooldowns.clear(id);
+		}
+
+		return cleared;
 	}
 
 	/** Persists the last detected subscription tier (used to detect upgrades across restarts). */
@@ -548,6 +543,7 @@ export class OAuthAccounts {
 					})
 					.where(eq(oauthAccounts.id, target.id))
 					.run();
+				ModelCooldowns.clear(target.id);
 
 				return this.get(target.id)!;
 			}

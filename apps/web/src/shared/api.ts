@@ -20,6 +20,7 @@ import {
 	type CursorBridgeError,
 	type CursorModelInfo,
 	type CursorSessionStatus,
+	type GeminiOAuthClientStatus,
 	type ModelMappingConfig,
 	type Period,
 	type ReasoningBudgetTier,
@@ -296,6 +297,18 @@ export class Api {
 	/** Legacy status: reflects the provider's active account only. */
 	static authGeminiStatus(): Promise<{ authenticated: boolean; email?: string }> {
 		return this.get('/auth/gemini/status');
+	}
+
+	static geminiClientStatus(): Promise<GeminiOAuthClientStatus> {
+		return this.get('/auth/gemini/client');
+	}
+
+	static geminiClientSave(clientId: string, clientSecret: string): Promise<GeminiOAuthClientStatus> {
+		return this.post('/auth/gemini/client', { clientId, clientSecret });
+	}
+
+	static geminiClientRemove(): Promise<GeminiOAuthClientStatus> {
+		return this.delete('/auth/gemini/client');
 	}
 
 	static cursorStatus(): Promise<CursorSessionStatus> {

@@ -26,6 +26,18 @@ describe('AccountFormat usage texts', () => {
 		expect(AccountFormat.usageReset(NOW + 2 * 3_600_000, NOW)).toMatch(/^resets .+ \(in 2 h\)$/);
 	});
 
+	it('describes a model cooldown until it ends', () => {
+		const cooldown = { model: 'gemini-4-carbon', until: NOW + 2 * 3_600_000, reason: 'gemini_quota_exhausted', estimated: false };
+
+		expect(AccountFormat.modelCooldown(cooldown, NOW)).toMatch(
+			/^gemini-4-carbon: Limit resets .+ \(in 2 h\) · Gemini quota used up$/
+		);
+		expect(AccountFormat.modelCooldown({ ...cooldown, estimated: true }, NOW)).toMatch(
+			/^gemini-4-carbon: Estimated retry after .+ \(in 2 h\) · Gemini quota used up$/
+		);
+		expect(AccountFormat.modelCooldown(cooldown, cooldown.until)).toBeNull();
+	});
+
 	it('humanizes plan types', () => {
 		expect(AccountFormat.planType('plus')).toBe('Plus');
 		expect(AccountFormat.planType('chatgpt_pro')).toBe('Chatgpt pro');

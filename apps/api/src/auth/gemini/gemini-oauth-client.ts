@@ -1,10 +1,18 @@
-import { config, geminiOAuthClient, type GeminiOAuthClientCredentials } from 'src/config';
+import { config } from 'src/config';
+import { ProviderSettings } from 'src/database/provider-settings';
 import { logger } from 'src/utils/logger';
 
 import { AccountAuthError } from '../account-auth-error';
 
-const NOT_CONFIGURED_MESSAGE =
-	'Gemini sign-in is not configured: set UNGATE_GEMINI_OAUTH_CLIENT_ID (ending in .apps.googleusercontent.com) and UNGATE_GEMINI_OAUTH_CLIENT_SECRET';
+import type { GeminiOAuthClientStatus } from '@ungate/shared';
+
+const GOOGLE_CLIENT_ID_SUFFIX = '.apps.googleusercontent.com';
+const NOT_CONFIGURED_MESSAGE = `Gemini sign-in is not configured: add an OAuth client ID (ending in ${GOOGLE_CLIENT_ID_SUFFIX}) and its secret in the Gemini provider settings`;
+
+export interface GeminiOAuthClientCredentials {
+	clientId: string;
+	clientSecret: string;
+}
 
 export interface GoogleUserInfo {
 	id: string | null;
@@ -13,9 +21,56 @@ export interface GoogleUserInfo {
 
 /** Google OAuth token endpoint and userinfo. The installed-app flow needs the client secret on every call. */
 export class GeminiOAuthClient {
-	/** OAuth credentials must be supplied as a complete valid pair in the environment. */
+	private static warnedInvalidClientId = false;
+
+	public static isValidClientId(clientId: string): boolean {
+		return clientId.endsWith(GOOGLE_CLIENT_ID_SUFFIX);
+	}
+
+	/** The pair saved in the dashboard; headless hosts can supply it through the environment instead. */
+	private static credentials(): GeminiOAuthClientCredentials | null {
+		return ProviderSettings.getGeminiOAuthClient() ?? this.environmentCredentials();
+	}
+
+	private static environmentCredentials(): GeminiOAuthClientCredentials | null {
+		const clientId = process.env.UNGATE_GEMINI_OAUTH_CLIENT_ID?.trim();
+		const clientSecret = process.env.UNGATE_GEMINI_OAUTH_CLIENT_SECRET?.trim();
+
+		if (!clientId || !clientSecret) {
+			return null;
+		}
+
+		if (!this.isValidClientId(clientId)) {
+			if (!this.warnedInvalidClientId) {
+				this.warnedInvalidClientId = true;
+				logger.warn(`UNGATE_GEMINI_OAUTH_CLIENT_ID does not end with ${GOOGLE_CLIENT_ID_SUFFIX}; it is ignored`);
+			}
+
+			return null;
+		}
+
+		return { clientId, clientSecret };
+	}
+
+	/** Which client is in use, for the dashboard. Never includes the secret. */
+	public static status(): GeminiOAuthClientStatus {
+		const saved = ProviderSettings.getGeminiOAuthClient();
+
+		if (saved) {
+			return { source: 'dashboard', clientId: saved.clientId };
+		}
+
+		const environment = this.environmentCredentials();
+
+		if (environment) {
+			return { source: 'environment', clientId: environment.clientId };
+		}
+
+		return { source: null, clientId: null };
+	}
+
 	public static requireCredentials(): GeminiOAuthClientCredentials {
-		const credentials = geminiOAuthClient();
+		const credentials = this.credentials();
 
 		if (!credentials) {
 			throw new AccountAuthError('login_not_configured', NOT_CONFIGURED_MESSAGE);
@@ -62,7 +117,7 @@ export class GeminiOAuthClient {
 	public static async refreshToken(refreshTokenValue: string): Promise<Record<string, unknown> | null> {
 		const oauthConfig = config.gemini.oauth;
 		// A missing client is a local setup problem, not a revoked grant: keep the account signed in.
-		const credentials = geminiOAuthClient();
+		const credentials = this.credentials();
 		if (!credentials) {
 			logger.error(NOT_CONFIGURED_MESSAGE);
 

@@ -2,7 +2,7 @@ import { CompletionRequestTelemetry } from 'src/metrics';
 import { CompletionErrorMapper, CompletionStreamingGateway } from 'src/orchestration/openai';
 import { GeminiClient } from 'src/proxy/gemini-client';
 
-import type { ModelMappingConfig, RequestTelemetry } from '@ungate/shared';
+import type { ModelMappingConfig, RequestSource, RequestTelemetry } from '@ungate/shared';
 import type { FastifyReply } from 'fastify';
 import type { OpenAIChatRequest } from 'src/types/openai';
 
@@ -20,12 +20,17 @@ export class GeminiChatHandler {
 		if (!response.ok) {
 			const error = await CompletionErrorMapper.openAiUpstreamErrorPayload(response);
 			const latencyMs = Date.now() - context.startTime;
+			let source: RequestSource = 'error';
+
+			if (context.telemetry.stopReason === 'aborted') {
+				source = context.source;
+			}
 
 			CompletionRequestTelemetry.recordAndApplyProxyHeaders(reply, latencyMs, {
 				stopReason: 'error',
 				...context.telemetry,
 				model: context.model,
-				source: 'error',
+				source,
 				inputTokens: context.inputTokens ?? 0,
 				outputTokens: context.outputTokens ?? 0,
 				stream: !!openaiBody.stream,

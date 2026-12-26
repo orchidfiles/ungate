@@ -16,8 +16,18 @@ export interface SubscriptionAccount {
 	cooldownUntil: number | null;
 	cooldownReason: string | null;
 	cooldownEstimated: boolean;
+	/** Models out of quota on this account while the account itself stays usable (Gemini). */
+	modelCooldowns: AccountModelCooldown[];
 	/** Last known subscription usage; null until a usage fetch or proxied response reported it. */
 	usage: AccountUsage | null;
+}
+
+export interface AccountModelCooldown {
+	/** Upstream model name. */
+	model: string;
+	until: number;
+	reason: string;
+	estimated: boolean;
 }
 
 /** One subscription rate-limit window (e.g. Claude's 5-hour window, ChatGPT's weekly window). */
@@ -102,6 +112,12 @@ export interface AccountLoginSession {
 	error?: string;
 	expiresAt: number;
 }
+/** Google OAuth client used for Gemini sign-in; the secret is never returned. */
+export interface GeminiOAuthClientStatus {
+	source: 'dashboard' | 'environment' | null;
+	clientId: string | null;
+}
+
 export type AccountErrorCode =
 	| 'invalid_request'
 	| 'account_not_found'

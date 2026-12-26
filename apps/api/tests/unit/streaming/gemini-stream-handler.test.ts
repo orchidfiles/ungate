@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { SYNTHETIC_THOUGHT_SIGNATURE, buildGeminiRequest, openAiMessagesToGemini } from 'src/adapter/openai-to-gemini';
+import { OpenAiToGemini, SYNTHETIC_THOUGHT_SIGNATURE } from 'src/adapter/openai-to-gemini';
+import { Requests } from 'src/database/requests';
 import { GeminiStreamConverter, GeminiStreamHandler } from 'src/streaming/gemini-stream-handler';
 
 import type { OpenAIChatRequest } from 'src/types/openai';
@@ -147,6 +148,263 @@ describe('GeminiStreamHandler', () => {
 		expect(text).not.toContain('[DONE]');
 	});
 
+	it('sends empty chunks while the upstream is silent', async () => {
+		vi.useFakeTimers();
+
+		try {
+			let upstreamController!: ReadableStreamDefaultController<Uint8Array>;
+			const upstream = new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						upstreamController = controller;
+					}
+				})
+			);
+			const response = GeminiStreamHandler.createStreamResponse(upstream, new GeminiStreamConverter('m'), context(), vi.fn());
+			const text = response.text();
+
+			await vi.advanceTimersByTimeAsync(31_000);
+			upstreamController.enqueue(new TextEncoder().encode(event([{ text: 'late' }], { finishReason: 'STOP' })));
+			upstreamController.close();
+
+			const body = await text;
+			expect(body.match(/"content":""/g)).toHaveLength(2);
+			expect(body.match(/"role":"assistant"/g)).toHaveLength(1);
+			expect(body).toContain('"content":"late"');
+			expect(body).toContain('[DONE]');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('neither cuts off nor pads a long stream that keeps sending', async () => {
+		vi.useFakeTimers();
+
+		try {
+			let upstreamController!: ReadableStreamDefaultController<Uint8Array>;
+			const upstream = new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						upstreamController = controller;
+					}
+				})
+			);
+			const response = GeminiStreamHandler.createStreamResponse(upstream, new GeminiStreamConverter('m'), context(), vi.fn());
+			const text = response.text();
+			const encoder = new TextEncoder();
+
+			// Chunks arrive every 10 s, out of phase with the 15 s keepalive, for longer than the idle timeout.
+			for (let sent = 0; sent < 25; sent++) {
+				await vi.advanceTimersByTimeAsync(10_000);
+				upstreamController.enqueue(encoder.encode(event([{ text: 'x' }])));
+			}
+
+			await vi.advanceTimersByTimeAsync(1);
+			upstreamController.enqueue(encoder.encode(event([], { finishReason: 'STOP' })));
+			upstreamController.close();
+
+			const body = await text;
+			expect(body.match(/"content":"x"/g)).toHaveLength(25);
+			expect(body).not.toContain('"content":""');
+			expect(body).toContain('[DONE]');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('records a broken upstream read as an error when the client did not abort', async () => {
+		vi.mocked(Requests.record).mockClear();
+		let reads = 0;
+		const upstream = new Response(
+			new ReadableStream<Uint8Array>({
+				pull(controller) {
+					if (reads++ === 0) {
+						controller.enqueue(new TextEncoder().encode(event([{ text: 'partial' }])));
+					} else {
+						controller.error(new Error('socket hang up'));
+					}
+				}
+			})
+		);
+		const response = GeminiStreamHandler.createStreamResponse(
+			upstream,
+			new GeminiStreamConverter('m'),
+			context(),
+			vi.fn(),
+			new AbortController().signal
+		);
+
+		await expect(response.text()).rejects.toThrow('socket hang up');
+		expect(Requests.record).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				source: 'error',
+				stopReason: 'error',
+				error: expect.stringContaining('socket hang up')
+			})
+		);
+	});
+
+	it('leaves no timers running after the stream ends', async () => {
+		vi.useFakeTimers();
+
+		try {
+			const upstream = body(event([{ text: 'ok' }], { finishReason: 'STOP' }));
+			await GeminiStreamHandler.createStreamResponse(upstream, new GeminiStreamConverter('m'), context(), vi.fn()).text();
+
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('stops its timers as soon as the client cancels', async () => {
+		vi.useFakeTimers();
+
+		try {
+			const upstream = new Response(new ReadableStream<Uint8Array>());
+			const response = GeminiStreamHandler.createStreamResponse(upstream, new GeminiStreamConverter('m'), context(), vi.fn());
+			expect(vi.getTimerCount()).toBe(2);
+
+			const cancelled = response.body!.cancel('closed');
+			expect(vi.getTimerCount()).toBe(0);
+			await cancelled;
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('reports a signature under the generated id when Gemini sends a call without one', () => {
+		const onSignature = vi.fn();
+		const converter = new GeminiStreamConverter('m', onSignature);
+		converter.push(event([{ functionCall: { name: 'Read', args: { path: 'a' } }, thoughtSignature: 'real' }]));
+
+		const [{ id }] = converter.toolCalls;
+		expect(id).toMatch(/^call_/);
+		expect(onSignature).toHaveBeenCalledExactlyOnceWith({ id, name: 'Read', args: { path: 'a' } }, 'real');
+	});
+
+	it('finishes a response stopped by a safety filter with content_filter, not an error', async () => {
+		const raw = event([{ text: 'partial' }]) + event([], { finishReason: 'SAFETY' });
+		const converter = new GeminiStreamConverter('m');
+		const text = await GeminiStreamHandler.createStreamResponse(body(raw), converter, context(), vi.fn()).text();
+
+		expect(text).toContain('"finish_reason":"content_filter"');
+		expect(text).toContain('[DONE]');
+		expect(text).not.toContain('"error"');
+		expect(converter.failure).toBeNull();
+		expect(await GeminiStreamHandler.drain(body(raw), new GeminiStreamConverter('m'), vi.fn())).toBe(true);
+	});
+
+	it('includes the upstream finishMessage in the error', () => {
+		const converter = new GeminiStreamConverter('m');
+		converter.push(event([], { finishReason: 'MALFORMED_FUNCTION_CALL', finishMessage: 'bad call: Read(' }));
+
+		expect(converter.failure?.message).toContain('MALFORMED_FUNCTION_CALL');
+		expect(converter.failure?.message).toContain('bad call: Read(');
+	});
+
+	it('cancels a stalled upstream and reports the stream as incomplete', async () => {
+		vi.useFakeTimers();
+
+		try {
+			const cancel = vi.fn();
+			const upstream = new Response(new ReadableStream<Uint8Array>({ cancel }));
+			const response = GeminiStreamHandler.createStreamResponse(upstream, new GeminiStreamConverter('m'), context(), vi.fn());
+			const text = response.text();
+
+			await vi.advanceTimersByTimeAsync(200_000);
+
+			expect(cancel).toHaveBeenCalled();
+			expect(await text).toContain('stream_incomplete');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('records a client cancel under the provider, not as an error', async () => {
+		vi.mocked(Requests.record).mockClear();
+		const upstream = new Response(new ReadableStream<Uint8Array>());
+		const response = GeminiStreamHandler.createStreamResponse(upstream, new GeminiStreamConverter('m'), context(), vi.fn());
+
+		await response.body!.cancel('closed');
+
+		expect(Requests.record).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ source: 'gemini', stopReason: 'aborted' })
+		);
+	});
+
+	it.each(['error', 'close'] as const)('records a client abort that ends the upstream read with %s before the cancel', async (end) => {
+		vi.mocked(Requests.record).mockClear();
+		const abort = new AbortController();
+		const upstream = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					abort.signal.addEventListener('abort', () => {
+						if (end === 'error') {
+							controller.error(abort.signal.reason);
+						} else {
+							controller.close();
+						}
+					});
+				}
+			})
+		);
+		const response = GeminiStreamHandler.createStreamResponse(
+			upstream,
+			new GeminiStreamConverter('m'),
+			context(),
+			vi.fn(),
+			abort.signal
+		);
+		abort.abort(new Error('Client closed request'));
+		await response.text().catch(() => undefined);
+
+		expect(Requests.record).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ source: 'gemini', stopReason: 'aborted' })
+		);
+	});
+
+	it('keeps events apart when a read ends inside a CRLF separator', () => {
+		const first = event([{ text: 'one' }]).replaceAll('\n', '\r\n');
+		const second = event([{ text: 'two' }], { finishReason: 'STOP' }).replaceAll('\n', '\r\n');
+
+		for (const cut of [1, 2, 3]) {
+			const converter = new GeminiStreamConverter('m');
+			const raw = first + second;
+			const at = first.length - cut;
+			converter.push(raw.slice(0, at));
+			converter.push(raw.slice(at));
+			converter.flush();
+
+			expect(converter.text, `cut ${cut} before the end of the separator`).toBe('onetwo');
+			expect(converter.upstreamFinish).toBe('STOP');
+		}
+	});
+
+	it.each(['MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL', 'OTHER'])(
+		'reports finishReason %s as an error instead of a normal stop',
+		async (finishReason) => {
+			vi.mocked(Requests.record).mockClear();
+			const text = await GeminiStreamHandler.createStreamResponse(
+				body(event([], { finishReason })),
+				new GeminiStreamConverter('m'),
+				context(),
+				vi.fn()
+			).text();
+
+			expect(text).toContain(finishReason);
+			expect(text).toContain('"error"');
+			expect(text).not.toContain('[DONE]');
+			expect(Requests.record).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ source: 'error', stopReason: 'error' })
+			);
+
+			const drained = new GeminiStreamConverter('m');
+			expect(await GeminiStreamHandler.drain(body(event([], { finishReason })), drained, vi.fn())).toBe(false);
+			expect(drained.failure?.message).toContain(finishReason);
+		}
+	);
+
 	it('drains a buffered response into a chat.completion', async () => {
 		const converter = new GeminiStreamConverter('m');
 		const ok = await GeminiStreamHandler.drain(
@@ -165,7 +423,7 @@ describe('GeminiStreamHandler', () => {
 
 describe('openai-to-gemini', () => {
 	it('alternates roles, signs the first replayed functionCall, and names functionResponses after their call', () => {
-		const { contents, systemInstruction } = openAiMessagesToGemini([
+		const { contents, systemInstruction } = OpenAiToGemini.convertMessages([
 			{ role: 'system', content: 'Be brief.' },
 			{ role: 'user', content: 'Read two files' },
 			{
@@ -193,7 +451,7 @@ describe('openai-to-gemini', () => {
 	});
 
 	it('maps tools to parametersJsonSchema and the reasoning tier to thinkingLevel', () => {
-		const request = buildGeminiRequest(
+		const request = OpenAiToGemini.build(
 			{
 				model: 'ungate-gemini-4-carbon-high',
 				messages: [{ role: 'user', content: 'hi' }],
@@ -211,7 +469,7 @@ describe('openai-to-gemini', () => {
 			thinkingConfig: { includeThoughts: true, thinkingLevel: 'high' }
 		});
 		expect(
-			buildGeminiRequest({ model: 'x', messages: [] } as never, { reasoningBudget: null }).generationConfig.thinkingConfig
+			OpenAiToGemini.build({ model: 'x', messages: [] } as never, { reasoningBudget: null }).generationConfig.thinkingConfig
 				.thinkingLevel
 		).toBe('low');
 	});

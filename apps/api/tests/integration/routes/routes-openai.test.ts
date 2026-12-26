@@ -347,6 +347,29 @@ describe('routes-openai', () => {
 		await app.close();
 	});
 
+	it.each([
+		{ stopReason: 'aborted', status: 499, source: 'gemini' },
+		{ stopReason: 'error', status: 502, source: 'error' }
+	])('records a failed gemini request with stopReason $stopReason as source $source', async ({ stopReason, status, source }) => {
+		resolveForChatCompletionMock.mockReturnValueOnce({ id: 'g', provider: 'gemini', upstreamModel: 'gemini-4-carbon' });
+		geminiProxyMock.mockResolvedValueOnce({
+			response: new Response(JSON.stringify({ error: { message: 'failed', type: 'api_error' } }), { status }),
+			context: { startTime: Date.now(), model: 'g', source: 'gemini', telemetry: { stopReason } }
+		});
+
+		const app = await withPlugin(openaiPlugin, { apiKey: 'secret' });
+		const response = await app.inject({
+			method: 'POST',
+			url: '/v1/chat/completions',
+			headers: { 'x-api-key': 'secret' },
+			payload: { model: 'g', messages: [{ role: 'user', content: 'hi' }] }
+		});
+
+		expect(response.statusCode).toBe(status);
+		expect(requestsRecordMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ source, stopReason }));
+		await app.close();
+	});
+
 	it('routes to anthropic provider and maps successful response', async () => {
 		resolveForChatCompletionMock.mockReturnValueOnce(null);
 		proxyRequestMock.mockResolvedValueOnce({

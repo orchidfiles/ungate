@@ -7,6 +7,7 @@ import { config } from '../config';
 import { OAuthAccounts, type OAuthAccountRow } from '../database/oauth-accounts';
 import { RequestBuilder } from '../proxy/request-builder';
 
+import { ModelCooldowns } from './model-cooldowns';
 import { UpgradeDetector } from './upgrade-detector';
 import { UsageFetchError } from './usage-fetch-error';
 import { UsageParser, type UsageEndpointResult } from './usage-parsers';
@@ -125,6 +126,7 @@ export class UsageFetcher {
 	}
 
 	private static async fetchAccount(provider: SubscriptionProvider, accountId: string): Promise<void> {
+		const startedAt = Date.now();
 		const token = await this.token(provider, accountId);
 
 		if (!token) {
@@ -159,6 +161,10 @@ export class UsageFetcher {
 		}
 
 		AccountUsageStore.recordEndpoint(accountId, result);
+
+		for (const model of ModelCooldowns.liftAvailable(accountId, result.windows, startedAt)) {
+			logger.log(`[usage] ${provider} account ${accountId} cooldown of ${model} lifted (usage_available)`);
+		}
 
 		// The account changed while the request was in flight, e.g. it hit a limit: this usage may
 		// predate the new cooldown. The plan stays unsaved too, so the next fetch still sees an upgrade.

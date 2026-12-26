@@ -2,13 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { logger } from 'src/utils/logger';
 
-import { buildGeminiRequest, type GeminiGenerateRequest } from '../adapter/openai-to-gemini';
+import { OpenAiToGemini, type GeminiGenerateRequest } from '../adapter/openai-to-gemini';
 import { GeminiOAuthService } from '../auth/gemini/gemini-oauth-service';
 import { config } from '../config';
 import { Settings } from '../database/app-settings';
 import { GeminiStreamConverter, GeminiStreamHandler } from '../streaming/gemini-stream-handler';
 
 import { AccountFallback } from './account-fallback';
+import { GeminiThoughtSignatures } from './gemini-thought-signatures';
 import { SsePrecommitGate } from './sse-precommit-gate';
 import { UsageLimitClassifier } from './usage-limit-classifier';
 
@@ -37,7 +38,7 @@ export class GeminiClient {
 	static async proxy(body: OpenAIChatRequest, mapping: ModelMappingConfig, signal?: AbortSignal): Promise<GeminiProxyResult> {
 		const startTime = Date.now();
 		const model = body.model;
-		const request = buildGeminiRequest(body, {
+		const request = OpenAiToGemini.build(body, {
 			reasoningBudget: mapping.reasoningBudget,
 			extraInstruction: Settings.get().extraInstruction
 		});
@@ -51,6 +52,7 @@ export class GeminiClient {
 		try {
 			outcome = await AccountFallback.run<OAuthCredentials>({
 				provider: 'gemini',
+				model: mapping.upstreamModel,
 				getCredentials: async (localAccountId) => {
 					const creds = await GeminiOAuthService.getValidToken(localAccountId);
 					if (creds?.accessToken && !creds.accountId) missingProject = true;
@@ -65,7 +67,7 @@ export class GeminiClient {
 			if (signal?.aborted) {
 				logger.log('Gemini request aborted by client; fallback stopped');
 
-				return this.errorResult(model, startTime, 499, { message: 'Client closed request', type: 'client_closed_request' });
+				return this.abortedResult(model, startTime);
 			}
 			logger.error(`Gemini request failed: ${String(error)}`);
 
@@ -117,17 +119,44 @@ export class GeminiClient {
 			'gemini',
 			outcome.accountId,
 			outcome.credentials.credentialVersion,
-			outcome.response.headers
+			outcome.response.headers,
+			mapping.upstreamModel
 		);
-		const converter = new GeminiStreamConverter(model);
+		const { accountId } = outcome;
+		const converter = new GeminiStreamConverter(model, (call, signature) => {
+			GeminiThoughtSignatures.remember(accountId, mapping.upstreamModel, call, signature);
+		});
 
 		if (body.stream) {
 			const context: RequestContext = { ...this.context(model, startTime, 'gemini'), telemetryDeferred: true, telemetry };
 
-			return { response: GeminiStreamHandler.createStreamResponse(outcome.response, converter, context, onStreamError), context };
+			return {
+				response: GeminiStreamHandler.createStreamResponse(outcome.response, converter, context, onStreamError, signal),
+				context
+			};
 		}
 
-		const ok = await GeminiStreamHandler.drain(outcome.response, converter, onStreamError);
+		let ok: boolean;
+
+		try {
+			ok = await GeminiStreamHandler.drain(outcome.response, converter, onStreamError);
+		} catch (error) {
+			if (signal?.aborted) {
+				logger.log('Gemini request aborted by client while reading the response');
+
+				return this.abortedResult(model, startTime, telemetry);
+			}
+
+			logger.error(`Gemini response failed: ${String(error)}`);
+			const failed = this.errorResult(model, startTime, 502, {
+				message: `Gemini response failed: ${String(error)}`,
+				type: 'api_error'
+			});
+			failed.context.telemetry = { ...telemetry, ...converter.telemetry('failed') };
+
+			return failed;
+		}
+
 		const context = this.context(model, startTime, ok ? 'gemini' : 'error');
 		context.inputTokens = converter.usage?.promptTokens ?? 0;
 		context.outputTokens = converter.usage?.completionTokens ?? 0;
@@ -196,6 +225,8 @@ export class GeminiClient {
 		creds: OAuthCredentials,
 		signal?: AbortSignal
 	): Promise<Response> {
+		const contents = GeminiThoughtSignatures.restore(creds.localAccountId ?? '', upstreamModel, request.contents);
+
 		return fetch(`${config.gemini.codeAssistUrl}:streamGenerateContent?alt=sse`, {
 			signal,
 			method: 'POST',
@@ -211,7 +242,7 @@ export class GeminiClient {
 				userAgent: 'antigravity',
 				requestType: 'agent',
 				requestId: `agent-${userPromptId}`,
-				request: { ...request, sessionId: this.sessionId(request, userPromptId) }
+				request: { ...request, contents, sessionId: this.sessionId(request, userPromptId) }
 			})
 		});
 	}
@@ -264,6 +295,15 @@ export class GeminiClient {
 							: 'api_error';
 
 		return code ? { message, type, code } : { message, type };
+	}
+
+	/** A client abort is not an account failure, so the result keeps `gemini` as its source. */
+	private static abortedResult(model: string, startTime: number, telemetry: RequestTelemetry = {}): GeminiProxyResult {
+		const aborted = this.errorResult(model, startTime, 499, { message: 'Client closed request', type: 'client_closed_request' });
+		aborted.context.source = 'gemini';
+		aborted.context.telemetry = { ...telemetry, stopReason: 'aborted' };
+
+		return aborted;
 	}
 
 	private static errorResult(
