@@ -7,6 +7,8 @@ import { ToolArgumentCoercer } from '../tools/argument-coercer';
 
 import { AccountFallback } from './account-fallback';
 import { type AnthropicCaller, TRANSLATED_CALLER } from './anthropic-caller';
+import { ClaudeConnections } from './claude-connections';
+import { ClaudeRequestGzip } from './claude-request-gzip';
 import { RequestBuilder } from './request-builder';
 import { SsePrecommitGate } from './sse-precommit-gate';
 import { ToolMapper } from './tool-mapper';
@@ -61,6 +63,9 @@ interface NonStreamUsage {
 }
 
 class AnthropicClient {
+	private static readonly gzip = new ClaudeRequestGzip();
+	private static readonly connections = new ClaudeConnections();
+
 	/** Reads an upstream Anthropic error body once; keeps its message/type for downstream mapping. */
 	private static async readUpstreamError(response: Response): Promise<UpstreamErrorDetail> {
 		const text = await response.text().catch(() => '');
@@ -189,6 +194,20 @@ class AnthropicClient {
 		});
 	}
 
+	private static async post(
+		url: string,
+		payload: string,
+		requestHeaders: Record<string, string>,
+		headersTimeoutMs: number,
+		signal?: AbortSignal
+	): Promise<Response> {
+		return await this.gzip.send(payload, requestHeaders, (body, headers) =>
+			fetchWithHeadersTimeout(url, { method: 'POST', headers, body }, headersTimeoutMs, signal, (target, init) =>
+				this.connections.fetch(target, init)
+			)
+		);
+	}
+
 	/** One attempt pinned to `token`'s account, with the same-account 401 refresh retry. */
 	private static async sendPinned(
 		url: string,
@@ -198,12 +217,7 @@ class AnthropicClient {
 		headersTimeoutMs: number,
 		signal?: AbortSignal
 	): Promise<PinnedAttempt> {
-		const response = await fetchWithHeadersTimeout(
-			url,
-			{ method: 'POST', headers: headersFor(token.accessToken), body: payload },
-			headersTimeoutMs,
-			signal
-		);
+		const response = await this.post(url, payload, headersFor(token.accessToken), headersTimeoutMs, signal);
 
 		const attempt: PinnedAttempt = { response, credentials: token };
 
@@ -224,12 +238,7 @@ class AnthropicClient {
 		}
 
 		attempt.credentials = refreshed;
-		attempt.response = await fetchWithHeadersTimeout(
-			url,
-			{ method: 'POST', headers: headersFor(refreshed.accessToken), body: payload },
-			headersTimeoutMs,
-			signal
-		);
+		attempt.response = await this.post(url, payload, headersFor(refreshed.accessToken), headersTimeoutMs, signal);
 		logger.log(`Retry after refresh: ${attempt.response.status}`);
 
 		return attempt;
