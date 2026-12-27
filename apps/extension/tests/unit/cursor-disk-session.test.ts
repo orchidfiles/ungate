@@ -170,7 +170,7 @@ describe('CursorDiskSession', () => {
 		finish[0](null);
 		await stale;
 		const joined = session.refresh();
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		await new Promise((resolve) => setImmediate(resolve));
 		expect(decryptToken).toHaveBeenCalledTimes(2);
 
 		finish[1](token);

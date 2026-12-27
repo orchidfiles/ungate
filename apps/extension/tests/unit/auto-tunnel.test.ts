@@ -40,7 +40,7 @@ import type { RuntimeState } from '@ungate/shared/frontend';
 function createAutoTunnel() {
 	const deps = {
 		startTunnel: vi.fn(),
-		ensureKeyEnabled: vi.fn(() => Promise.resolve()),
+		enableKeyIfAutoFixOn: vi.fn(() => Promise.resolve()),
 		onStateChange: vi.fn(),
 		log: vi.fn()
 	};
@@ -184,7 +184,7 @@ describe('AutoTunnel with a flagged tunnel hostname', () => {
 
 		expect(mocks.clipboardWriteMock).not.toHaveBeenCalled();
 		expect(mocks.showInfoMock).not.toHaveBeenCalled();
-		expect(deps.ensureKeyEnabled).not.toHaveBeenCalled();
+		expect(deps.enableKeyIfAutoFixOn).not.toHaveBeenCalled();
 		expect(deps.startTunnel).not.toHaveBeenCalled();
 		expect(JSON.stringify(deps.log.mock.calls)).not.toContain('idiot');
 		expect(mocks.state?.autoTunnel.lastAppliedUrl).toBeNull();
@@ -267,13 +267,41 @@ describe('AutoTunnel.onTunnelUrl', () => {
 
 		expect(mocks.clipboardWriteMock).toHaveBeenCalledTimes(1);
 		expect(mocks.clipboardWriteMock).toHaveBeenCalledWith('https://a.trycloudflare.com/v1');
-		expect(deps.ensureKeyEnabled).toHaveBeenCalledTimes(1);
+		expect(deps.enableKeyIfAutoFixOn).toHaveBeenCalledTimes(1);
 		expect(mocks.showInfoMock).toHaveBeenCalledTimes(1);
 		expect(mocks.state?.autoTunnel.lastAppliedUrl).toBe('https://a.trycloudflare.com');
 
 		await autoTunnel.onTunnelUrl('https://b.trycloudflare.com');
 
 		expect(mocks.showInfoMock).toHaveBeenCalledTimes(2);
+	});
+
+	it('asks to turn the key on when key auto-fix is off', async () => {
+		const { autoTunnel } = createAutoTunnel();
+		mocks.state!.keyFix.enabled = false;
+		await enable(autoTunnel);
+
+		await autoTunnel.onTunnelUrl('https://a.trycloudflare.com');
+
+		expect(mocks.showInfoMock).toHaveBeenCalledExactlyOnceWith(
+			expect.stringContaining('Make sure OpenAI API Key is turned on there.'),
+			'Open Cursor Settings',
+			'Copy again'
+		);
+	});
+
+	it('does not ask to turn the key on when key auto-fix is on', async () => {
+		const { autoTunnel } = createAutoTunnel();
+		mocks.state!.keyFix.enabled = true;
+		await enable(autoTunnel);
+
+		await autoTunnel.onTunnelUrl('https://a.trycloudflare.com');
+
+		expect(mocks.showInfoMock).toHaveBeenCalledExactlyOnceWith(
+			expect.not.stringContaining('Make sure OpenAI API Key'),
+			'Open Cursor Settings',
+			'Copy again'
+		);
 	});
 
 	it('skips a URL another window already announced', async () => {

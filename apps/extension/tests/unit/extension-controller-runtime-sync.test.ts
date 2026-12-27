@@ -4,6 +4,7 @@ import { DEFAULT_KEY_FIX_ENABLED, type RuntimeCommand, type RuntimeState, type T
 
 import { TestHelper } from './helpers/test-helper';
 
+import type { AutoTunnel } from 'src/auto-tunnel';
 import type { ExtensionController as ExtensionControllerType } from 'src/extension-controller';
 
 interface MockApiServer {
@@ -36,6 +37,7 @@ interface MockDashboard {
 }
 
 interface ExtensionControllerInternals {
+	autoTunnel: AutoTunnel;
 	currentPort: number | null;
 	bootstrapRuntime(): Promise<void>;
 	syncFromRuntimeState(): Promise<void>;
@@ -84,10 +86,15 @@ const apiServerRestartMock = vi.fn().mockResolvedValue(undefined);
 const apiServerGetPortMock = vi.fn().mockReturnValue(null);
 const apiServerIsStartupInProgressMock = vi.fn().mockReturnValue(false);
 const apiServerSyncLeaderHealthMonitorMock = vi.fn();
+const enableKeyIfAutoFixOnMock = vi.fn<() => Promise<void>>(() => Promise.resolve());
 
 vi.mock('vscode', () => {
 	return {
+		env: {
+			clipboard: { writeText: vi.fn(() => Promise.resolve()) }
+		},
 		window: {
+			showInformationMessage: vi.fn(() => Promise.resolve(undefined)),
 			createOutputChannel: createOutputChannelMock,
 			createStatusBarItem: createStatusBarItemMock,
 			registerWebviewViewProvider: vi.fn(() => ({ dispose: vi.fn() }))
@@ -171,6 +178,10 @@ vi.mock('src/dashboard', () => {
 vi.mock('src/openai-key-fix', () => {
 	return {
 		OpenAiKeyFix: class {
+			enableKeyIfAutoFixOn(): Promise<void> {
+				return enableKeyIfAutoFixOnMock();
+			}
+
 			activate(): Promise<void> {
 				return Promise.resolve();
 			}
@@ -375,6 +386,7 @@ describe('ExtensionController', () => {
 		apiServerIsStartupInProgressMock.mockClear();
 		apiServerIsStartupInProgressMock.mockReturnValue(false);
 		apiServerSyncLeaderHealthMonitorMock.mockClear();
+		enableKeyIfAutoFixOnMock.mockClear();
 		apiServerGetPortMock.mockReturnValue(null);
 		apiServerStartMock.mockImplementation(() => {
 			apiServerIsStartupInProgressMock.mockReturnValue(true);
@@ -663,6 +675,35 @@ describe('ExtensionController', () => {
 		});
 	});
 
+	it('routes a new auto tunnel URL to the key fix', async () => {
+		const { controller } = createController('window-a');
+		const runtimeState = createRuntimeState(['window-a'], null);
+		runtimeReadMock.mockReturnValue(runtimeState);
+		runtimeGetLiveClientIdsMock.mockReturnValue(['window-a']);
+		runtimeTouchClientMock.mockResolvedValue(runtimeState);
+		runtimeGetLeaderWindowIdMock.mockReturnValue('window-a');
+
+		Object.assign(controller as object, {
+			startHeartbeat: vi.fn(),
+			startRuntimeSync: vi.fn()
+		});
+
+		controller.activate();
+
+		await vi.waitFor(() => {
+			expect(apiServerStartMock).toHaveBeenCalledTimes(1);
+		});
+
+		const { autoTunnel } = getInternals(controller);
+		await autoTunnel.setEnabledByUser(true);
+
+		expect(enableKeyIfAutoFixOnMock).not.toHaveBeenCalled();
+
+		await autoTunnel.onTunnelUrl('https://a.trycloudflare.com');
+
+		expect(enableKeyIfAutoFixOnMock).toHaveBeenCalledTimes(1);
+	});
+
 	it('does not stop api when current window is not leader', () => {
 		const { controller, apiServer, tunnelManager } = createController('window-b');
 		const runtimeState = createRuntimeState(['window-a', 'window-b'], null);
@@ -806,6 +847,25 @@ describe('ExtensionController', () => {
 
 		expect(keyFix.applySharedState).toHaveBeenCalledWith(!DEFAULT_KEY_FIX_ENABLED);
 		expect(dashboard.sendKeyFixState).toHaveBeenCalledWith(!DEFAULT_KEY_FIX_ENABLED);
+	});
+
+	it.each([
+		{ enabled: true, tip: '$(check) Key auto-fix: on' },
+		{ enabled: false, tip: '$(circle-slash) Key auto-fix: off' }
+	])('labels the key-fix toggle in the status bar tooltip (enabled=$enabled)', async ({ enabled, tip }) => {
+		const { controller, statusBar } = createController('window-a');
+		const runtimeState = createRuntimeState(['window-a'], null);
+		runtimeState.keyFix.enabled = enabled;
+		runtimeReadMock.mockReturnValue(runtimeState);
+		runtimeGetLiveClientIdsMock.mockReturnValue(['window-a']);
+		runtimeGetLeaderWindowIdMock.mockReturnValue('window-a');
+
+		await getInternals(controller).syncFromRuntimeState();
+
+		const tooltip = (statusBar.tooltip as unknown as { value: string }).value;
+
+		expect(tooltip).toContain(tip);
+		expect(tooltip).not.toContain('OpenAI API Key:');
 	});
 
 	it('keeps the known local port when runtime state regresses to null', async () => {

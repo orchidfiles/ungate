@@ -86,7 +86,7 @@ ESLint and Prettier configs live in `packages/dev-kit`. The pre-commit hook runs
 
 1. Fork and create a branch off `main`: `git checkout -b feat/<short-name>` or `fix/<short-name>`.
 2. Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages. PRs are squash-merged.
-3. Husky's pre-commit hook runs `pnpm lint:fix` and `pnpm test` automatically. CI runs lint, the type checks, the tests and the VSIX packaging on every push and pull request.
+3. Husky's pre-commit hook runs `pnpm lint:fix` and `pnpm test` automatically. CI runs lint, the type checks, the tests and the VSIX packaging on every push and pull request. On a pull request from a fork the run may wait for a maintainer's approval; until then the pull request shows no check results.
 4. File an issue before opening a *feature* PR so we can agree on scope. Bugfixes and docs PRs can go straight to a PR. Ungate is small on purpose.
 5. PR description should cover:
    - **What** changes.

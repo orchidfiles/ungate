@@ -73,6 +73,7 @@ function readToolCalls(output: string): StreamToolCallChunk[] {
 
 describe('streaming-openai-stream-handler', () => {
 	afterEach(() => {
+		vi.useRealTimers();
 		recordMock.mockReset();
 	});
 
@@ -487,6 +488,7 @@ describe('streaming-openai-stream-handler', () => {
 	});
 
 	it('emits keepalive chunks while the upstream is silent, then finishes normally', async () => {
+		vi.useFakeTimers();
 		const encoder = new TextEncoder();
 		const event = (value: unknown) => encoder.encode(`data: ${JSON.stringify(value)}\n`);
 		const response = new Response(
@@ -513,10 +515,12 @@ describe('streaming-openai-stream-handler', () => {
 			{ keepaliveIntervalMs: 20 }
 		);
 
-		const output = await readStream(stream);
+		const outputPromise = readStream(stream);
+		await vi.advanceTimersByTimeAsync(120);
+		const output = await outputPromise;
 		const keepalives = output.split('\n').filter((line) => line.includes('"delta":{"content":""}'));
 
-		expect(keepalives.length).toBeGreaterThanOrEqual(2);
+		expect(keepalives).toHaveLength(5);
 		expect(output.indexOf('"role":"assistant"')).toBeLessThan(output.indexOf('"delta":{"content":""}'));
 		expect(output).toContain('"content":"done"');
 		expect(output).toContain('"finish_reason":"stop"');
@@ -525,6 +529,7 @@ describe('streaming-openai-stream-handler', () => {
 	});
 
 	it('keeps the stream alive while tool arguments are buffered and still emits them intact', async () => {
+		vi.useFakeTimers();
 		const encoder = new TextEncoder();
 		const event = (value: unknown) => encoder.encode(`data: ${JSON.stringify(value)}\n`);
 		const response = new Response(
@@ -561,7 +566,9 @@ describe('streaming-openai-stream-handler', () => {
 			{ keepaliveIntervalMs: 20 }
 		);
 
-		const output = await readStream(stream);
+		const outputPromise = readStream(stream);
+		await vi.advanceTimersByTimeAsync(120);
+		const output = await outputPromise;
 		const headerAt = output.indexOf('"id":"tu_slow"');
 		const keepaliveAt = output.indexOf('"delta":{"content":""}');
 		const argsAt = output.indexOf('\\"contents\\":\\"x\\"');
@@ -598,6 +605,7 @@ describe('streaming-openai-stream-handler', () => {
 	});
 
 	it('stops keepalives once the client cancels', async () => {
+		vi.useFakeTimers();
 		const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 		const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
 		const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
@@ -622,6 +630,8 @@ describe('streaming-openai-stream-handler', () => {
 		const decoder = new TextDecoder();
 		let out = '';
 
+		await vi.advanceTimersByTimeAsync(10);
+
 		while (!out.includes('"delta":{"content":""}')) {
 			const { done, value } = await reader.read();
 			if (done) {
@@ -632,7 +642,7 @@ describe('streaming-openai-stream-handler', () => {
 		}
 
 		await reader.cancel('client abort');
-		await new Promise((resolve) => setTimeout(resolve, 50));
+		await vi.advanceTimersByTimeAsync(50);
 
 		const intervalCount = setIntervalSpy.mock.calls.length;
 		const keepaliveTimer = setIntervalSpy.mock.results[0]?.value;
@@ -649,6 +659,7 @@ describe('streaming-openai-stream-handler', () => {
 	});
 
 	it('aborts a silent upstream after the idle timeout and ends the stream as incomplete', async () => {
+		vi.useFakeTimers();
 		const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 		const encoder = new TextEncoder();
 		let upstreamCancelReason: unknown = null;
@@ -673,7 +684,6 @@ describe('streaming-openai-stream-handler', () => {
 			})
 		);
 
-		const started = Date.now();
 		const { stream } = OpenAIStreamHandler.createStreamResponse(
 			response,
 			'st_idle',
@@ -682,12 +692,15 @@ describe('streaming-openai-stream-handler', () => {
 			{ keepaliveIntervalMs: 10, upstreamIdleTimeoutMs: 60 }
 		);
 
-		const output = await readStream(stream);
-		const elapsed = Date.now() - started;
+		const outputPromise = readStream(stream);
+		await vi.advanceTimersByTimeAsync(59);
+		const cancelReasonBeforeTimeout = upstreamCancelReason;
+		await vi.advanceTimersByTimeAsync(1);
+		const output = await outputPromise;
 		const errors = errorSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
 		errorSpy.mockRestore();
 
-		expect(elapsed).toBeLessThan(2000);
+		expect(cancelReasonBeforeTimeout).toBeNull();
 		expect(String(upstreamCancelReason)).toContain('upstream idle');
 		expect(errors).toContain('Aborting upstream stream id=st_idle');
 		expect(output).toContain('"name":"Shell"');
@@ -698,6 +711,7 @@ describe('streaming-openai-stream-handler', () => {
 	});
 
 	it('never cuts off a long stream while the upstream keeps sending pings', async () => {
+		vi.useFakeTimers();
 		const encoder = new TextEncoder();
 		const event = (value: unknown) => encoder.encode(`data: ${JSON.stringify(value)}\n`);
 		let upstreamCancelled = false;
@@ -729,7 +743,6 @@ describe('streaming-openai-stream-handler', () => {
 			})
 		);
 
-		const started = Date.now();
 		const { stream } = OpenAIStreamHandler.createStreamResponse(
 			response,
 			'st_long_alive',
@@ -738,10 +751,10 @@ describe('streaming-openai-stream-handler', () => {
 			{ keepaliveIntervalMs: 10, upstreamIdleTimeoutMs: 50 }
 		);
 
-		const output = await readStream(stream);
-		const elapsed = Date.now() - started;
+		const outputPromise = readStream(stream);
+		await vi.advanceTimersByTimeAsync(500);
+		const output = await outputPromise;
 
-		expect(elapsed).toBeGreaterThanOrEqual(450);
 		expect(upstreamCancelled).toBe(false);
 		expect(output).not.toContain('"content":"still working"');
 		expect(output).toContain('"content":"finished"');
@@ -750,6 +763,7 @@ describe('streaming-openai-stream-handler', () => {
 	});
 
 	it('does not abort a slow upstream that is still sending events', async () => {
+		vi.useFakeTimers();
 		const encoder = new TextEncoder();
 		const event = (value: unknown) => encoder.encode(`data: ${JSON.stringify(value)}\n`);
 		const response = new Response(
@@ -780,7 +794,9 @@ describe('streaming-openai-stream-handler', () => {
 			{ keepaliveIntervalMs: 10, upstreamIdleTimeoutMs: 80 }
 		);
 
-		const output = await readStream(stream);
+		const outputPromise = readStream(stream);
+		await vi.advanceTimersByTimeAsync(180);
+		const output = await outputPromise;
 
 		expect(output).toContain('"content":"slow but alive"');
 		expect(output).toContain('"finish_reason":"stop"');

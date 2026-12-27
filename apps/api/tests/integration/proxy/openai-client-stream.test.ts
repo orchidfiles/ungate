@@ -274,12 +274,13 @@ describe('OpenAiClient streamed responses', () => {
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
 		const previousInterval = OpenAiClient.keepaliveIntervalMs;
 		OpenAiClient.keepaliveIntervalMs = 20;
+		vi.useFakeTimers();
 
 		try {
 			const result = await OpenAiClient.proxy({ model: 'gpt-test', messages: [], stream: true });
 			const outputPromise = result.response.text();
 
-			await new Promise((resolve) => setTimeout(resolve, 70));
+			await vi.advanceTimersByTimeAsync(70);
 			for (const event of [
 				{
 					type: 'response.output_item.done',
@@ -294,11 +295,12 @@ describe('OpenAiClient streamed responses', () => {
 
 			const output = await outputPromise;
 			const keepalives = output.split('\n').filter((line) => line.includes('"content":""'));
-			expect(keepalives.length).toBeGreaterThanOrEqual(1);
+			expect(keepalives).toHaveLength(3);
 			expect(output.match(/"role":"assistant"/g)).toHaveLength(1);
 			expect(output).toContain('slow.txt');
 			expect(output).toContain('"finish_reason":"tool_calls"');
 		} finally {
+			vi.useRealTimers();
 			OpenAiClient.keepaliveIntervalMs = previousInterval;
 		}
 	});
@@ -505,7 +507,7 @@ describe('OpenAiClient streamed responses', () => {
 
 		try {
 			await cancellationStarted;
-			const output = await Promise.race([text, new Promise<null>((resolve) => setTimeout(() => resolve(null), 250))]);
+			const output = await Promise.race([text, new Promise<null>((resolve) => setImmediate(() => resolve(null)))]);
 			expect(output).not.toBeNull();
 			expect(output).toContain('data: [DONE]');
 		} finally {

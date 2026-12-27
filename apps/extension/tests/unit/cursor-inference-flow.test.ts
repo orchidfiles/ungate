@@ -106,9 +106,12 @@ beforeEach(async () => {
 	server.on('session', (session) => sessions.push(session));
 	server.on('stream', accept);
 	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+	// Retry delays run on the fake clock, which every poll of vi.waitFor advances; the sockets stay real.
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
 });
 
 afterEach(async () => {
+	vi.useRealTimers();
 	for (const session of sessions) session.destroy();
 	await new Promise((resolve) => server.close(resolve));
 });

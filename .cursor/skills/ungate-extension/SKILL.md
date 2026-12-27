@@ -15,6 +15,7 @@ Minimum Cursor is 3.7: VS Code Extension API 1.105.1, extension host on Node 22.
 
 - Writing to Cursor's `state.vscdb` has no effect: Cursor does not re-read it. The key fix uses the `aiSettings.usingOpenAIKey.toggle` command instead.
 - No command lets an extension set the OpenAI Base URL or the API key. Auto tunnel copies the URL and the user pastes it.
+- Background code may turn Cursor's OpenAI API Key switch on only while the key auto-fix toggle is on. Auto tunnel has its own toggle and must not bypass it; with auto-fix off it only reminds the user to check the switch.
 
 ## Cursor session on Linux
 

@@ -17,7 +17,7 @@ const config = {
 export interface AutoTunnelDeps {
 	/** Starts the tunnel without waiting; failures surface through the tunnel state. */
 	startTunnel(port: number): void;
-	ensureKeyEnabled(): Promise<void>;
+	enableKeyIfAutoFixOn(): Promise<void>;
 	onStateChange(enabled: boolean): void;
 	log(message: string): void;
 }
@@ -133,14 +133,16 @@ export class AutoTunnel {
 	private async announce(apiUrl: string): Promise<void> {
 		this.deps.log(`${config.logPrefix} new tunnel URL ${apiUrl}`);
 		await vscode.env.clipboard.writeText(apiUrl);
-		await this.deps.ensureKeyEnabled();
+		await this.deps.enableKeyIfAutoFixOn();
+
+		let message = `Ungate tunnel URL changed. ${apiUrl} is copied: paste it into Cursor Settings → Models → OpenAI Base URL (and the API key from Ungate's Server Configuration, if you set one).`;
+
+		if (!RuntimeStateStore.read().keyFix.enabled) {
+			message += ' Make sure OpenAI API Key is turned on there.';
+		}
 
 		void vscode.window
-			.showInformationMessage(
-				`Ungate tunnel URL changed. ${apiUrl} is copied: paste it into Cursor Settings → Models → OpenAI Base URL (and the API key from Ungate's Server Configuration, if you set one).`,
-				config.actions.openSettings,
-				config.actions.copyAgain
-			)
+			.showInformationMessage(message, config.actions.openSettings, config.actions.copyAgain)
 			.then(async (choice) => {
 				if (choice === config.actions.openSettings) {
 					await vscode.commands.executeCommand(config.openSettingsCommand, config.settingsTab);

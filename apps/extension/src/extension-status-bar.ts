@@ -38,10 +38,10 @@ export class ExtensionStatusBar {
 
 	public static formatKeyFixTip(keyFixEnabled: boolean): string {
 		if (keyFixEnabled) {
-			return '$(check) OpenAI API Key: on';
+			return '$(check) Key auto-fix: on';
 		}
 
-		return '$(circle-slash) OpenAI API Key: off';
+		return '$(circle-slash) Key auto-fix: off';
 	}
 
 	public static formatAutoTunnelTip(autoTunnelEnabled: boolean): string {

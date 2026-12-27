@@ -108,6 +108,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.useRealTimers();
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });
@@ -265,7 +266,14 @@ describe('Claude SSE pre-commit gate', () => {
 			{ hang: true }
 		);
 
-		const inspected = await SsePrecommitGate.inspect('claude', slow.response, { maxMs: 30 });
+		vi.useFakeTimers();
+		const inspecting = SsePrecommitGate.inspect('claude', slow.response, { maxMs: 30 });
+		const committed = vi.fn();
+		void inspecting.then(committed);
+		await vi.advanceTimersByTimeAsync(29);
+		expect(committed).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		const inspected = await inspecting;
 
 		expect(inspected.limit).toBeUndefined();
 		const reader = inspected.response.body!.getReader();
@@ -301,7 +309,7 @@ describe('Claude SSE pre-commit gate', () => {
 		);
 		const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
 			expect(init?.signal).toBe(controller.signal);
-			setTimeout(() => controller.abort(new Error('client gone')), 5);
+			setImmediate(() => controller.abort(new Error('client gone')));
 
 			return Promise.resolve(hanging.response);
 		});
