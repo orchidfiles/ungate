@@ -11,6 +11,7 @@ Fastify v5, spawned by the extension as a child Node.js process. Bundled with `t
 
 - The extension finds the port by matching `localhost:(\d+)` in stdout. Keep the `[ungate] listening on localhost:<port>` line in `src/server.ts`, and keep it outside quiet mode.
 - Admin routes (`/auth/*`, `/analytics*`, `/settings*`, `/clients*`) must stay unreachable through the tunnel. Register new ones inside the `LocalRequestGuard` scope in `src/routes/api-routes.ts`. The guard also rejects any `Origin` other than `vscode-webview://`, so websites open in the user's browser cannot call them.
+- `fetch` decodes a compressed upstream body but keeps its headers. Never forward the upstream `content-encoding` or `content-length`: the compressed length truncates the decoded body. Copy headers with `CompletionStreamingGateway.copyUpstreamHeaders`.
 
 ## Tests
 
@@ -69,6 +70,7 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 ## Claude
 
 - **Request fingerprint.** Anthropic OAuth requires requests that look like Claude Code: `?beta=true`, the `claude-cli/<version> (external, claude-vscode)` User-Agent, `x-stainless-*` headers and the `anthropic-beta` list. The captured packet is in `src/proxy/claude-code-packet.ts`, headers are built in `RequestBuilder.getClaudeOAuthHeaders()`.
+- **Claude Code as the client.** On `/v1/messages` and `/v1/messages/count_tokens`, `AnthropicCallerDetector` recognises the real CLI by its `claude-cli/` User-Agent. Its body goes upstream unchanged, so the tool mapping, system prompt and argument rules below do not apply, and its tools may have no `description` or `input_schema` (server tools such as `web_search_20250305`). Only the headers matched by `FORWARDED` in `src/proxy/anthropic-caller.ts` are sent, with the account's token and the OAuth beta added; the client key must never go upstream. `count_tokens` leaves no `requests` row.
 - **Login.** The user pastes `CODE#STATE` by hand: Anthropic does not accept a localhost `redirect_uri` for claude.ai OAuth.
 - **Tool names.** Anthropic validates tool names server-side for OAuth. `src/proxy/tool-mapper.ts` maps Cursor names to Claude Code names, and responses are mapped back. A tool missing from both lists there is dropped and logged as `Dropped tools`, so a new Cursor tool has to be added.
 - **System prompt.** Keep it to the identity line and leave tool shape to `input_schema`. Claude Code's own tool descriptions conflict with Cursor's schemas and cause `invalid arguments` on large plans. Do not send empty text blocks: the API rejects them.

@@ -108,7 +108,7 @@ describe('routes-anthropic', () => {
 		});
 
 		expect(response.statusCode).toBe(529);
-		expect(response.json().error.message).toBe('busy');
+		expect(response.json()).toMatchObject({ error: { message: 'busy' } });
 		expect(proxyRequestMock.mock.calls[0][2]).toEqual({ kind: 'translated' });
 		expect(record.mock.calls[0][0]).toMatchObject({ source: 'error', stream: false, stopReason: 'error', error: 'busy' });
 		await app.close();
@@ -152,18 +152,21 @@ describe('routes-anthropic', () => {
 		await app.close();
 	});
 
-	it('returns 400 on thrown error', async () => {
+	it.each(['/v1/messages', '/v1/messages/count_tokens'])('%s returns 400 on thrown error', async (url) => {
 		proxyRequestMock.mockRejectedValueOnce(new Error('upstream boom'));
 		const app = await withPlugin(anthropicPlugin, { apiKey: 'secret' });
 		const response = await app.inject({
 			method: 'POST',
-			url: '/v1/messages',
+			url,
 			headers: { authorization: 'Bearer secret' },
 			payload: { model: 'm', max_tokens: 10, messages: [] }
 		});
 
 		expect(response.statusCode).toBe(400);
-		expect(response.json().error.message).toContain('upstream boom');
+		expect(response.json()).toEqual({
+			type: 'error',
+			error: { type: 'invalid_request_error', message: 'Error: upstream boom' }
+		});
 		await app.close();
 	});
 });

@@ -153,7 +153,7 @@ class AnthropicClient {
 		const toolSchemas =
 			preparedBody.tools?.map((tool: Tool) => ({
 				name: tool.name,
-				description: tool.description.substring(0, 200),
+				description: tool.description?.substring(0, 200),
 				input_schema: tool.input_schema
 			})) ?? [];
 

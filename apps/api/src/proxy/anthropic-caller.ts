@@ -30,19 +30,34 @@ const CLAUDE_CODE_USER_AGENT = /^claude-cli\/\d/;
  */
 const FORWARDED = /^(anthropic-|x-stainless-|x-claude-code-|x-app$|user-agent$)/;
 
-function headerValue(value: string | string[] | undefined): string | undefined {
-	return Array.isArray(value) ? value.join(', ') : value;
-}
+export class AnthropicCallerDetector {
+	static detect(headers: IncomingHttpHeaders): AnthropicCaller {
+		if (!CLAUDE_CODE_USER_AGENT.test(headers['user-agent'] ?? '')) {
+			return TRANSLATED_CALLER;
+		}
 
-export function anthropicCaller(headers: IncomingHttpHeaders): AnthropicCaller {
-	const userAgent = headerValue(headers['user-agent']) ?? '';
-	if (!CLAUDE_CODE_USER_AGENT.test(userAgent)) return TRANSLATED_CALLER;
+		const forwarded = this.forwardedHeaders(headers);
+		const caller: AnthropicCaller = {
+			kind: 'claude-code',
+			headers: forwarded,
+			sessionId: forwarded['x-claude-code-session-id'] ?? null
+		};
 
-	const forwarded: Record<string, string> = {};
-	for (const [name, value] of Object.entries(headers)) {
-		const text = headerValue(value);
-		if (text !== undefined && FORWARDED.test(name.toLowerCase())) forwarded[name.toLowerCase()] = text;
+		return caller;
 	}
 
-	return { kind: 'claude-code', headers: forwarded, sessionId: forwarded['x-claude-code-session-id'] ?? null };
+	/** Node lowercases incoming header names. */
+	private static forwardedHeaders(headers: IncomingHttpHeaders): Record<string, string> {
+		const forwarded: Record<string, string> = {};
+
+		for (const [name, value] of Object.entries(headers)) {
+			if (value === undefined || !FORWARDED.test(name)) {
+				continue;
+			}
+
+			forwarded[name] = [value].flat().join(', ');
+		}
+
+		return forwarded;
+	}
 }
