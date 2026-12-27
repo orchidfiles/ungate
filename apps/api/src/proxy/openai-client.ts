@@ -3,11 +3,12 @@ import { logger } from 'src/utils/logger';
 import { OpenAIOAuthService } from '../auth/openai/openai-oauth-service';
 import { config } from '../config';
 import { Settings } from '../database/app-settings';
-import { Requests } from '../database/requests';
+import { CompletionRequestTelemetry } from '../metrics/completion-request-telemetry';
 import { DEFAULT_STREAM_TIMING } from '../streaming/openai-stream-handler';
 import { SseKeepalive } from '../streaming/sse-keepalive';
 
 import { AccountFallback } from './account-fallback';
+import { EncryptedReasoning } from './encrypted-reasoning';
 import { ResponsesBodyBuilder } from './responses-input-normalizer/build-body';
 import { ResponsesModelResolver } from './responses-input-normalizer/resolve-model';
 import {
@@ -21,6 +22,7 @@ import { SsePrecommitGate } from './sse-precommit-gate';
 import { UsageLimitClassifier } from './usage-limit-classifier';
 
 import type { OAuthCredentials } from '../auth/base-provider';
+import type { CodexStreamSummary } from '../streaming/responses-sse-tap';
 import type { OpenAIChatRequest } from '../types/openai';
 import type { RequestContext } from '../types/proxy';
 import type { RequestTelemetry } from '@ungate/shared';
@@ -165,7 +167,7 @@ export class OpenAiClient {
 
 					return creds;
 				},
-				send: (creds) => this.sendPinned(requestBody, creds, callerHeaders, signal),
+				send: (creds) => this.sendRecoverable(requestBody, creds, callerHeaders, signal),
 				// Codex always streams SSE: explicit early usage-limit events rotate before commit.
 				inspect: SsePrecommitGate.inspector('openai', { signal }),
 				signal
@@ -248,6 +250,32 @@ export class OpenAiClient {
 
 	private static answered(result: ProxyOpenAiResult): PoolOutcome {
 		return { kind: 'answered', result };
+	}
+
+	/** A pinned attempt, repeated once without encrypted reasoning when ChatGPT cannot verify it. */
+	private static async sendRecoverable(
+		requestBody: string,
+		creds: OAuthCredentials,
+		callerHeaders: Record<string, string>,
+		signal?: AbortSignal
+	): Promise<PinnedAttempt> {
+		const attempt = await this.sendPinned(requestBody, creds, callerHeaders, signal);
+		const rejected = await EncryptedReasoning.isRejected(attempt.response);
+
+		if (!rejected) {
+			return attempt;
+		}
+
+		const strippedBody = EncryptedReasoning.strip(requestBody);
+
+		if (!strippedBody) {
+			return attempt;
+		}
+
+		await attempt.response.body?.cancel().catch(() => undefined);
+		logger.log('ChatGPT Codex could not verify encrypted reasoning: retrying without it');
+
+		return this.sendPinned(strippedBody, attempt.credentials, callerHeaders, signal);
 	}
 
 	/** One Codex attempt pinned to `creds`' account, with one same-account refresh retry on 401. */
@@ -571,30 +599,15 @@ export class OpenAiClient {
 		}
 
 		telemetry.recorded = true;
-		const { state, context } = telemetry;
-		let source = context.source;
-		let override: 'failed' | 'aborted' | undefined;
+		const summary: CodexStreamSummary = { state: telemetry.state, outcome: 'completed', error: error ?? null };
 
-		// A client cancel is not an account failure, so the row keeps the provider as its source.
 		if (aborted) {
-			override = 'aborted';
+			summary.outcome = 'aborted';
 		} else if (error) {
-			source = 'error';
-			override = 'failed';
+			summary.outcome = 'failed';
 		}
 
-		Requests.record({
-			...context.telemetry,
-			...StreamDiagnostics.telemetry(state, override),
-			model: context.model,
-			source,
-			inputTokens: state.usage?.prompt_tokens ?? 0,
-			outputTokens: state.usage?.completion_tokens ?? 0,
-			stream: true,
-			latencyMs: Date.now() - context.startTime,
-			firstTokenMs: state.firstTokenAt ? state.firstTokenAt - context.startTime : null,
-			error: error?.slice(0, 500) ?? null
-		});
+		CompletionRequestTelemetry.recordCodexStream(telemetry.context, summary);
 	}
 
 	/**

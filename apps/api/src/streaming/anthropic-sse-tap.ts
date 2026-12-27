@@ -2,7 +2,7 @@ import { logger } from 'src/utils/logger';
 
 import { RequestHeuristics } from '../metrics/request-heuristics';
 
-import { tapSse, type SseTapEnd, type SseTapReader } from './sse-tap';
+import { SseTap, type SseTapEnd, type SseTapHooks, type SseTapReader } from './sse-tap';
 
 import type { AnthropicStreamEvent } from '../types/anthropic-stream';
 import type { StopReason } from '@ungate/shared';
@@ -22,13 +22,9 @@ export interface AnthropicStreamSummary {
 	error: string | null;
 }
 
-export interface AnthropicSseTapHooks {
-	/** Aborted when the client disconnects; tells a cancel from an upstream failure. */
-	signal?: AbortSignal;
+export interface AnthropicSseTapHooks extends SseTapHooks<AnthropicStreamSummary> {
 	/** Upstream `error` event after HTTP 200 (post-commit, never retried); called at most once. */
 	onError?: (error: Record<string, unknown> | undefined) => void;
-	/** Called exactly once, when the stream completes, fails or the client cancels. */
-	onEnd: (summary: AnthropicStreamSummary) => void;
 }
 
 const MAX_SSE_LINE_LENGTH = 256 * 1024;
@@ -59,7 +55,7 @@ export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 	constructor(private readonly hooks: AnthropicSseTapHooks) {}
 
 	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-		return tapSse(body, this, this.hooks.onEnd, this.hooks.signal);
+		return new SseTap(this, this.hooks).observe(body);
 	}
 
 	read(text: string): void {

@@ -77,7 +77,7 @@ const plugin: FastifyPluginCallback = (app) => {
 				return reply.send(tap.observe(response.body));
 			}
 
-			await CompletionRequestTelemetry.recordMessagesResponse(context, response);
+			await CompletionRequestTelemetry.recordPassthroughResponse(context, response);
 
 			return reply.send(response.body ?? '');
 		} catch (error) {
