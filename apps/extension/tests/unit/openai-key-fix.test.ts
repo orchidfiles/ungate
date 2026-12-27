@@ -123,6 +123,38 @@ describe('OpenAiKeyFix', () => {
 		runtimeReadMock.mockReturnValue(TestHelper.createRuntimeState(['window-a'], null));
 	});
 
+	it('does not enable the key from ensureKeyEnabled while auto-fix is disabled', async () => {
+		const runtimeState = TestHelper.createRuntimeState(['window-a'], null);
+		runtimeState.keyFix.enabled = false;
+		runtimeReadMock.mockReturnValue(runtimeState);
+
+		const keyFix = new OpenAiKeyFix(
+			{ globalStorageUri: { fsPath: '/tmp/global-storage/ungate' } } as never,
+			() => {},
+			() => {},
+			() => true
+		);
+		const internals = keyFix as unknown as OpenAiKeyFixInternals;
+
+		internals.state.activated = true;
+		internals.state.enabled = true;
+		vi.spyOn(internals, 'readUseOpenAiKey').mockResolvedValue(false);
+
+		await keyFix.ensureKeyEnabled();
+
+		expect(executeCommandMock).not.toHaveBeenCalled();
+	});
+
+	it('enables the key from ensureKeyEnabled while auto-fix is enabled', async () => {
+		const { keyFix, internals } = await createLeaderKeyFix();
+
+		vi.spyOn(internals, 'readUseOpenAiKey').mockResolvedValue(false);
+
+		await keyFix.ensureKeyEnabled();
+
+		expect(executeCommandMock).toHaveBeenCalledWith('aiSettings.usingOpenAIKey.toggle');
+	});
+
 	it('does not re-enable the key when shared key-fix is disabled', async () => {
 		const runtimeState = TestHelper.createRuntimeState(['window-a'], null);
 		runtimeState.keyFix.enabled = false;

@@ -128,8 +128,12 @@ export class OpenAiKeyFix {
 		await this.disableByUser();
 	}
 
-	/** Turns Cursor's OpenAI API Key switch on once, regardless of whether the auto-fix toggle is on. */
+	/** Turns Cursor's OpenAI API Key switch on once when the auto-fix toggle is enabled. */
 	public async ensureKeyEnabled(): Promise<void> {
+		if (!this.isKeyFixEnabledInSharedState()) {
+			return;
+		}
+
 		const unavailableReason = await this.refreshReaderAvailability();
 
 		if (unavailableReason) {
