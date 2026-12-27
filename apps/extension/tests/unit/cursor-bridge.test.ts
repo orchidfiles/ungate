@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import * as zlib from 'node:zlib';
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CONNECT_FLAG_COMPRESSED, ConnectFrameDecoder } from '../../src/cursor/connect-frame-decoder';
 import { ConnectProtocolError } from '../../src/cursor/connect-protocol-error';
@@ -52,7 +52,7 @@ function session(signedIn = true) {
 	});
 }
 
-const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 describe('Cursor inference billing policy', () => {
 	it.each(['grok-4.7-low-fast', 'composer-2', 'claude-opus', 'gpt-5', 'unknown-model'])(
@@ -324,6 +324,14 @@ describe('pure response helpers', () => {
 });
 
 describe('RequestPacer (independent of inference)', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	it('queues a lane and releases it in order', async () => {
 		const pacer = new RequestPacer({ maxConcurrent: 1, minIntervalMs: 0, maxWaitMs: 100 });
 		const release = await pacer.acquire('model');
@@ -346,7 +354,10 @@ describe('RequestPacer (independent of inference)', () => {
 		const pending = pacer.acquire('model', controller.signal);
 		controller.abort();
 		await expect(pending).rejects.toBeInstanceOf(PacerAbortError);
-		await expect(pacer.acquire('model')).rejects.toBeInstanceOf(PacerTimeoutError);
+		const waiting = pacer.acquire('model').catch((error: unknown) => error);
+		await vi.advanceTimersByTimeAsync(10);
+		const timeoutError = await waiting;
+		expect(timeoutError).toBeInstanceOf(PacerTimeoutError);
 		release();
 	});
 });

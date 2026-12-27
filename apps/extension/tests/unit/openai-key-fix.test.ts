@@ -144,6 +144,7 @@ describe('OpenAiKeyFix', () => {
 	});
 
 	it('does not re-enable the key when shared key-fix is disabled', async () => {
+		vi.useFakeTimers();
 		const runtimeState = TestHelper.createRuntimeState(['window-a'], null);
 		runtimeState.keyFix.enabled = false;
 		runtimeReadMock.mockReturnValue(runtimeState);

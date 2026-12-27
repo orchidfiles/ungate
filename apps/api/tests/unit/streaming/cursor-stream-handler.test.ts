@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const record = vi.fn();
 vi.mock('src/database/requests', () => ({ Requests: { record: (...args: unknown[]) => record(...args) } }));
@@ -66,6 +66,7 @@ async function readSse(stream: ReadableStream<Uint8Array>): Promise<Record<strin
 }
 
 beforeEach(() => record.mockClear());
+afterEach(() => vi.useRealTimers());
 
 describe('CursorResponseAccumulator', () => {
 	it('emits a Grok complete-args tool call once', () => {
@@ -148,7 +149,7 @@ describe('CursorStreamHandler', () => {
 		await reader.read();
 		await reader.cancel();
 		release();
-		await new Promise((resolve) => setTimeout(resolve, 10));
+		await new Promise((resolve) => setImmediate(resolve));
 		expect(record).toHaveBeenCalledTimes(1);
 		expect(record.mock.calls[0][0]).toMatchObject({ stopReason: 'aborted', error: null });
 	});
@@ -200,6 +201,7 @@ describe('CursorStreamHandler', () => {
 	});
 
 	it('keeps the stream alive while tool calls are withheld', async () => {
+		vi.useFakeTimers();
 		async function* slow(): AsyncGenerator<CursorBridgeEventBody> {
 			yield { kind: 'toolCall', toolCallId: 'c1', toolName: 'Read', args: '{"pa', isComplete: false, toolIndex: 0 };
 			await new Promise((resolve) => setTimeout(resolve, 100));
@@ -207,7 +209,9 @@ describe('CursorStreamHandler', () => {
 			yield { kind: 'end', error: null };
 		}
 		const { stream } = CursorStreamHandler.createStreamResponse({ ...options([]), events: slow(), keepaliveIntervalMs: 10 });
-		const chunks = await readSse(stream as ReadableStream<Uint8Array>);
+		const chunksPromise = readSse(stream as ReadableStream<Uint8Array>);
+		await vi.advanceTimersByTimeAsync(100);
+		const chunks = await chunksPromise;
 		const deltas = chunks.flatMap((chunk) =>
 			(chunk.choices as { delta: Record<string, unknown> }[]).map((choice) => choice.delta)
 		);

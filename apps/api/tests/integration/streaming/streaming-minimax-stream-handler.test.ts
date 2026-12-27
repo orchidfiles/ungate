@@ -43,6 +43,7 @@ async function readStream(stream: ReadableStream): Promise<string> {
 
 describe('streaming-minimax-stream-handler', () => {
 	afterEach(() => {
+		vi.useRealTimers();
 		recordMock.mockReset();
 	});
 
@@ -259,6 +260,7 @@ describe('streaming-minimax-stream-handler', () => {
 	});
 
 	it('starts the stream with one assistant role when the upstream is silent from the start', async () => {
+		vi.useFakeTimers();
 		const encoder = new TextEncoder();
 		let upstream: ReadableStreamDefaultController<Uint8Array> | undefined;
 		const response = new Response(
@@ -277,17 +279,18 @@ describe('streaming-minimax-stream-handler', () => {
 		);
 		const outputPromise = readStream(stream);
 
-		await new Promise((resolve) => setTimeout(resolve, 70));
+		await vi.advanceTimersByTimeAsync(70);
 		upstream!.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\ndata: [DONE]\n'));
 		upstream!.close();
 
 		const output = await outputPromise;
 		expect(output.match(/"role":"assistant"/g)).toHaveLength(1);
-		expect(output).toContain('"delta":{"content":""}');
+		expect(output.match(/"delta":\{"content":""\}/g)).toHaveLength(2);
 		expect(output).toContain('"finish_reason":"stop"');
 	});
 
 	it('emits keepalive chunks while tool arguments are withheld', async () => {
+		vi.useFakeTimers();
 		const encoder = new TextEncoder();
 		let upstream: ReadableStreamDefaultController<Uint8Array> | undefined;
 		const response = new Response(
@@ -311,7 +314,7 @@ describe('streaming-minimax-stream-handler', () => {
 		);
 		const outputPromise = readStream(stream);
 
-		await new Promise((resolve) => setTimeout(resolve, 70));
+		await vi.advanceTimersByTimeAsync(70);
 		upstream!.enqueue(
 			encoder.encode(
 				'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}\ndata: [DONE]\n'
@@ -321,7 +324,7 @@ describe('streaming-minimax-stream-handler', () => {
 
 		const output = await outputPromise;
 		const keepalives = output.split('\n').filter((line) => line.includes('"delta":{"content":""}'));
-		expect(keepalives.length).toBeGreaterThanOrEqual(1);
+		expect(keepalives).toHaveLength(3);
 		expect(output).toContain('"finish_reason":"tool_calls"');
 	});
 

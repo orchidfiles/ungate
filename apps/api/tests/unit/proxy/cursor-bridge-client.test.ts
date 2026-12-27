@@ -184,8 +184,7 @@ describe('SocketBridgeTransport', () => {
 	}
 
 	async function until(predicate: () => boolean): Promise<void> {
-		for (let i = 0; i < 100 && !predicate(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-		expect(predicate()).toBe(true);
+		await vi.waitFor(() => expect(predicate()).toBe(true));
 	}
 
 	it('serves the bridge to a connected extension over an owner-only socket', async () => {
@@ -235,8 +234,9 @@ describe('SocketBridgeTransport', () => {
 			const socket = createConnection(path, () => resolve(socket));
 		});
 		await until(() => client.isAvailable());
+		const invoked = new Promise((resolve) => silent.once('data', resolve));
 		const pending = collect(client.invoke(REQUEST));
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		await invoked;
 
 		await extension(path);
 		const events = await pending;

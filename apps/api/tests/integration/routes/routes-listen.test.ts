@@ -2,7 +2,7 @@ import { request, type Server as HttpServer } from 'node:http';
 import { Server, type AddressInfo } from 'node:net';
 
 import Fastify from 'fastify';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { MultiHostListener } from 'src/multi-host-listener';
 
@@ -44,6 +44,10 @@ async function hasIpv6Loopback(): Promise<boolean> {
 const ipv6 = await hasIpv6Loopback();
 
 describe('MultiHostListener', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	it.skipIf(!ipv6)('serves the same routes on every address, each request seeing its own peer', async () => {
 		const app = Fastify({ logger: false });
 		app.get('/peer', async (req) => ({ peer: req.socket.remoteAddress }));
@@ -107,13 +111,27 @@ describe('MultiHostListener', () => {
 		app.get('/health', async () => ({ ok: true }));
 		const port = await freePort();
 
+		const listen = Server.prototype.listen;
+		let tries = 0;
+		const spy = vi.spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...args: unknown[]) {
+			if (args[1] === '192.0.2.1') tries++;
+
+			return listen.apply(this, args as Parameters<Server['listen']>);
+		});
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
 		// TEST-NET-1: never assigned here, so listening on it fails with EADDRNOTAVAIL.
 		await new MultiHostListener(app, ['127.0.0.1', '192.0.2.1'], port, 10).listen();
 		expect(await get('127.0.0.1', port, '/health')).toMatchObject({ status: 200 });
 
-		await new Promise((resolve) => setTimeout(resolve, 50));
+		// Each poll of waitFor also advances the fake clock past the retry interval.
+		await vi.waitFor(() => expect(tries).toBeGreaterThanOrEqual(3));
 		await app.close();
+		const triesAtClose = tries;
+		await vi.advanceTimersByTimeAsync(100);
+		expect(tries).toBe(triesAtClose);
 		await expect(get('127.0.0.1', port, '/health')).rejects.toThrow();
+		spy.mockRestore();
 	});
 
 	it('hands a fatal failure in a background retry to onLateFailure', async () => {
@@ -135,6 +153,7 @@ describe('MultiHostListener', () => {
 			return listen.apply(this, args as Parameters<Server['listen']>);
 		});
 		const failures: unknown[] = [];
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
 		await new MultiHostListener(app, ['127.0.0.1', '192.0.2.1'], port, 10, (error) => failures.push(error)).listen();
 		await vi.waitFor(() => expect(failures).toEqual([expect.objectContaining({ code: 'EADDRINUSE' })]));

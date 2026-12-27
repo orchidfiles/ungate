@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { config } from 'src/runtime-state/config';
 import { RuntimeStateStore } from 'src/runtime-state/runtime-state-store';
 
 import type { RuntimeState, TunnelStatus } from '@ungate/shared/frontend';
@@ -78,7 +79,22 @@ function createOrphanedTunnelState(status: TunnelStatus): RuntimeState {
 	return state;
 }
 
+/** Reconciles an orphaned tunnel whose metrics endpoint never answers, skipping the waits between probes. */
+async function reconcileWithSilentMetrics(state: RuntimeState): Promise<RuntimeState> {
+	const { quickTunnelAdoptAttempts, quickTunnelPollIntervalMs } = config.tunnelManager;
+	vi.useFakeTimers();
+	const reconciling = RuntimeStateStore.reconcileOrphanedTunnel(state);
+	await vi.advanceTimersByTimeAsync((quickTunnelAdoptAttempts - 1) * quickTunnelPollIntervalMs);
+	expect(fetch).toHaveBeenCalledTimes(quickTunnelAdoptAttempts);
+
+	return reconciling;
+}
+
 describe('RuntimeStateStore', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	beforeEach(() => {
 		runtimeMutateMock.mockReset();
 		runtimeReadMock.mockReset();
@@ -216,7 +232,7 @@ describe('RuntimeStateStore', () => {
 		runtimeReadMock.mockReturnValue(initial);
 		runtimeMutateMock.mockImplementation((mutator) => Promise.resolve(mutator(structuredClone(initial))));
 
-		const next = await RuntimeStateStore.reconcileOrphanedTunnel(initial);
+		const next = await reconcileWithSilentMetrics(initial);
 
 		expect(terminateCloudflaredMock).toHaveBeenCalledWith(42);
 		expect(next.tunnel.url).toBeNull();
@@ -250,9 +266,8 @@ describe('RuntimeStateStore', () => {
 		isRunningCommandMock.mockReturnValue(true);
 		runtimeMutateMock.mockImplementation((mutator) => Promise.resolve(mutator(structuredClone(replaced))));
 
-		const next = await RuntimeStateStore.reconcileOrphanedTunnel(initial);
+		const next = await reconcileWithSilentMetrics(initial);
 
-		expect(fetch).toHaveBeenCalled();
 		expect(next.tunnel.url).toBe('https://fresh.trycloudflare.com');
 		expect(next.tunnel.pid).toBe(43);
 	});
