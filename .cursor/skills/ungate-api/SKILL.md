@@ -61,7 +61,7 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 `GET /analytics/insights?period=` reads per-request telemetry from `requests` through `UsageInsightsQuery` in `src/database/insights.ts`. It is analysis-only and never influences routing or account selection.
 
 - `RequestHeuristics` runs once in `src/routes/openai.ts`; its result travels on `RequestContext.telemetry` to every `Requests.record` call. Merge into `context.telemetry`, do not replace it.
-- `/v1/messages` does not go through `RequestHeuristics`. `src/routes/anthropic.ts` adds `clientId` and leaves one row per request: `AnthropicSseTap` reads a stream without changing its bytes and records it at the end, other responses are recorded by `CompletionRequestTelemetry.recordMessagesResponse`. A failed write is logged and must not break the answer.
+- `/v1/messages` does not go through `RequestHeuristics`. `src/routes/anthropic.ts` adds `clientId` and leaves one row per request: `AnthropicSseTap` reads a stream without changing its bytes and records it at the end, other responses are recorded by `CompletionRequestTelemetry.recordPassthroughResponse`. A failed write is logged and must not break the answer. `/v1/responses` works the same way, with `ResponsesSseTap` and `recordCodexStream` for streams.
 - Sessions and continuations are estimates. `sessionKey` hashes the whole message that opened the chat, because Cursor's shared preamble makes a prefix collide across chats. If the preamble is a separate user message, the first one with `<user_query>` is used. The model is left out so switching models keeps the session.
 - Telemetry columns added in `_0013` are null for older rows; the dashboard shows them as not tracked, not as 0. `cacheReported` marks rows whose provider reported a cache split, and only those count toward the cache hit rate.
 - A request the client cancelled is stored with `stopReason: 'aborted'` and its provider as `source`. `source: 'error'` is only for failures, because it feeds the account error counts.
@@ -84,6 +84,8 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 ## ChatGPT Codex
 
 `/responses` streams tool calls in two formats, and both must become OpenAI `tool_calls`: `function_call` with `response.function_call_arguments.*`, and `custom_tool_call` with `response.custom_tool_call_input.*`.
+
+**Codex CLI as the client.** `/v1/responses` sends the body to the ChatGPT account pool as it came: `model_mappings` and the extra instruction do not apply, so the model must be an upstream name. Only the headers matched by `FORWARDED` in `src/routes/responses.ts` are sent, with the account's token and workspace id added; the client key must never go upstream. The one change to the body: after an account switch ChatGPT can refuse reasoning encrypted for the previous account, so `EncryptedReasoning` drops those items and the request is repeated once. Compaction items are kept, because they hold the only copy of the compacted history. Codex must be set up as a custom `model_providers` entry, as in the README: by its source code, it compresses request bodies with zstd only for the built-in OpenAI provider with a ChatGPT login, and the API does not decode zstd.
 
 ## MiniMax
 

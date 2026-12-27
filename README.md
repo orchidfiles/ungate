@@ -101,6 +101,21 @@ For example, to run the Claude Code CLI on the Claude accounts connected in Unga
 ANTHROPIC_BASE_URL=http://localhost:47821 ANTHROPIC_API_KEY=<client key> claude
 ```
 
+To run the Codex CLI on the connected ChatGPT accounts, add a provider to `~/.codex/config.toml`, this time with the `/v1` suffix, and put the client key in `UNGATE_API_KEY`. The two top-level keys go above any `[table]` in the file:
+
+```toml
+model = "gpt-5.5"
+model_provider = "ungate"
+
+[model_providers.ungate]
+name = "Ungate"
+base_url = "http://localhost:47821/v1"
+env_key = "UNGATE_API_KEY"
+wire_api = "responses"
+```
+
+Codex requests skip the Models settings, so use the ChatGPT model name rather than an Ungate ID such as `ungate-astra-*`.
+
 If the API key in Server Configuration is empty, creating the first client key closes open access, so set an API key for Cursor first. Client keys work only for model requests: accounts, settings, and analytics are not reachable through the tunnel with any key.
 
 ## Ungate vs official provider extensions

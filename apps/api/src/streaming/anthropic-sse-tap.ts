@@ -2,6 +2,8 @@ import { logger } from 'src/utils/logger';
 
 import { RequestHeuristics } from '../metrics/request-heuristics';
 
+import { SseTap, type SseTapEnd, type SseTapHooks, type SseTapReader } from './sse-tap';
+
 import type { AnthropicStreamEvent } from '../types/anthropic-stream';
 import type { StopReason } from '@ungate/shared';
 
@@ -20,16 +22,10 @@ export interface AnthropicStreamSummary {
 	error: string | null;
 }
 
-export interface AnthropicSseTapHooks {
-	/** Aborted when the client disconnects; tells a cancel from an upstream failure. */
-	signal?: AbortSignal;
+export interface AnthropicSseTapHooks extends SseTapHooks<AnthropicStreamSummary> {
 	/** Upstream `error` event after HTTP 200 (post-commit, never retried); called at most once. */
 	onError?: (error: Record<string, unknown> | undefined) => void;
-	/** Called exactly once, when the stream completes, fails or the client cancels. */
-	onEnd: (summary: AnthropicStreamSummary) => void;
 }
-
-type StreamEnd = 'complete' | 'aborted' | 'failed';
 
 const MAX_SSE_LINE_LENGTH = 256 * 1024;
 
@@ -38,8 +34,7 @@ const MAX_SSE_LINE_LENGTH = 256 * 1024;
  * `error` events as they pass. Downstream cancellation cancels the upstream body. A hook that throws
  * is logged and never breaks the stream.
  */
-export class AnthropicSseTap {
-	private readonly decoder = new TextDecoder();
+export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 	private readonly summary: AnthropicStreamSummary = {
 		inputTokens: 0,
 		outputTokens: 0,
@@ -53,7 +48,6 @@ export class AnthropicSseTap {
 	};
 
 	private buffer = '';
-	private ended = false;
 	private stopped = false;
 	private rawStopReason: string | null = null;
 	private streamError: string | null = null;
@@ -61,37 +55,10 @@ export class AnthropicSseTap {
 	constructor(private readonly hooks: AnthropicSseTapHooks) {}
 
 	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-		const reader = body.getReader();
-
-		return new ReadableStream<Uint8Array>({
-			pull: async (controller) => {
-				try {
-					const { done, value } = await reader.read();
-
-					if (done) {
-						this.scan(`${this.decoder.decode()}\n`);
-						this.end('complete');
-						controller.close();
-
-						return;
-					}
-
-					controller.enqueue(value);
-					this.scan(this.decoder.decode(value, { stream: true }));
-				} catch (error) {
-					this.end('failed', error);
-					controller.error(error);
-				}
-			},
-			cancel: (reason) => {
-				this.end('aborted');
-
-				return reader.cancel(reason).catch(() => undefined);
-			}
-		});
+		return new SseTap(this, this.hooks).observe(body);
 	}
 
-	private scan(text: string): void {
+	read(text: string): void {
 		const lines = (this.buffer + text).split('\n');
 		this.buffer = lines.pop() ?? '';
 
@@ -113,11 +80,31 @@ export class AnthropicSseTap {
 				continue;
 			}
 
-			this.read(event);
+			this.handle(event);
 		}
 	}
 
-	private read(event: AnthropicStreamEvent): void {
+	finish(end: SseTapEnd): AnthropicStreamSummary {
+		if (this.streamError !== null) {
+			this.summary.stopReason = 'error';
+			this.summary.error = this.streamError;
+		} else if (this.stopped) {
+			this.summary.stopReason = RequestHeuristics.normalizeStopReason(this.rawStopReason);
+		} else if (end.kind === 'aborted') {
+			this.summary.stopReason = 'aborted';
+			this.summary.error = 'Client cancelled stream';
+		} else if (end.kind === 'failed') {
+			this.summary.stopReason = 'error';
+			this.summary.error = `Upstream stream failed: ${String(end.error)}`;
+		} else {
+			this.summary.stopReason = 'error';
+			this.summary.error = 'Upstream stream ended before message_stop';
+		}
+
+		return this.summary;
+	}
+
+	private handle(event: AnthropicStreamEvent): void {
 		if (event.type === 'message_start') {
 			this.readUsage(event);
 		} else if (event.type === 'content_block_start') {
@@ -174,36 +161,6 @@ export class AnthropicSseTap {
 			this.hooks.onError?.(event.error as Record<string, unknown> | undefined);
 		} catch (error) {
 			logger.error(`Stream error hook failed: ${String(error)}`);
-		}
-	}
-
-	private end(cause: StreamEnd, failure?: unknown): void {
-		if (this.ended) {
-			return;
-		}
-
-		this.ended = true;
-
-		if (this.streamError !== null) {
-			this.summary.stopReason = 'error';
-			this.summary.error = this.streamError;
-		} else if (this.stopped) {
-			this.summary.stopReason = RequestHeuristics.normalizeStopReason(this.rawStopReason);
-		} else if (cause === 'aborted' || this.hooks.signal?.aborted) {
-			this.summary.stopReason = 'aborted';
-			this.summary.error = 'Client cancelled stream';
-		} else if (cause === 'failed') {
-			this.summary.stopReason = 'error';
-			this.summary.error = `Upstream stream failed: ${String(failure)}`;
-		} else {
-			this.summary.stopReason = 'error';
-			this.summary.error = 'Upstream stream ended before message_stop';
-		}
-
-		try {
-			this.hooks.onEnd(this.summary);
-		} catch (error) {
-			logger.error(`Stream end hook failed: ${String(error)}`);
 		}
 	}
 }

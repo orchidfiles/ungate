@@ -1,0 +1,91 @@
+import { logger } from 'src/utils/logger';
+
+/** How a tapped stream ended. */
+export type SseTapEnd = { kind: 'complete' } | { kind: 'aborted' } | { kind: 'failed'; error: unknown };
+
+/** Reads a provider's events as they pass and turns the end of the stream into a summary. */
+export interface SseTapReader<S> {
+	/** Decoded text in arrival order; events may be split across calls. */
+	read(text: string): void;
+	finish(end: SseTapEnd): S;
+}
+
+export interface SseTapHooks<S> {
+	/** Aborted when the client disconnects; tells a cancel from an upstream failure. */
+	signal?: AbortSignal;
+	/** Called exactly once, when the stream completes, fails or the client cancels. */
+	onEnd: (summary: S) => void;
+}
+
+/**
+ * Byte-for-byte passthrough of one SSE body that lets `reader` see each chunk. A downstream cancel
+ * cancels the upstream body. A reader or hook that throws is logged and never breaks the stream.
+ */
+export class SseTap<S> {
+	private readonly decoder = new TextDecoder();
+	private ended = false;
+
+	constructor(
+		private readonly reader: SseTapReader<S>,
+		private readonly hooks: SseTapHooks<S>
+	) {}
+
+	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+		const upstream = body.getReader();
+
+		return new ReadableStream<Uint8Array>({
+			pull: async (controller) => {
+				try {
+					const { done, value } = await upstream.read();
+
+					if (done) {
+						// The blank line completes a last event the upstream left unterminated.
+						this.read(`${this.decoder.decode()}\n\n`);
+						this.end({ kind: 'complete' });
+						controller.close();
+
+						return;
+					}
+
+					controller.enqueue(value);
+					this.read(this.decoder.decode(value, { stream: true }));
+				} catch (error) {
+					this.end({ kind: 'failed', error });
+					controller.error(error);
+				}
+			},
+			cancel: (reason) => {
+				this.end({ kind: 'aborted' });
+
+				return upstream.cancel(reason).catch(() => undefined);
+			}
+		});
+	}
+
+	private read(text: string): void {
+		try {
+			this.reader.read(text);
+		} catch (error) {
+			logger.error(`Stream reader failed: ${String(error)}`);
+		}
+	}
+
+	private end(how: SseTapEnd): void {
+		if (this.ended) {
+			return;
+		}
+
+		this.ended = true;
+		let cause = how;
+
+		if (this.hooks.signal?.aborted) {
+			cause = { kind: 'aborted' };
+		}
+
+		try {
+			this.hooks.onEnd(this.reader.finish(cause));
+		} catch (error) {
+			logger.error(`Stream end hook failed: ${String(error)}`);
+		}
+	}
+}

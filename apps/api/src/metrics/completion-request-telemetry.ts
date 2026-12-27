@@ -1,5 +1,6 @@
 import { Requests } from 'src/database/requests';
 import { CompletionErrorMapper } from 'src/orchestration/openai/error-mapper';
+import { StreamDiagnostics } from 'src/proxy/responses-stream-mapper';
 import { logger } from 'src/utils/logger';
 
 import { RequestHeuristics } from './request-heuristics';
@@ -7,6 +8,7 @@ import { RequestHeuristics } from './request-heuristics';
 import type { ModelMappingConfig, RequestRecord, RequestTelemetry } from '@ungate/shared';
 import type { FastifyReply } from 'fastify';
 import type { AnthropicStreamSummary } from 'src/streaming/anthropic-sse-tap';
+import type { CodexStreamSummary } from 'src/streaming/responses-sse-tap';
 import type { OpenAIChatRequest } from 'src/types/openai';
 import type { RequestContext } from 'src/types/proxy';
 
@@ -88,11 +90,50 @@ export class CompletionRequestTelemetry {
 		});
 	}
 
+	/** One row for a Codex stream, written when the stream ends; shared by the chat and `/v1/responses` paths. */
+	static recordCodexStream(context: RequestContext, summary: CodexStreamSummary): void {
+		const { state, outcome } = summary;
+		let source = context.source;
+		let override: 'failed' | 'aborted' | undefined;
+		let error: string | null = null;
+		let firstTokenMs: number | null = null;
+
+		// A client cancel is not an account failure, so the row keeps the provider as its source.
+		if (outcome === 'aborted') {
+			override = 'aborted';
+		} else if (outcome === 'failed') {
+			source = 'error';
+			override = 'failed';
+		}
+
+		if (summary.error) {
+			error = summary.error.slice(0, MAX_ERROR_LENGTH);
+		}
+
+		if (state.firstTokenAt) {
+			firstTokenMs = state.firstTokenAt - context.startTime;
+		}
+
+		this.record({
+			...context.telemetry,
+			...StreamDiagnostics.telemetry(state, override),
+			model: context.model,
+			source,
+			inputTokens: state.usage?.prompt_tokens ?? 0,
+			outputTokens: state.usage?.completion_tokens ?? 0,
+			stream: true,
+			latencyMs: Date.now() - context.startTime,
+			firstTokenMs,
+			error
+		});
+	}
+
 	/**
-	 * One row for a buffered `/v1/messages` response, including failures answered before a stream started.
-	 * Never throws: a failed write must not replace the provider's answer.
+	 * One row for a passthrough (`/v1/messages`, `/v1/responses`) answer that is not a stream, including
+	 * failures answered before a stream started. Never throws: a failed write must not replace the
+	 * provider's answer.
 	 */
-	static async recordMessagesResponse(context: RequestContext, response: Response): Promise<void> {
+	static async recordPassthroughResponse(context: RequestContext, response: Response): Promise<void> {
 		const record: RequestRecord = {
 			...context.telemetry,
 			model: context.model,
@@ -115,7 +156,7 @@ export class CompletionRequestTelemetry {
 
 			this.record(record);
 		} catch (error) {
-			logger.error(`Recording /v1/messages usage failed: ${String(error)}`);
+			logger.error(`Recording passthrough usage failed: ${String(error)}`);
 		}
 	}
 

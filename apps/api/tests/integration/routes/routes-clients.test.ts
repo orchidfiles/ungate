@@ -130,6 +130,20 @@ describe('routes-clients', () => {
 		await app.close();
 	});
 
+	it('serves /v1/responses to a minted key from the container and refuses an unknown one', async () => {
+		const { key } = ClientKeys.create('coda-agent');
+		const app = await server();
+		const request = { method: 'POST' as const, url: '/v1/responses', payload: { model: 'gpt-5.5', input: [] }, ...REMOTE };
+
+		const refused = await app.inject({ ...request, headers: { authorization: 'Bearer ug_nope' } });
+		expect(refused.statusCode).toBe(403);
+
+		const reached = await app.inject({ ...request, headers: { authorization: `Bearer ${key}` } });
+		expect(reached.statusCode).toBe(401);
+		expect(reached.json()).toMatchObject({ error: { message: 'Not authenticated with OpenAI' } });
+		await app.close();
+	});
+
 	it('names the client of a presented key on /v1/client, and refuses an unknown or revoked one', async () => {
 		const { client, key } = ClientKeys.create('coda-agent');
 		const app = await server();

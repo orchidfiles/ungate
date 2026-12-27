@@ -7,6 +7,7 @@ vi.mock('src/database/requests', () => ({
 }));
 
 import { CompletionRequestTelemetry } from 'src/metrics/completion-request-telemetry';
+import { StreamStateFactory } from 'src/proxy/responses-stream-mapper';
 
 import type { RequestContext } from 'src/types/proxy';
 
@@ -26,7 +27,7 @@ describe('CompletionRequestTelemetry for /v1/messages', () => {
 	it('records a request the client cancelled before the answer as aborted, not as a failure', async () => {
 		const cancelled = Response.json({ error: { message: 'Client closed request' } }, { status: 499 });
 
-		await CompletionRequestTelemetry.recordMessagesResponse(
+		await CompletionRequestTelemetry.recordPassthroughResponse(
 			context({ telemetry: { stopReason: 'aborted', clientId: 'script' } }),
 			cancelled
 		);
@@ -40,7 +41,7 @@ describe('CompletionRequestTelemetry for /v1/messages', () => {
 	it('cuts a long upstream error to 500 characters', async () => {
 		const failed = Response.json({ error: { message: 'x'.repeat(600) } }, { status: 500 });
 
-		await CompletionRequestTelemetry.recordMessagesResponse(context(), failed);
+		await CompletionRequestTelemetry.recordPassthroughResponse(context(), failed);
 
 		expect(requestRecordMock).toHaveBeenCalledWith(expect.objectContaining({ source: 'error', error: 'x'.repeat(500) }));
 	});
@@ -98,5 +99,44 @@ describe('CompletionRequestTelemetry for /v1/messages', () => {
 		expect(requestRecordMock).toHaveBeenCalledWith(
 			expect.objectContaining({ toolNames: ['run_terminal_cmd', 'custom'], toolCallCount: 2 })
 		);
+	});
+});
+
+describe('CompletionRequestTelemetry for Codex streams', () => {
+	afterEach(() => {
+		requestRecordMock.mockReset();
+	});
+
+	it.each([
+		{ outcome: 'completed' as const, source: 'openai', stopReason: 'end_turn' },
+		{ outcome: 'failed' as const, source: 'error', stopReason: 'error' },
+		{ outcome: 'aborted' as const, source: 'openai', stopReason: 'aborted' }
+	])('records a stream that ended as $outcome with source $source', ({ outcome, source, stopReason }) => {
+		const state = StreamStateFactory.create('gpt-5.5');
+
+		if (outcome === 'completed') {
+			state.terminal = 'completed';
+		}
+
+		CompletionRequestTelemetry.recordCodexStream(context({ source: 'openai' }), { state, outcome, error: null });
+
+		expect(requestRecordMock).toHaveBeenCalledTimes(1);
+		expect(requestRecordMock).toHaveBeenCalledWith(
+			expect.objectContaining({ source, stopReason, firstTokenMs: null, error: null })
+		);
+	});
+
+	it('records the time to the first token and cuts a long error to 500 characters', () => {
+		const startTime = 1_000_000;
+		const state = StreamStateFactory.create('gpt-5.5');
+		state.firstTokenAt = startTime + 120;
+
+		CompletionRequestTelemetry.recordCodexStream(context({ source: 'openai', startTime }), {
+			state,
+			outcome: 'failed',
+			error: 'x'.repeat(600)
+		});
+
+		expect(requestRecordMock).toHaveBeenCalledWith(expect.objectContaining({ firstTokenMs: 120, error: 'x'.repeat(500) }));
 	});
 });
