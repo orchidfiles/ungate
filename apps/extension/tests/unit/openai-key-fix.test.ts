@@ -83,12 +83,12 @@ interface OpenAiKeyFixInternals {
 	reconcileMonitoring(): void;
 }
 
-async function createLeaderKeyFix(windowIds: string[] = ['window-a']): Promise<{
+async function createLeaderKeyFix(autoFixEnabled = true): Promise<{
 	keyFix: OpenAiKeyFix;
 	internals: OpenAiKeyFixInternals;
 }> {
-	const runtimeState = TestHelper.createRuntimeState(windowIds, null);
-	runtimeState.keyFix.enabled = true;
+	const runtimeState = TestHelper.createRuntimeState(['window-a'], null);
+	runtimeState.keyFix.enabled = autoFixEnabled;
 	runtimeReadMock.mockReturnValue(runtimeState);
 
 	const keyFix = new OpenAiKeyFix(
@@ -123,34 +123,22 @@ describe('OpenAiKeyFix', () => {
 		runtimeReadMock.mockReturnValue(TestHelper.createRuntimeState(['window-a'], null));
 	});
 
-	it('does not enable the key from ensureKeyEnabled while auto-fix is disabled', async () => {
-		const runtimeState = TestHelper.createRuntimeState(['window-a'], null);
-		runtimeState.keyFix.enabled = false;
-		runtimeReadMock.mockReturnValue(runtimeState);
+	it('does not enable the key from enableKeyIfAutoFixOn while auto-fix is disabled', async () => {
+		const { keyFix, internals } = await createLeaderKeyFix(false);
 
-		const keyFix = new OpenAiKeyFix(
-			{ globalStorageUri: { fsPath: '/tmp/global-storage/ungate' } } as never,
-			() => {},
-			() => {},
-			() => true
-		);
-		const internals = keyFix as unknown as OpenAiKeyFixInternals;
-
-		internals.state.activated = true;
-		internals.state.enabled = true;
 		vi.spyOn(internals, 'readUseOpenAiKey').mockResolvedValue(false);
 
-		await keyFix.ensureKeyEnabled();
+		await keyFix.enableKeyIfAutoFixOn();
 
 		expect(executeCommandMock).not.toHaveBeenCalled();
 	});
 
-	it('enables the key from ensureKeyEnabled while auto-fix is enabled', async () => {
+	it('enables the key from enableKeyIfAutoFixOn while auto-fix is enabled', async () => {
 		const { keyFix, internals } = await createLeaderKeyFix();
 
 		vi.spyOn(internals, 'readUseOpenAiKey').mockResolvedValue(false);
 
-		await keyFix.ensureKeyEnabled();
+		await keyFix.enableKeyIfAutoFixOn();
 
 		expect(executeCommandMock).toHaveBeenCalledWith('aiSettings.usingOpenAIKey.toggle');
 	});

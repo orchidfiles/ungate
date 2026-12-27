@@ -262,12 +262,12 @@ function saveToken(): void {
 				type="checkbox"
 				checked={store.autoTunnelEnabled}
 				onchange={handleAutoTunnelChange} />
-			<span class="text-sm leading-5">Start tunnel automatically and set up Cursor</span>
+			<span class="text-sm leading-5">Start tunnel automatically</span>
 		</label>
 		<p class="text-xs text-surface-400">
-			Ungate starts the tunnel as soon as the API is up and turns on OpenAI API Key in Cursor. Cursor does not let extensions
-			change the base URL, so whenever the tunnel URL changes Ungate copies it and offers to open Cursor Settings → Models so you
-			can paste it.
+			Ungate starts the tunnel as soon as the API is up. Cursor does not let extensions change the base URL, so whenever the
+			tunnel URL changes Ungate copies it and offers to open Cursor Settings → Models so you can paste it. OpenAI API Key must be
+			on in Cursor: turn it on there or use the option below.
 		</p>
 	</div>
 

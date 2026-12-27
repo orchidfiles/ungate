@@ -101,7 +101,7 @@ export class ExtensionController {
 					this.reportTunnelError(`[auto-tunnel] start failed: ${message}`, `Start failed: ${message}`);
 				});
 			},
-			ensureKeyEnabled: () => this.keyFix.ensureKeyEnabled(),
+			enableKeyIfAutoFixOn: () => this.keyFix.enableKeyIfAutoFixOn(),
 			onStateChange: (enabled) => {
 				this.dashboard.sendAutoTunnelState(enabled);
 				this.updateStatusBar();

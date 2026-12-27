@@ -129,7 +129,7 @@ export class OpenAiKeyFix {
 	}
 
 	/** Turns Cursor's OpenAI API Key switch on once when the auto-fix toggle is enabled. */
-	public async ensureKeyEnabled(): Promise<void> {
+	public async enableKeyIfAutoFixOn(): Promise<void> {
 		if (!this.isKeyFixEnabledInSharedState()) {
 			return;
 		}
