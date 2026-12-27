@@ -74,10 +74,11 @@ export interface AnthropicRequest {
 	cache_control?: { type: string; ttl?: number };
 }
 
+/** Anthropic server tools, such as `web_search_20250305`, have no `description` or `input_schema`. */
 export interface Tool {
 	name: string;
-	description: string;
-	input_schema: Record<string, unknown>;
+	description?: string;
+	input_schema?: Record<string, unknown>;
 }
 
 export interface ToolChoice {

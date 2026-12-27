@@ -95,6 +95,12 @@ Claude credentials refresh automatically. ChatGPT sessions expire after a while;
 
 To let a script or another tool use the proxy, create a key for it under `Clients` in the dashboard settings instead of sharing Cursor's key. The key is shown once, usage appears per client in Analytics, and you can revoke it without touching the others. Send it as `Authorization: Bearer <key>` or `x-api-key`; `GET /v1/client` checks a key without spending tokens.
 
+For example, to run the Claude Code CLI on the Claude accounts connected in Ungate, use the API URL without the `/v1` suffix:
+
+```sh
+ANTHROPIC_BASE_URL=http://localhost:47821 ANTHROPIC_API_KEY=<client key> claude
+```
+
 If the API key in Server Configuration is empty, creating the first client key closes open access, so set an API key for Cursor first. Client keys work only for model requests: accounts, settings, and analytics are not reachable through the tunnel with any key.
 
 ## Ungate vs official provider extensions
