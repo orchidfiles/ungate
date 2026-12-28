@@ -4,10 +4,9 @@ import { ClientKeyAuth } from '../plugins/auth';
 import type { PoolHealthResponse, PoolProviderName, SubscriptionProvider } from '@ungate/shared';
 import type { FastifyPluginCallback } from 'fastify';
 
+/** Every provider whose requests run on a pool of subscription accounts, by its public name. */
 const POOL_NAME: Record<SubscriptionProvider, PoolProviderName> = { claude: 'claude', openai: 'chatgpt' };
-
-/** Every provider whose requests run on a pool of subscription accounts. */
-const POOLED: SubscriptionProvider[] = ['claude', 'openai'];
+const POOLED = Object.keys(POOL_NAME) as SubscriptionProvider[];
 
 /**
  * Whether each account pool can serve a request now, for a client deciding to wait or warn
@@ -19,15 +18,18 @@ const plugin: FastifyPluginCallback = (app) => {
 		const now = Date.now();
 		const providers = POOLED.flatMap((provider) => {
 			const health = OAuthAccounts.health(provider, now);
-			if (health.total === 0) return [];
+			if (!health) return [];
 
 			return [
 				{
 					provider: POOL_NAME[provider],
+					available: health.available,
+					auto_switch: health.autoSwitch,
 					eligible: health.eligible,
 					cooling_down: health.coolingDown,
 					needs_login: health.needsLogin,
-					earliest_reset: health.earliestReset === null ? null : new Date(health.earliestReset).toISOString()
+					earliest_reset: health.earliestReset === null ? null : new Date(health.earliestReset).toISOString(),
+					reset_estimated: health.resetEstimated
 				}
 			];
 		});

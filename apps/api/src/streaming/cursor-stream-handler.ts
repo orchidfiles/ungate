@@ -3,7 +3,9 @@ import { Requests } from 'src/database/requests';
 import { logger } from 'src/utils/logger';
 
 import { CursorResponseAccumulator, type CursorDelta } from './cursor-response-accumulator';
+import { OpenStreams } from './open-streams';
 import { DEFAULT_STREAM_TIMING } from './openai-stream-handler';
+import { ServerDraining } from './server-draining';
 import { SseKeepalive } from './sse-keepalive';
 
 import type { CursorBridgeError, CursorBridgeEventBody, CursorUsage, RequestTelemetry } from '@ungate/shared';
@@ -127,7 +129,14 @@ export class CursorStreamHandler {
 		};
 	}
 
-	private static record(options: CursorStreamOptions, acc: CursorResponseAccumulator, stream: boolean, aborted: boolean): void {
+	/** `abortError` says why an aborted request ended when the client did not cancel it. */
+	private static record(
+		options: CursorStreamOptions,
+		acc: CursorResponseAccumulator,
+		stream: boolean,
+		aborted: boolean,
+		abortError: string | null = null
+	): void {
 		const usage = acc.usage;
 
 		try {
@@ -144,7 +153,7 @@ export class CursorStreamHandler {
 				reasoningChars: acc.reasoningChars || null,
 				stream,
 				latencyMs: Date.now() - options.startTime,
-				error: aborted ? null : (acc.error?.message ?? null),
+				error: aborted ? abortError : (acc.error?.message ?? null),
 				stopReason: acc.stopReason(aborted),
 				toolCallCount: acc.toolNames.length,
 				toolNames: acc.toolNames,
@@ -166,11 +175,12 @@ export class CursorStreamHandler {
 		let iterator = options.events[Symbol.asyncIterator]();
 		let cancelled = false;
 		let recorded = false;
+		let cutter: () => void = () => undefined;
 
-		const record = (aborted: boolean) => {
+		const record = (aborted: boolean, abortError: string | null = null) => {
 			if (recorded) return;
 			recorded = true;
-			this.record(options, acc, true, aborted);
+			this.record(options, acc, true, aborted, abortError);
 		};
 
 		const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) =>
@@ -201,6 +211,22 @@ export class CursorStreamHandler {
 					enqueue(chunk({ content: '' }))
 				);
 				keepalive.start();
+
+				// Shutdown: a pending `iterator.next()` cannot be interrupted, so the stream ends here, not after the rounds.
+				cutter = () => {
+					enqueue(`data: ${JSON.stringify(OpenStreams.chatError())}\n\n`);
+					record(true, new ServerDraining().message);
+					OpenStreams.remove(cutter);
+
+					if (!cancelled) {
+						cancelled = true;
+						controller.close();
+					}
+
+					keepalive?.stop();
+					void iterator.return?.(undefined);
+				};
+				OpenStreams.add(cutter);
 
 				try {
 					await this.runRounds(
@@ -243,6 +269,7 @@ export class CursorStreamHandler {
 					acc.error ??= { kind: 'upstream', message: 'Cursor stream failed' };
 					record(false);
 				} finally {
+					OpenStreams.remove(cutter);
 					keepalive.stop();
 					if (!acc.ended) void iterator.return?.(undefined);
 					try {
@@ -254,6 +281,7 @@ export class CursorStreamHandler {
 			},
 			cancel() {
 				cancelled = true;
+				OpenStreams.remove(cutter);
 				keepalive?.stop();
 				void iterator.return?.(undefined);
 				record(true);

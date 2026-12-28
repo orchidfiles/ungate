@@ -3,7 +3,9 @@ import { logger } from 'src/utils/logger';
 import { Requests } from '../database/requests';
 import { RequestHeuristics } from '../metrics/request-heuristics';
 
+import { OpenStreams } from './open-streams';
 import { DEFAULT_STREAM_TIMING } from './openai-stream-handler';
+import { ServerDraining } from './server-draining';
 import { SseKeepalive } from './sse-keepalive';
 
 import type { RequestContext, StreamResult } from '../types/proxy';
@@ -252,6 +254,14 @@ export class MiniMaxStreamHandler {
 				});
 				keepalive.start();
 
+				// Shutdown: the cancelled reader reads as done, and the code after the loop sends the terminal error.
+				let cut: ServerDraining | null = null;
+				const cutter = () => {
+					cut = new ServerDraining();
+					reader.cancel(cut).catch(() => {});
+				};
+				OpenStreams.add(cutter);
+
 				try {
 					while (true) {
 						if (cancelled) break;
@@ -357,6 +367,14 @@ export class MiniMaxStreamHandler {
 
 					if (cancelled) return;
 
+					// With a finish reason the answer is already complete and ends as usual.
+					if (cut && !sawDone && !finishReason) {
+						safeEnqueue(`data: ${JSON.stringify(OpenStreams.chatError())}\n\n`);
+						recordOutcome('minimax', 'aborted', (cut as ServerDraining).message);
+
+						return;
+					}
+
 					if (pendingTag) {
 						if (streamState === 'thinking') {
 							safeEnqueue(buildChunk(streamId, modelName, { reasoning_content: pendingTag }));
@@ -393,6 +411,7 @@ export class MiniMaxStreamHandler {
 						}
 					}
 				} finally {
+					OpenStreams.remove(cutter);
 					keepalive.stop();
 
 					if (!cancelled) {

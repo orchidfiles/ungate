@@ -38,6 +38,9 @@ export class ApiServer {
 	private startPromise: Promise<void> | null = null;
 	private restartInProgress = false;
 	private healthMisses = 0;
+	/** The API told to stop that has not exited yet; a new one starts only after `stoppingExit`. */
+	private stopping: cp.ChildProcess | null = null;
+	private stoppingExit: Promise<void> | null = null;
 
 	constructor(
 		private readonly context: vscode.ExtensionContext,
@@ -73,6 +76,8 @@ export class ApiServer {
 	async restart(): Promise<void> {
 		this.restartInProgress = true;
 		this.port = null;
+		// The old API keeps logging until it exits; its port must not be read from the buffer again.
+		this.stdoutBuffer = '';
 		await RuntimeStateStore.resetApiForRestart();
 		this.restartRequested = true;
 		await this.setStatus('stopped');
@@ -88,15 +93,15 @@ export class ApiServer {
 			return;
 		}
 
-		this.process.kill();
+		this.terminate(this.process, config.apiServer.drainTimeoutMs);
 	}
 
 	async stop(): Promise<void> {
 		this.stopHealthCheck();
 		if (this.process) {
 			this.shutDownDeliberately = true;
+			this.terminate(this.process, config.apiServer.drainTimeoutMs);
 		}
-		this.process?.kill();
 		this.process = null;
 		this.noClientsSince = null;
 
@@ -133,7 +138,41 @@ export class ApiServer {
 		}
 	}
 
+	/**
+	 * Asks `child` to stop: SIGTERM starts its drain, a second one after `drainMs` makes it cut open
+	 * streams, and SIGKILL ends a process whose event loop is blocked and never runs its handler.
+	 * With `drainMs` 0 the second SIGTERM follows at once, so an API that recovers ends its streams
+	 * properly before SIGKILL. Stopping the same child again only hurries it.
+	 */
+	private terminate(child: cp.ChildProcess, drainMs: number): void {
+		child.kill();
+
+		// Without a pid the spawn failed, and `exit` never comes.
+		if (this.stopping === child || child.pid === undefined) {
+			return;
+		}
+
+		// The second SIGTERM goes through a timer even without a delay: the OS may merge two sent back to back.
+		const timers = [
+			setTimeout(() => child.kill(), drainMs),
+			setTimeout(() => child.kill('SIGKILL'), drainMs + config.apiServer.killGraceMs)
+		];
+
+		this.stopping = child;
+		this.stoppingExit = new Promise((resolve) => {
+			child.once('exit', () => {
+				timers.forEach((timer) => clearTimeout(timer));
+				this.stopping = null;
+				this.stoppingExit = null;
+				resolve();
+			});
+		});
+	}
+
 	private async doStart(): Promise<void> {
+		// Two API processes at once would fight for the port, and the old one's exit would be taken for the new one's.
+		await this.stoppingExit;
+
 		if (this.isAutoStartBlocked()) {
 			return;
 		}
@@ -235,6 +274,11 @@ export class ApiServer {
 
 		for (const line of text.split('\n').filter((l) => l.trim())) {
 			this.callbacks.onLog(this.parseLogLevel(line), line);
+		}
+
+		// A stopping API still logs, and the buffer holds the port it no longer serves.
+		if (this.stopping) {
+			return;
 		}
 
 		const match = /localhost:(\d+)/.exec(this.stdoutBuffer);
@@ -462,7 +506,7 @@ export class ApiServer {
 
 		if (this.process) {
 			this.shutDownDeliberately = true;
-			this.process.kill();
+			this.terminate(this.process, 0);
 			this.process = null;
 		}
 

@@ -91,6 +91,10 @@ export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 		}
 	}
 
+	isTerminated(): boolean {
+		return this.stopped || this.streamError !== null;
+	}
+
 	finish(end: SseTapEnd): AnthropicStreamSummary {
 		if (this.streamError !== null) {
 			this.summary.stopReason = 'error';
@@ -100,6 +104,9 @@ export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 		} else if (end.kind === 'aborted') {
 			this.summary.stopReason = 'aborted';
 			this.summary.error = 'Client cancelled stream';
+		} else if (end.kind === 'cut') {
+			this.summary.stopReason = 'aborted';
+			this.summary.error = end.error.message;
 		} else if (end.kind === 'failed') {
 			this.summary.stopReason = 'error';
 			this.summary.error = `Upstream stream failed: ${String(end.error)}`;

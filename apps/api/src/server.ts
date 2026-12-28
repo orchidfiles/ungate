@@ -31,6 +31,7 @@ export async function startServer(): Promise<void> {
 
 	const app = Fastify({ logger: false, bodyLimit: BODY_LIMIT_BYTES });
 	app.decorate('config', config);
+	const shutdown = new ServerShutdown(app);
 
 	// Oversized bodies are rejected before any route runs. onError observes them without
 	// replacing Fastify's default handler, which preserves the standard 413 response.
@@ -72,7 +73,7 @@ export async function startServer(): Promise<void> {
 		}
 	}
 
-	ServerShutdown.onSignal(app, socketTransport);
+	shutdown.onSignal(socketTransport);
 
 	// Always print port to stdout — extension parses this to detect the running port.
 	// Uses globalThis.console to bypass quiet mode.

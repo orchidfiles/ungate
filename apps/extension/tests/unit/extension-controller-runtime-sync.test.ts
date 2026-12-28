@@ -26,6 +26,7 @@ interface MockTunnelManager {
 
 interface MockDashboard {
 	setPort: ReturnType<typeof vi.fn>;
+	setApiStatus: ReturnType<typeof vi.fn>;
 	sendTunnelState: ReturnType<typeof vi.fn>;
 	pushLog: ReturnType<typeof vi.fn>;
 	sendKeyFixState: ReturnType<typeof vi.fn>;
@@ -42,6 +43,7 @@ interface ExtensionControllerInternals {
 	bootstrapRuntime(): Promise<void>;
 	syncFromRuntimeState(): Promise<void>;
 	startApiAsLeaderIfNeeded(runtimeState: RuntimeState): void;
+	handleApiServerStatusChange(status: RuntimeState['api']['status']): void;
 	setCursorProviderByUser(enabled: boolean): Promise<void>;
 }
 
@@ -169,6 +171,7 @@ vi.mock('src/dashboard', () => {
 			sendCursorProviderState = vi.fn();
 			pushLog = vi.fn();
 			setPort = vi.fn();
+			setApiStatus = vi.fn();
 			sendTunnelState = vi.fn();
 			show = vi.fn();
 		}
@@ -281,6 +284,7 @@ function createController(windowId: string): {
 	};
 	const dashboard: MockDashboard = {
 		setPort: vi.fn(),
+		setApiStatus: vi.fn(),
 		sendTunnelState: vi.fn(),
 		pushLog: vi.fn(),
 		sendKeyFixState: vi.fn(),
@@ -866,6 +870,32 @@ describe('ExtensionController', () => {
 
 		expect(tooltip).toContain(tip);
 		expect(tooltip).not.toContain('OpenAI API Key:');
+	});
+
+	it('tells the dashboard of a window that does not lead about the shared api status', async () => {
+		const { controller, dashboard } = createController('window-b');
+		const runtimeState = createRuntimeState(['window-a', 'window-b'], null);
+		runtimeState.api.status = 'stopped';
+		runtimeReadMock.mockReturnValue(runtimeState);
+		runtimeGetLiveClientIdsMock.mockReturnValue(['window-a', 'window-b']);
+		runtimeGetLeaderWindowIdMock.mockReturnValue('window-a');
+
+		await getInternals(controller).syncFromRuntimeState();
+
+		expect(dashboard.setApiStatus).toHaveBeenCalledWith('stopped');
+	});
+
+	it('tells the dashboard of the leading window about every api status change at once', () => {
+		const { controller, dashboard } = createController('window-a');
+		runtimeReadMock.mockReturnValue(createRuntimeState(['window-a']));
+		runtimeGetLiveClientIdsMock.mockReturnValue(['window-a']);
+		runtimeGetLeaderWindowIdMock.mockReturnValue('window-a');
+		const internals = getInternals(controller);
+
+		internals.handleApiServerStatusChange('stopped');
+		internals.handleApiServerStatusChange('running');
+
+		expect(dashboard.setApiStatus.mock.calls).toEqual([['stopped'], ['running']]);
 	});
 
 	it('keeps the known local port when runtime state regresses to null', async () => {

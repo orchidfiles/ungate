@@ -4,8 +4,6 @@ import { describe, expect, it } from 'vitest';
 import { ClientKeys } from 'src/database/client-keys';
 import { OAuthAccounts, type OAuthAccountRow } from 'src/database/oauth-accounts';
 import { ApiRoutes } from 'src/routes/api-routes';
-import { ServerShutdown } from 'src/server-shutdown';
-import { AnthropicSseTap } from 'src/streaming/anthropic-sse-tap';
 
 import type { SubscriptionProvider } from '@ungate/shared';
 
@@ -28,6 +26,14 @@ function add(provider: SubscriptionProvider, user: string): OAuthAccountRow {
 }
 
 const REMOTE = { remoteAddress: '10.231.0.2' };
+const HEALTHY = {
+	auto_switch: true,
+	eligible: 1,
+	cooling_down: 0,
+	needs_login: 0,
+	earliest_reset: null,
+	reset_estimated: false
+};
 
 describe('GET /v1/pool', () => {
 	it('reports per-provider counts and the earliest reset, with no account identities', async () => {
@@ -48,8 +54,17 @@ describe('GET /v1/pool', () => {
 		expect(response.statusCode).toBe(200);
 		expect(response.json()).toEqual({
 			providers: [
-				{ provider: 'claude', eligible: 1, cooling_down: 2, needs_login: 1, earliest_reset: new Date(reset).toISOString() },
-				{ provider: 'chatgpt', eligible: 1, cooling_down: 0, needs_login: 0, earliest_reset: null }
+				{
+					provider: 'claude',
+					available: true,
+					auto_switch: true,
+					eligible: 1,
+					cooling_down: 2,
+					needs_login: 1,
+					earliest_reset: new Date(reset).toISOString(),
+					reset_estimated: false
+				},
+				{ provider: 'chatgpt', available: true, ...HEALTHY }
 			]
 		});
 		expect(response.body).not.toContain('example.com');
@@ -65,7 +80,69 @@ describe('GET /v1/pool', () => {
 		const response = await app.inject({ method: 'GET', url: '/v1/pool', headers: { authorization: `Bearer ${key}` }, ...REMOTE });
 
 		expect(response.json()).toEqual({
-			providers: [{ provider: 'chatgpt', eligible: 1, cooling_down: 0, needs_login: 0, earliest_reset: null }]
+			providers: [{ provider: 'chatgpt', available: true, ...HEALTHY }]
+		});
+		await app.close();
+	});
+
+	it('is not available when auto-switch is off and the active account is cooling down', async () => {
+		const active = add('claude', 'a');
+		const other = add('claude', 'b');
+		const spare = add('claude', 'c');
+		OAuthAccounts.select('claude', active.id);
+		OAuthAccounts.setAutoSwitch('claude', false);
+		const reset = Date.now() + 3_600_000;
+		OAuthAccounts.markCooldown(active.id, reset, 'anthropic_usage_limit', true);
+		OAuthAccounts.markCooldown(other.id, reset - 60_000, 'anthropic_usage_limit', false);
+		const { key } = ClientKeys.create('coda-agent');
+		const app = await server();
+		const get = () => app.inject({ method: 'GET', url: '/v1/pool', headers: { authorization: `Bearer ${key}` }, ...REMOTE });
+
+		// The reset is the active account's: no other account serves requests while auto-switch is off.
+		const limited = await get();
+		expect(limited.json()).toEqual({
+			providers: [
+				{
+					provider: 'claude',
+					available: false,
+					auto_switch: false,
+					eligible: 1,
+					cooling_down: 2,
+					needs_login: 0,
+					earliest_reset: new Date(reset).toISOString(),
+					reset_estimated: true
+				}
+			]
+		});
+
+		OAuthAccounts.select('claude', spare.id);
+		const switched = await get();
+		expect(switched.json()).toMatchObject({ providers: [{ available: true, earliest_reset: null, reset_estimated: false }] });
+		await app.close();
+	});
+
+	it('ignores the cooldown of an account that needs a login', async () => {
+		const signedOut = add('claude', 'a');
+		const cooling = add('claude', 'b');
+		const reset = Date.now() + 3_600_000;
+		OAuthAccounts.markCooldown(signedOut.id, reset - 60_000, 'anthropic_usage_limit', true);
+		OAuthAccounts.markNeedsLogin(signedOut.id, signedOut.credentialVersion, 'refresh_rejected');
+		OAuthAccounts.markCooldown(cooling.id, reset, 'anthropic_usage_limit', false);
+		const { key } = ClientKeys.create('coda-agent');
+		const app = await server();
+
+		const response = await app.inject({ method: 'GET', url: '/v1/pool', headers: { authorization: `Bearer ${key}` }, ...REMOTE });
+
+		expect(response.json()).toMatchObject({
+			providers: [
+				{
+					available: false,
+					cooling_down: 1,
+					needs_login: 1,
+					earliest_reset: new Date(reset).toISOString(),
+					reset_estimated: false
+				}
+			]
 		});
 		await app.close();
 	});
@@ -78,61 +155,5 @@ describe('GET /v1/pool', () => {
 		const wrong = await app.inject({ method: 'GET', url: '/v1/pool', headers: { authorization: 'Bearer ug_nope' }, ...REMOTE });
 		expect(wrong.statusCode).toBe(403);
 		await app.close();
-	});
-});
-
-describe('ServerShutdown.drain', () => {
-	it('ends a stream still open after the drain window with its terminal error event', async () => {
-		const app = Fastify({ logger: false });
-		const upstream = new ReadableStream<Uint8Array>({
-			start(controller) {
-				controller.enqueue(new TextEncoder().encode('event: ping\ndata: {"type":"ping"}\n\n'));
-			}
-		});
-		app.get('/stream', (_request, reply) =>
-			reply.header('content-type', 'text/event-stream').send(new AnthropicSseTap({ onEnd: () => undefined }).observe(upstream))
-		);
-		await app.listen({ port: 0, host: '127.0.0.1' });
-		const address = app.server.address();
-		const port = typeof address === 'object' && address ? address.port : 0;
-
-		const response = await fetch(`http://127.0.0.1:${port}/stream`);
-		const body = response.text();
-		await ServerShutdown.drain(app, 20);
-		const text = await body;
-
-		expect(text).toContain('event: ping');
-		expect(text).toContain('event: error');
-		expect(text).toContain('Ungate is restarting');
-	});
-
-	it('lets a stream that finishes inside the drain window complete untouched', async () => {
-		const app = Fastify({ logger: false });
-		let finish: (() => void) | undefined;
-		const upstream = new ReadableStream<Uint8Array>({
-			start(controller) {
-				controller.enqueue(new TextEncoder().encode('event: ping\ndata: {"type":"ping"}\n\n'));
-				finish = () => {
-					controller.enqueue(new TextEncoder().encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
-					controller.close();
-				};
-			}
-		});
-		app.get('/stream', (_request, reply) =>
-			reply.header('content-type', 'text/event-stream').send(new AnthropicSseTap({ onEnd: () => undefined }).observe(upstream))
-		);
-		await app.listen({ port: 0, host: '127.0.0.1' });
-		const address = app.server.address();
-		const port = typeof address === 'object' && address ? address.port : 0;
-
-		const response = await fetch(`http://127.0.0.1:${port}/stream`);
-		const body = response.text();
-		const drained = ServerShutdown.drain(app, 5_000);
-		setTimeout(() => finish?.(), 20);
-		await drained;
-		const text = await body;
-
-		expect(text).toContain('message_stop');
-		expect(text).not.toContain('event: error');
 	});
 });

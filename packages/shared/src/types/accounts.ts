@@ -7,12 +7,21 @@ export type PoolProviderName = 'claude' | 'chatgpt';
 /** One provider's account pool, counts only: no account identities. */
 export interface PoolProviderHealth {
 	provider: PoolProviderName;
-	/** Accounts a request could use now. */
+	/** A request sent now has an account to run on. */
+	available: boolean;
+	/** Off: only the active account serves requests, whatever `eligible` says. */
+	auto_switch: boolean;
+	/** Accounts neither cooling down nor waiting for a login. */
 	eligible: number;
 	cooling_down: number;
 	needs_login: number;
-	/** RFC 3339 time the earliest cooling-down account lifts, or null when none is cooling down. */
+	/**
+	 * RFC 3339 time the earliest cooldown lifts among the accounts that may serve requests (with
+	 * auto-switch off, the active one), or null when none of them is cooling down.
+	 */
 	earliest_reset: string | null;
+	/** The provider gave no reset time and `earliest_reset` is a guess; do not show it as exact. */
+	reset_estimated: boolean;
 }
 
 /** `GET /v1/pool`; providers with no saved accounts are omitted. */

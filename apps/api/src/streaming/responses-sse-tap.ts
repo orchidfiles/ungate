@@ -50,6 +50,10 @@ export class ResponsesSseTap implements SseTapReader<CodexStreamSummary> {
 		}
 	}
 
+	isTerminated(): boolean {
+		return Boolean(this.state.terminal);
+	}
+
 	/** Codex's own failure frame for a stream the upstream stopped feeding; Codex retries the turn. */
 	private cutFailedEvent(message: string): string {
 		const data = {
@@ -71,6 +75,9 @@ export class ResponsesSseTap implements SseTapReader<CodexStreamSummary> {
 		} else if (end.kind === 'aborted') {
 			summary.outcome = 'aborted';
 			summary.error = 'Client cancelled stream';
+		} else if (end.kind === 'cut') {
+			summary.outcome = 'aborted';
+			summary.error = end.error.message;
 		} else if (end.kind === 'failed') {
 			summary.outcome = 'failed';
 			summary.error = `Upstream stream failed: ${String(end.error)}`;

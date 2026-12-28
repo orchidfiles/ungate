@@ -10,10 +10,11 @@ export * from './helpers/utils';
 export * from './schemas';
 
 import type { DashboardPlacement } from './constants';
-import type { LogEntry, TunnelProvider, TunnelState } from './types';
+import type { ApiStatus, LogEntry, TunnelProvider, TunnelState } from './types';
 
 export type ExtensionToWebview =
 	| { type: 'port'; port: number | null }
+	| { type: 'api-status'; status: ApiStatus }
 	| { type: 'tunnel-status'; state: TunnelState }
 	| { type: 'key-fix-state'; enabled: boolean }
 	| { type: 'auto-tunnel-state'; enabled: boolean }

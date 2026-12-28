@@ -1,7 +1,10 @@
 import { Api } from '$shared/api';
 import { postExtensionMessage } from '$shared/vscode';
 
-import type { AppSettings } from '@ungate/shared/frontend';
+import type { AppSettings, ExtensionToWebview } from '@ungate/shared/frontend';
+
+/** Above the longest restart: the extension gives open streams 10 s and the exit 6 s, then the API starts. */
+const RESTART_TIMEOUT_MS = 30_000;
 
 interface SettingsStore {
 	readonly settings: AppSettings | null;
@@ -27,6 +30,26 @@ let restarting = $state(false);
 let statusMessage = $state<string | null>(null);
 let savedTimer: ReturnType<typeof setTimeout> | null = null;
 let restartTimer: ReturnType<typeof setTimeout> | null = null;
+/** The old API is reported as running until it stops, so `running` counts only after another status. */
+let wentDown = false;
+
+function handleMessage(event: MessageEvent): void {
+	const message = event.data as ExtensionToWebview;
+
+	if (!restarting || message.type !== 'api-status') {
+		return;
+	}
+
+	if (message.status === 'error') {
+		endRestart('Server failed to restart. Check the API logs.');
+	} else if (message.status !== 'running') {
+		wentDown = true;
+	} else if (wentDown) {
+		completeRestart();
+	}
+}
+
+window.addEventListener('message', handleMessage);
 
 function extractError(e: unknown): string {
 	if (e instanceof Error) {
@@ -83,6 +106,7 @@ async function saveAndRestart(update: Partial<AppSettings>): Promise<void> {
 	}
 
 	restarting = true;
+	wentDown = false;
 	statusMessage = 'Restarting server...';
 	postExtensionMessage({ type: 'restart-server' });
 
@@ -91,8 +115,8 @@ async function saveAndRestart(update: Partial<AppSettings>): Promise<void> {
 	}
 
 	restartTimer = setTimeout(() => {
-		completeRestart();
-	}, 2500);
+		endRestart('The server has not confirmed the restart. Check the API logs.');
+	}, RESTART_TIMEOUT_MS);
 }
 
 function resetStatus(): void {
@@ -100,9 +124,18 @@ function resetStatus(): void {
 	error = null;
 }
 
-function completeRestart(): void {
+function endRestart(message: string): void {
+	if (restartTimer) {
+		clearTimeout(restartTimer);
+		restartTimer = null;
+	}
+
 	restarting = false;
-	statusMessage = 'Server restarted';
+	statusMessage = message;
+}
+
+function completeRestart(): void {
+	endRestart('Server restarted');
 }
 
 export function getSettingsStore(): SettingsStore {

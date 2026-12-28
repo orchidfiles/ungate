@@ -1,14 +1,21 @@
 import { logger } from 'src/utils/logger';
 
-import { OpenStreams, ServerDraining } from './open-streams';
+import { OpenStreams } from './open-streams';
+import { ServerDraining } from './server-draining';
 
-/** How a tapped stream ended. */
-export type SseTapEnd = { kind: 'complete' } | { kind: 'aborted' } | { kind: 'failed'; error: unknown };
+/** How a tapped stream ended; `cut` means this server stopped, which is not an upstream failure. */
+export type SseTapEnd =
+	| { kind: 'complete' }
+	| { kind: 'aborted' }
+	| { kind: 'cut'; error: ServerDraining }
+	| { kind: 'failed'; error: unknown };
 
 /** Reads a provider's events as they pass and turns the end of the stream into a summary. */
 export interface SseTapReader<S> {
 	/** Decoded text in arrival order; events may be split across calls. */
 	read(text: string): void;
+	/** The provider's terminal event has passed; the client must not get another one after it. */
+	isTerminated(): boolean;
 	finish(end: SseTapEnd): S;
 }
 
@@ -74,8 +81,9 @@ export interface SseIdleWatchdog {
 export class SseTap<S> {
 	private readonly decoder = new TextDecoder();
 	private ended = false;
-	/** Rejects when shutdown cuts this stream; raced against every upstream read. */
-	private cutter: (cut: ServerDraining) => void = () => undefined;
+	/** Set when shutdown cut this stream; the cancelled upstream then reads as done. */
+	private cut: ServerDraining | null = null;
+	private cutter: () => void = () => undefined;
 
 	constructor(
 		private readonly reader: SseTapReader<S>,
@@ -85,10 +93,10 @@ export class SseTap<S> {
 
 	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
 		const upstream = body.getReader();
-		const cutRequested = new Promise<never>((_, reject) => {
-			this.cutter = reject;
-		});
-		cutRequested.catch(() => undefined);
+		this.cutter = () => {
+			this.cut = new ServerDraining();
+			void upstream.cancel(this.cut).catch(() => undefined);
+		};
 
 		if (this.watchdog) {
 			OpenStreams.add(this.cutter);
@@ -97,8 +105,15 @@ export class SseTap<S> {
 		return new ReadableStream<Uint8Array>({
 			pull: async (controller) => {
 				try {
-					const next = readWithin(upstream, this.watchdog?.idleTimeoutMs ?? 0);
-					const { done, value } = await Promise.race([next, cutRequested]);
+					const { done, value } = await readWithin(upstream, this.watchdog?.idleTimeoutMs ?? 0);
+
+					if (done && this.cut && !this.reader.isTerminated()) {
+						this.sendTerminalEvent(controller, OpenStreams.clientMessage);
+						this.end({ kind: 'cut', error: this.cut });
+						controller.close();
+
+						return;
+					}
 
 					if (done) {
 						// The blank line completes a last event the upstream left unterminated.
@@ -112,17 +127,10 @@ export class SseTap<S> {
 					controller.enqueue(value);
 					this.read(this.decoder.decode(value, { stream: true }));
 				} catch (error) {
-					if (this.watchdog && (error instanceof UpstreamIdle || error instanceof ServerDraining)) {
-						let message = 'Ungate is restarting; retry the request';
-
-						if (error instanceof UpstreamIdle) {
-							message = `Upstream stream stalled: ${error.message}`;
-						}
-
+					if (error instanceof UpstreamIdle) {
 						logger.error(`Cutting SSE stream: ${error.message}`);
 						void upstream.cancel(error).catch(() => undefined);
-						// A leading blank line closes any event the upstream left half-sent.
-						controller.enqueue(new TextEncoder().encode(`\n\n${this.watchdog.terminalEvent(message)}`));
+						this.sendTerminalEvent(controller, `Upstream stream stalled: ${error.message}`);
 						this.end({ kind: 'failed', error });
 						controller.close();
 
@@ -139,6 +147,13 @@ export class SseTap<S> {
 				return upstream.cancel(reason).catch(() => undefined);
 			}
 		});
+	}
+
+	/** A leading blank line closes any event the upstream left half-sent. */
+	private sendTerminalEvent(controller: ReadableStreamDefaultController<Uint8Array>, message: string): void {
+		if (this.watchdog) {
+			controller.enqueue(new TextEncoder().encode(`\n\n${this.watchdog.terminalEvent(message)}`));
+		}
 	}
 
 	private read(text: string): void {

@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http';
 
 import type { FastifyInstance } from 'fastify';
+import type { Socket } from 'node:net';
 
 /** How often a further address that is not on this machine yet is tried again. */
 const ABSENT_ADDRESS_RETRY_MS = 5000;
@@ -22,6 +23,8 @@ const ABSENT_ADDRESS_RETRY_MS = 5000;
 export class MultiHostListener {
 	private readonly extra: Server[] = [];
 	private readonly retries = new Set<NodeJS.Timeout>();
+	/** Connections of further addresses that sent no request yet; `server.close()` waits for them on Node 22 and 24. */
+	private readonly silent = new Set<Socket>();
 	private closed = false;
 
 	public constructor(
@@ -38,10 +41,19 @@ export class MultiHostListener {
 	public async listen(): Promise<void> {
 		const [first, ...rest] = this.hosts;
 
-		this.app.addHook('onClose', async () => {
+		let extraClosed: Promise<unknown> = Promise.resolve();
+
+		// Fastify runs onClose only after its own server has closed, so further addresses stop accepting in preClose.
+		// It must not wait for them: Fastify's own server stops accepting after this hook.
+		this.app.addHook('preClose', (done) => {
 			this.closed = true;
 			for (const timer of this.retries) clearTimeout(timer);
-			await Promise.all(this.extra.map((server) => new Promise((resolve) => server.close(resolve))));
+			extraClosed = Promise.all(this.extra.map((server) => new Promise((resolve) => server.close(resolve))));
+			for (const socket of this.silent) socket.destroy();
+			done();
+		});
+		this.app.addHook('onClose', async () => {
+			await extraClosed;
 		});
 
 		await this.app.listen({ port: this.port, host: first });
@@ -59,7 +71,14 @@ export class MultiHostListener {
 
 	private listenExtra(host: string): Promise<void> {
 		const main = this.app.server;
-		const server = createServer((request, response) => main.emit('request', request, response));
+		const server = createServer((request, response) => {
+			this.silent.delete(request.socket);
+			main.emit('request', request, response);
+		});
+		server.on('connection', (socket) => {
+			this.silent.add(socket);
+			socket.once('close', () => this.silent.delete(socket));
+		});
 		server.keepAliveTimeout = main.keepAliveTimeout;
 		server.requestTimeout = main.requestTimeout;
 		server.headersTimeout = main.headersTimeout;
