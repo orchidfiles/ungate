@@ -17,6 +17,7 @@ const knownSwitchReasons: Record<string, string> = {
 	first_account: 'first saved account selected automatically',
 	removed: 'previous active account was removed',
 	auto_recover: 'an available account was selected automatically',
+	auth: 'previous account had no working login',
 	cooling_down: 'previous account is cooling down after a usage limit',
 	needs_login: 'previous account needs to sign in again',
 	no_credentials: 'previous account had no usable login'

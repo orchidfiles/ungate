@@ -29,7 +29,7 @@ export interface AccountMetadata {
 export type LoginAccountSnapshot = OAuthAccountRow[];
 
 /** Why an account moved to needs-login. */
-export type NeedsLoginCause = 'no_refresh_token' | 'refresh_rejected' | 'auth_rejected_after_refresh';
+export type NeedsLoginCause = 'no_refresh_token' | 'refresh_rejected';
 
 /** Atomic read of the provider policy plus its active account, captured once per incoming request. */
 export interface AccountSelection {
@@ -372,14 +372,6 @@ export class OAuthAccounts {
 		logger.event('account_needs_login', { provider: changed[0].provider, accountId: id, cause });
 
 		return true;
-	}
-
-	/**
-	 * The provider still refused this account's credentials after they were refreshed: the grant
-	 * is dead, so the account needs sign-in. A stale generation (refreshed or re-signed since) is left alone.
-	 */
-	static markAuthFailed(id: string, credentialVersion: number): boolean {
-		return this.markNeedsLogin(id, credentialVersion, 'auth_rejected_after_refresh');
 	}
 
 	static updateCredentials(id: string, expectedVersion: number, credentials: AccountCredentials): OAuthAccountRow | undefined {

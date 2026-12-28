@@ -60,7 +60,10 @@ export type AccountFallbackOutcome<C> =
 	  }
 	/** No account in the pool had usable credentials and none was sent to — callers keep their 401. */
 	| { kind: 'no_credentials' }
-	/** Every candidate was usage-limited (or auto-switch is off): answer 429 locally. */
+	/**
+	 * Answer 429 locally: every candidate was usage-limited, the active one was and auto-switch is
+	 * off, or the tried accounts failed on their login while the rest are cooling down.
+	 */
 	| {
 			kind: 'limited';
 			message: string;
@@ -167,12 +170,9 @@ export class AccountFallback {
 			// `send` already refreshed once and retried on 401, so a 401 here means this account's
 			// credentials are unusable for now; another account may still serve the request.
 			if (sent.response.status === 401) {
+				// Never mark needs-login here, even after a successful refresh: during a provider-wide 401
+				// outage one request would sign out the whole pool. Only a rejected refresh token does that.
 				const refreshed = sent.credentials.credentialVersion !== credentials.credentialVersion;
-				// Rejected even with freshly refreshed credentials: the grant is dead. A refresh that
-				// failed (same generation) may be transient, so the account only rotates.
-				if (refreshed && sent.credentials.credentialVersion !== undefined) {
-					OAuthAccounts.markAuthFailed(account.id, sent.credentials.credentialVersion);
-				}
 				lastAuthFailure = {
 					accountId: account.id,
 					credentials: sent.credentials,
@@ -223,6 +223,12 @@ export class AccountFallback {
 
 		if (lastLimit) {
 			return this.limitedOutcome(provider, lastLimit, attempted.size);
+		}
+
+		const poolLimit = this.untriedPoolLimit(provider, attempted);
+
+		if (poolLimit) {
+			return this.limitedOutcome(provider, poolLimit, attempted.size, true);
 		}
 
 		if (lastAuthFailure) {
@@ -443,10 +449,34 @@ export class AccountFallback {
 		return undefined;
 	}
 
+	/**
+	 * Limit to report when every tried account failed on its login while others were skipped because
+	 * they are cooling down: the client then learns when to retry instead of getting a bare 401.
+	 */
+	private static untriedPoolLimit(provider: SubscriptionProvider, attempted: Set<string>): LimitRecord | undefined {
+		const lastTried = [...attempted].at(-1);
+
+		if (!lastTried || !OAuthAccounts.policy(provider).autoSwitch) {
+			return undefined;
+		}
+
+		const retryAt = OAuthAccounts.earliestCooldownEnd(provider);
+
+		if (retryAt === null) {
+			return undefined;
+		}
+
+		const cooling = OAuthAccounts.list(provider).find((row) => !row.needsLogin && row.cooldownUntil === retryAt);
+		const limit: LimitRecord = { accountId: lastTried, reason: cooling?.cooldownReason ?? 'cooling_down', headers: {} };
+
+		return limit;
+	}
+
 	private static limitedOutcome<C>(
 		provider: SubscriptionProvider,
 		last: LimitRecord,
-		attempts: number
+		attempts: number,
+		loginFailed = false
 	): AccountFallbackOutcome<C> {
 		const now = Date.now();
 		const label = PROVIDER_LABEL[provider];
@@ -460,6 +490,10 @@ export class AccountFallback {
 			retryAt = OAuthAccounts.earliestCooldownEnd(provider, now);
 			estimated = OAuthAccounts.list(provider).some((row) => row.cooldownUntil === retryAt && row.cooldownEstimated);
 			message = `All saved ${label} subscription accounts have reached their usage limit.`;
+
+			if (loginFailed) {
+				message = `No saved ${label} account is available: at least one was rejected or needs to sign in again, the rest have reached their usage limit.`;
+			}
 
 			if (retryAt) {
 				message += ` Earliest retry: ${this.describeTime(retryAt, estimated)}.`;

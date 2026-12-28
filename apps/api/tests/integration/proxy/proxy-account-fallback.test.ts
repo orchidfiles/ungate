@@ -422,7 +422,155 @@ describe('Claude account fallback (proxyRequest)', () => {
 		expect(policy.lastSwitchReason).toBe('auth');
 	});
 
-	it('a 401 that survives the refresh marks the account needs-login and rotates with reason auth', async () => {
+	it('active account needs login and the rest are cooling down → 429 with the earliest retry time', async () => {
+		const a = add('claude', 'a');
+		const b = add('claude', 'b');
+		const reset = Date.now() + 1_800_000;
+		OAuthAccounts.markNeedsLogin(a.id, a.credentialVersion, 'refresh_rejected');
+		OAuthAccounts.markCooldown(b.id, reset, 'usage_limit', false);
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(result.response.status).toBe(429);
+		expect(fetchMock).not.toHaveBeenCalled();
+		const retryAfter = Number(result.response.headers.get('retry-after'));
+		expect(retryAfter).toBeGreaterThan(1700);
+		expect(retryAfter).toBeLessThanOrEqual(1800);
+		const json: { error: { type: string; message: string } } = await result.response.json();
+		expect(json.error.type).toBe('rate_limit_error');
+		expect(json.error.message).toContain('needs to sign in again');
+		expect(json.error.message).toContain(new Date(reset).toISOString());
+	});
+
+	it('active account gets a 401 after refresh and the rest are cooling down → 429 with the earliest retry time', async () => {
+		const a = add('claude', 'a');
+		const b = add('claude', 'b');
+		OAuthAccounts.markCooldown(b.id, Date.now() + 1_800_000, 'usage_limit', false);
+		const seen: string[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				if (url.includes('/oauth/token')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ access_token: 'refreshed-a', refresh_token: 'refresh-a2', expires_in: 3600 }))
+					);
+				}
+
+				seen.push(authOf(init));
+
+				return Promise.resolve(
+					new Response('{"type":"error","error":{"type":"authentication_error","message":"revoked"}}', { status: 401 })
+				);
+			})
+		);
+
+		const result = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(result.response.status).toBe(429);
+		expect(seen).toEqual(['Bearer token-a', 'Bearer refreshed-a']);
+		const retryAfter = Number(result.response.headers.get('retry-after'));
+		expect(retryAfter).toBeGreaterThan(1700);
+		expect(retryAfter).toBeLessThanOrEqual(1800);
+		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(false);
+	});
+
+	it('429 after failed logins records the last tried account and the reason of the earliest reset', async () => {
+		add('claude', 'a');
+		const b = add('claude', 'b');
+		const c = add('claude', 'c');
+		const d = add('claude', 'd');
+		OAuthAccounts.markCooldown(b.id, Date.now() + 3_600_000, 'anthropic_usage_limit_7d', false);
+		OAuthAccounts.markCooldown(c.id, Date.now() + 1_800_000, 'anthropic_usage_limit_5h', false);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string) => {
+				if (url.includes('/oauth/token')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ access_token: 'refreshed', refresh_token: 'refresh-2', expires_in: 3600 }))
+					);
+				}
+
+				return Promise.resolve(
+					new Response('{"type":"error","error":{"type":"authentication_error","message":"revoked"}}', { status: 401 })
+				);
+			})
+		);
+
+		const result = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(result.response.status).toBe(429);
+		expect(result.context.telemetry).toEqual({
+			accountId: d.id,
+			attempts: 2,
+			rotationReason: 'anthropic_usage_limit_5h',
+			stopReason: 'error'
+		});
+	});
+
+	it('nothing active and the only account is cooling down → 401 without an upstream request', async () => {
+		const a = add('claude', 'a');
+		const b = add('claude', 'b');
+		OAuthAccounts.markCooldown(b.id, Date.now() + 1_800_000, 'usage_limit', false);
+		OAuthAccounts.remove('claude', a.id);
+		expect(OAuthAccounts.policy('claude')).toMatchObject({ activeAccountId: null, autoSwitch: true });
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(result.response.status).toBe(401);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('auto-switch off, active account needs login → 401 even while another account is cooling down', async () => {
+		const a = add('claude', 'a');
+		const b = add('claude', 'b');
+		OAuthAccounts.markNeedsLogin(a.id, a.credentialVersion, 'refresh_rejected');
+		OAuthAccounts.markCooldown(b.id, Date.now() + 1_800_000, 'usage_limit', false);
+		OAuthAccounts.setAutoSwitch('claude', false);
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(result.response.status).toBe(401);
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(a.id);
+	});
+
+	it('auto-switch off → a 401 stays on the active account', async () => {
+		const a = add('claude', 'a');
+		add('claude', 'b');
+		OAuthAccounts.setAutoSwitch('claude', false);
+		const seen: string[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				if (url.includes('/oauth/token')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ access_token: 'refreshed-a', refresh_token: 'refresh-a2', expires_in: 3600 }))
+					);
+				}
+
+				seen.push(authOf(init));
+
+				return Promise.resolve(
+					new Response('{"type":"error","error":{"type":"authentication_error","message":"revoked"}}', { status: 401 })
+				);
+			})
+		);
+
+		const result = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(result.response.status).toBe(401);
+		expect(seen).toEqual(['Bearer token-a', 'Bearer refreshed-a']);
+		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(a.id);
+		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(false);
+	});
+
+	it('a 401 with a rejected refresh marks the account needs-login, logs it and rotates', async () => {
 		const a = add('claude', 'a');
 		const b = add('claude', 'b');
 		const seen: string[] = [];
@@ -430,6 +578,38 @@ describe('Claude account fallback (proxyRequest)', () => {
 		vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
 			if (typeof line === 'string' && line.startsWith('{')) events.push(line);
 		});
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				if (url.includes('/oauth/token')) {
+					return Promise.resolve(new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 }));
+				}
+
+				seen.push(authOf(init));
+
+				return Promise.resolve(
+					authOf(init) === 'Bearer token-b'
+						? new Response('{"usage":{}}', { status: 200 })
+						: new Response('{"type":"error","error":{"type":"authentication_error","message":"expired"}}', { status: 401 })
+				);
+			})
+		);
+
+		const result = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(result.response.status).toBe(200);
+		expect(seen).toEqual(['Bearer token-a', 'Bearer token-b']);
+		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(true);
+		expect(OAuthAccounts.policy('claude')).toMatchObject({ activeAccountId: b.id, lastSwitchReason: 'auth' });
+		expect(events.map((line) => JSON.parse(line) as Record<string, unknown>)).toEqual([
+			{ event: 'account_needs_login', provider: 'claude', accountId: a.id, cause: 'refresh_rejected' }
+		]);
+	});
+
+	it('a 401 that survives the refresh rotates with reason auth and keeps the account signed in', async () => {
+		const a = add('claude', 'a');
+		const b = add('claude', 'b');
+		const seen: string[] = [];
 		vi.stubGlobal(
 			'fetch',
 			vi.fn((url: string, init?: RequestInit) => {
@@ -454,19 +634,14 @@ describe('Claude account fallback (proxyRequest)', () => {
 
 		expect(result.response.status).toBe(200);
 		expect(seen).toEqual(['Bearer token-a', 'Bearer refreshed-a', 'Bearer token-b']);
-		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(true);
+		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(false);
 		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(b.id);
 		expect(OAuthAccounts.policy('claude').lastSwitchReason).toBe('auth');
-		expect(events.map((line) => JSON.parse(line) as Record<string, unknown>)).toContainEqual({
-			event: 'account_needs_login',
-			provider: 'claude',
-			accountId: a.id,
-			cause: 'auth_rejected_after_refresh'
-		});
 	});
 
-	it('answers the upstream 401 when every account is rejected after refresh', async () => {
-		const a = add('claude', 'a');
+	it('answers the upstream 401 when every account is rejected after refresh, without signing any out', async () => {
+		add('claude', 'a');
+		add('claude', 'b');
 		vi.stubGlobal(
 			'fetch',
 			vi.fn((url: string) =>
@@ -483,7 +658,7 @@ describe('Claude account fallback (proxyRequest)', () => {
 		expect(result.response.status).toBe(401);
 		const json: unknown = await result.response.json();
 		expect(json).toEqual({ type: 'error', error: { type: 'authentication_error', message: 'OAuth token invalid: revoked' } });
-		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(true);
+		expect(OAuthAccounts.list('claude').map((account) => account.needsLogin)).toEqual([false, false]);
 	});
 
 	it('a failed refresh rotates without marking the account needs-login', async () => {
@@ -727,7 +902,7 @@ describe('ChatGPT Codex account fallback (OpenAiClient.proxy)', () => {
 
 		expect(result.response.status).toBe(200);
 		expect(seen).toEqual(['Bearer token-a', 'Bearer refreshed-a', 'Bearer token-b']);
-		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(true);
+		expect(OAuthAccounts.get(a.id)?.needsLogin).toBe(false);
 		expect(OAuthAccounts.policy('openai').activeAccountId).toBe(b.id);
 	});
 
