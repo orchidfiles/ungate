@@ -6,7 +6,6 @@ import { OAuthAccounts, PROVIDER_LABEL, type OAuthAccountRow } from '../database
 import { UsageFetcher } from '../usage/usage-fetcher';
 import { AccountUsageStore } from '../usage/usage-store';
 
-import { UpstreamHeadersTimeout } from './upstream-fetch';
 import { UsageLimitClassifier, type UsageLimitClassification } from './usage-limit-classifier';
 
 import type { SubscriptionProvider } from '@ungate/shared';
@@ -63,7 +62,7 @@ export type AccountFallbackOutcome<C> =
 			credentials: C;
 			accountId: string;
 			attempts: number;
-			/** Limit reason of the last account rotated away from, when the request was served by a fallback. */
+			/** Why the request last moved to another account, or `upstream_retry` when it was only repeated on its own. */
 			rotationReason: string | null;
 	  }
 	/** No account in the pool had usable credentials and none was sent to — callers keep their 401. */
@@ -76,6 +75,8 @@ export type AccountFallbackOutcome<C> =
 			kind: 'limited';
 			message: string;
 			reason: string;
+			/** `reason` for analytics, or `upstream_retry` when the request was only repeated on its own account. */
+			rotationReason: string;
 			/** Last account tried before giving up. */
 			accountId: string;
 			attempts: number;
@@ -88,6 +89,8 @@ interface Candidate {
 	account: OAuthAccountRow;
 	/** Policy revision observed when this account was selected; the CAS guard for the next switch. */
 	revision: number;
+	/** Used for this request only, without being the saved selection; moving off it changes no policy. */
+	borrowed?: boolean;
 }
 
 interface LimitRecord {
@@ -97,13 +100,16 @@ interface LimitRecord {
 	headers: Record<string, string>;
 }
 
-interface AuthFailure<C> {
+/** A failed upstream response kept in memory while other accounts are tried. */
+interface HeldAnswer<C> {
 	accountId: string;
 	credentials: C;
 	status: number;
 	headers: Headers;
 	body: string;
 }
+
+type LeftBehind<C> = { kind: 'answer'; answer: HeldAnswer<C> } | { kind: 'error'; error: unknown };
 
 /** Rotation reason for an account whose credentials cannot be used (needs login, removed, rejected after refresh). */
 const AUTH_ROTATION = 'auth';
@@ -128,12 +134,20 @@ const TRANSIENT_STATUSES = new Set([500, 502, 503, 504, 529]);
 /**
  * Pre-commit retry budget for transient failures: at most `maxRetries` extra attempts per request,
  * jittered exponential backoff from `baseDelayMs`, and no waits longer than `maxDelayMs` (a longer
- * `retry-after` is answered to the client instead of held open).
+ * `retry-after` is answered to the client instead of held open). No retry starts later than
+ * `maxElapsedMs` after the request came in: the client gets no bytes meanwhile, so the tunnel may
+ * drop it, and a slow failure may already have used up quota.
  */
-export const UPSTREAM_RETRY = { maxRetries: 2, baseDelayMs: 500, maxDelayMs: 10_000 };
+export const UPSTREAM_RETRY = { maxRetries: 2, baseDelayMs: 500, maxDelayMs: 10_000, maxElapsedMs: 20_000 };
+
+/** Recorded in analytics for a request repeated on the same account; no account change happened. */
+export const SAME_ACCOUNT_RETRY = 'upstream_retry';
 
 interface RetryBudget {
+	startedAt: number;
 	spent: number;
+	/** Retries that stayed on the account that failed. */
+	sameAccount: number;
 	/** Transient failures seen per account in this request. */
 	failures: Map<string, number>;
 }
@@ -150,7 +164,8 @@ export class AccountFallback {
 	 * auto-switch is on, the policy is CAS-switched to the next eligible account and the request is
 	 * retried there. An account whose credentials cannot be used (needs login, removed, no valid
 	 * token, or a 401 that survived the refresh retry) rotates the same way with reason `auth`.
-	 * Each account is tried at most once; cooldowns are never waited through.
+	 * Transient failures are retried within `UPSTREAM_RETRY`, first on the same account, then on a
+	 * borrowed one. Otherwise each account is tried at most once; cooldowns are never waited through.
 	 * No database transaction spans a network call.
 	 */
 	static async run<C extends PinnedCredentials>(options: AccountFallbackOptions<C>): Promise<AccountFallbackOutcome<C>> {
@@ -158,16 +173,18 @@ export class AccountFallback {
 		const inspect = options.inspect ?? ((response: Response) => this.inspectHttp(provider, response));
 		const attempted = new Set<string>();
 		let lastLimit: LimitRecord | undefined;
-		/** Why the request last moved off an account: a limit reason, or `auth`. */
+		/** Why the request last moved off an account: a limit reason, `auth` or `upstream_transient`. */
 		let lastRotation: string | null = null;
 		/** The last upstream 401, answered as-is when no account in the pool could serve the request. */
-		let lastAuthFailure: AuthFailure<C> | undefined;
-		const budget: RetryBudget = { spent: 0, failures: new Map() };
+		let lastAuthFailure: HeldAnswer<C> | undefined;
+		/** The transient failure of the last account the request moved off because of one. */
+		let leftBehind: LeftBehind<C> | undefined;
+		const budget: RetryBudget = { startedAt: Date.now(), spent: 0, sameAccount: 0, failures: new Map() };
 		let current = this.initialCandidate(provider);
 
 		while (current) {
 			options.signal?.throwIfAborted();
-			const { account, revision } = current;
+			const { account } = current;
 			attempted.add(account.id);
 			const fresh = OAuthAccounts.get(account.id, provider);
 
@@ -183,7 +200,7 @@ export class AccountFallback {
 				}
 
 				logger.log(`[accounts] ${provider} account ${account.id} unavailable (${unavailable}), skipping`);
-				current = this.advance(provider, revision, account.id, switchReason, attempted);
+				current = this.advance(provider, current, switchReason, attempted);
 				continue;
 			}
 
@@ -192,15 +209,22 @@ export class AccountFallback {
 			if (!credentials || (credentials.localAccountId !== undefined && credentials.localAccountId !== account.id)) {
 				lastRotation = AUTH_ROTATION;
 				logger.log(`[accounts] ${provider} account ${account.id} has no usable credentials, skipping`);
-				current = this.advance(provider, revision, account.id, AUTH_ROTATION, attempted);
+				current = this.advance(provider, current, AUTH_ROTATION, attempted);
 				continue;
 			}
 
 			options.signal?.throwIfAborted();
 			let sent: PinnedAttempt<C>;
+			let inspected: InspectedAttempt | undefined;
 
 			try {
 				sent = await options.send(credentials);
+				AccountUsageStore.recordHeaders(provider, account.id, sent.response.headers);
+
+				// Inspecting reads the start of a stream, so the connection can still drop here.
+				if (sent.response.status !== 401) {
+					inspected = await inspect(sent.response);
+				}
 			} catch (error) {
 				if (options.signal?.aborted || !this.isTransportFailure(error)) {
 					throw error;
@@ -214,6 +238,7 @@ export class AccountFallback {
 
 				if (retry.next.account.id !== account.id) {
 					lastRotation = TRANSIENT_ROTATION;
+					leftBehind = { kind: 'error', error };
 				}
 
 				await this.sleep(retry.delayMs, options.signal);
@@ -221,28 +246,18 @@ export class AccountFallback {
 				continue;
 			}
 
-			AccountUsageStore.recordHeaders(provider, account.id, sent.response.headers);
-
 			// `send` already refreshed once and retried on 401, so a 401 here means this account's
 			// credentials are unusable for now; another account may still serve the request.
-			if (sent.response.status === 401) {
+			if (!inspected) {
 				// Never mark needs-login here, even after a successful refresh: during a provider-wide 401
 				// outage one request would sign out the whole pool. Only a rejected refresh token does that.
 				const refreshed = sent.credentials.credentialVersion !== credentials.credentialVersion;
-				lastAuthFailure = {
-					accountId: account.id,
-					credentials: sent.credentials,
-					status: sent.response.status,
-					headers: this.sanitizeHeaders(sent.response.headers),
-					body: await this.readBounded(sent.response)
-				};
+				lastAuthFailure = await this.hold(sent.response, account.id, sent.credentials);
 				lastRotation = AUTH_ROTATION;
 				logger.log(`[accounts] ${provider} account ${account.id} rejected (401${refreshed ? ' after refresh' : ''}), skipping`);
-				current = this.advance(provider, revision, account.id, AUTH_ROTATION, attempted);
+				current = this.advance(provider, current, AUTH_ROTATION, attempted);
 				continue;
 			}
-
-			const inspected = await inspect(sent.response);
 
 			const transient = this.transientFailure(inspected, sent.response.status);
 
@@ -250,12 +265,13 @@ export class AccountFallback {
 				const retry = this.planRetry(provider, current, transient, sent.response.headers, budget, attempted);
 
 				if (retry) {
-					await this.release(sent.response);
-					await this.release(inspected.response);
-
 					if (retry.next.account.id !== account.id) {
 						lastRotation = TRANSIENT_ROTATION;
+						leftBehind = { kind: 'answer', answer: await this.hold(inspected.response, account.id, sent.credentials) };
 					}
+
+					await this.release(sent.response);
+					await this.release(inspected.response);
 
 					await this.sleep(retry.delayMs, options.signal);
 					current = retry.next;
@@ -273,8 +289,8 @@ export class AccountFallback {
 					response: inspected.response,
 					credentials: sent.credentials,
 					accountId: account.id,
-					attempts: attempted.size,
-					rotationReason: attempted.size > 1 ? lastRotation : null
+					attempts: attempted.size + budget.sameAccount,
+					rotationReason: this.rotationReason(attempted, lastRotation, budget)
 				};
 
 				return served;
@@ -293,34 +309,71 @@ export class AccountFallback {
 			logger.log(
 				`[accounts] ${provider} account ${account.id} usage limit (${limit.reason}); cooldown until ${this.describeTime(until, limit.estimated)}`
 			);
-			current = this.advance(provider, revision, account.id, limit.reason, attempted);
+			current = this.advance(provider, current, limit.reason, attempted);
 		}
 
-		if (lastLimit) {
-			return this.limitedOutcome(provider, lastLimit, attempted.size);
+		const attempts = attempted.size + budget.sameAccount;
+
+		// The account left behind is neither limited nor signed out, so a limit or login failure on
+		// the accounts tried after it must not hide that the request can simply be sent again.
+		if (leftBehind?.kind === 'error') {
+			throw leftBehind.error;
 		}
 
-		const poolLimit = this.untriedPoolLimit(provider, attempted);
-
-		if (poolLimit) {
-			return this.limitedOutcome(provider, poolLimit, attempted.size, true);
+		if (!leftBehind && lastLimit) {
+			return this.limitedOutcome(provider, lastLimit, attempted, budget);
 		}
 
-		if (lastAuthFailure) {
-			const { body, status, headers, credentials, accountId } = lastAuthFailure;
-			const rejected: AccountFallbackOutcome<C> = {
+		if (!leftBehind) {
+			const poolLimit = this.untriedPoolLimit(provider, attempted);
+
+			if (poolLimit) {
+				return this.limitedOutcome(provider, poolLimit, attempted, budget, true);
+			}
+		}
+
+		const held = leftBehind?.answer ?? lastAuthFailure;
+
+		if (held) {
+			const { body, status, headers, credentials, accountId } = held;
+			const answered: AccountFallbackOutcome<C> = {
 				kind: 'response',
 				response: new Response(body, { status, headers }),
 				credentials,
 				accountId,
-				attempts: attempted.size,
-				rotationReason: attempted.size > 1 ? lastRotation : null
+				attempts,
+				rotationReason: this.rotationReason(attempted, lastRotation, budget)
 			};
 
-			return rejected;
+			return answered;
 		}
 
 		return NO_CREDENTIALS;
+	}
+
+	/** Reads a failed response into memory so it can be answered later if no other account serves the request. */
+	private static async hold<C>(response: Response, accountId: string, credentials: C): Promise<HeldAnswer<C>> {
+		const held: HeldAnswer<C> = {
+			accountId,
+			credentials,
+			status: response.status,
+			headers: this.sanitizeHeaders(response.headers),
+			body: await this.readBounded(response)
+		};
+
+		return held;
+	}
+
+	private static rotationReason(attempted: Set<string>, lastRotation: string | null, budget: RetryBudget): string | null {
+		if (attempted.size > 1) {
+			return lastRotation;
+		}
+
+		if (budget.sameAccount > 0) {
+			return SAME_ACCOUNT_RETRY;
+		}
+
+		return null;
 	}
 
 	private static unavailableReason(account: OAuthAccountRow | undefined): string {
@@ -453,10 +506,10 @@ export class AccountFallback {
 	/**
 	 * Where to retry a transient upstream failure before anything was committed, after waiting
 	 * `delayMs` (the upstream's `retry-after`, else jittered exponential backoff). The first failure
-	 * on an account retries that account; a second one moves the request to the next eligible
-	 * account through the usual CAS switch, without cooling the failing account down. Undefined
-	 * when the budget is spent, no account is left, or the upstream asks for a longer wait than a
-	 * request should hold.
+	 * on an account retries that account; a second one borrows the next eligible account for this
+	 * request only, so a provider outage neither changes the saved selection nor cools anything
+	 * down. Undefined when the budget or the time window is spent, no account is left, or the
+	 * upstream asks for a longer wait than a request should hold.
 	 */
 	private static planRetry(
 		provider: SubscriptionProvider,
@@ -477,14 +530,25 @@ export class AccountFallback {
 
 			return undefined;
 		}
-		const { account, revision } = current;
+
+		const backoff = UPSTREAM_RETRY.baseDelayMs * 2 ** budget.spent;
+		const delayMs = hinted ?? Math.round(backoff / 2 + Math.random() * (backoff / 2));
+		const elapsed = Date.now() - budget.startedAt;
+
+		if (elapsed + delayMs > UPSTREAM_RETRY.maxElapsedMs) {
+			logger.log(`[accounts] ${provider} transient failure (${why}) after ${elapsed}ms; too late to retry`);
+
+			return undefined;
+		}
+
+		const { account } = current;
 		const failures = (budget.failures.get(account.id) ?? 0) + 1;
 		budget.failures.set(account.id, failures);
 		// Another account may sit on a healthier path; with none left, the same account is retried.
 		let next: Candidate | undefined;
 
 		if (failures >= 2) {
-			next = this.advance(provider, revision, account.id, TRANSIENT_ROTATION, attempted);
+			next = this.borrow(provider, current, attempted);
 		}
 
 		if (!next) {
@@ -494,12 +558,11 @@ export class AccountFallback {
 				return undefined;
 			}
 
-			next = { account: fresh, revision };
+			next = { ...current, account: fresh };
+			budget.sameAccount++;
 		}
 
 		budget.spent++;
-		const backoff = UPSTREAM_RETRY.baseDelayMs * 2 ** (budget.spent - 1);
-		const delayMs = hinted ?? Math.round(backoff / 2 + Math.random() * (backoff / 2));
 		logger.log(
 			`[accounts] ${provider} transient failure on ${account.id} (${why}); retrying on ${next.account.id} in ${delayMs}ms`
 		);
@@ -555,9 +618,9 @@ export class AccountFallback {
 		return Math.max(0, date - Date.now());
 	}
 
-	/** Network-level failure of the upstream call (fetch rejects with TypeError) or a time-to-headers timeout. */
+	/** Network-level failure of the upstream call: `fetch` and body reads reject with TypeError. */
 	private static isTransportFailure(error: unknown): boolean {
-		return error instanceof TypeError || error instanceof UpstreamHeadersTimeout;
+		return error instanceof TypeError;
 	}
 
 	/** Rejects as soon as `signal` aborts, so a cancelled client does not hold a retry. */
@@ -599,21 +662,54 @@ export class AccountFallback {
 	}
 
 	/**
-	 * Next account for this request after `failedId` failed, or undefined to stop. Never overrides
-	 * a newer selection: if the CAS loses (manual pick or another request switched first), the
-	 * request follows the current selection when it is an untried eligible account.
+	 * An untried account for this request only; the saved selection stays as it is. A selection
+	 * that changed meanwhile (manual pick or another request) is followed first.
+	 */
+	private static borrow(provider: SubscriptionProvider, failed: Candidate, attempted: Set<string>): Candidate | undefined {
+		const { policy, account: active } = OAuthAccounts.selection(provider);
+
+		if (!policy.autoSwitch) {
+			return undefined;
+		}
+
+		if (active && !attempted.has(active.id) && OAuthAccounts.isEligible(active)) {
+			const followed: Candidate = { account: active, revision: policy.revision };
+
+			return followed;
+		}
+
+		const next = OAuthAccounts.nextEligible(provider, failed.account.id, attempted);
+
+		if (!next) {
+			return undefined;
+		}
+
+		const borrowed: Candidate = { account: next, revision: policy.revision, borrowed: true };
+
+		return borrowed;
+	}
+
+	/**
+	 * Next account for this request after `failed`, or undefined to stop. Never overrides a newer
+	 * selection: if the CAS loses (manual pick or another request switched first), the request
+	 * follows the current selection when it is an untried eligible account.
 	 */
 	private static advance(
 		provider: SubscriptionProvider,
-		revision: number,
-		failedId: string,
+		failed: Candidate,
 		reason: string,
 		attempted: Set<string>
 	): Candidate | undefined {
+		if (failed.borrowed) {
+			return this.borrow(provider, failed, attempted);
+		}
+
 		if (!OAuthAccounts.policy(provider).autoSwitch) {
 			return undefined;
 		}
 
+		const { revision } = failed;
+		const failedId = failed.account.id;
 		const next = OAuthAccounts.switchToNextEligible(provider, revision, failedId, reason, attempted);
 		const after = OAuthAccounts.selection(provider);
 
@@ -666,7 +762,8 @@ export class AccountFallback {
 	private static limitedOutcome<C>(
 		provider: SubscriptionProvider,
 		last: LimitRecord,
-		attempts: number,
+		attempted: Set<string>,
+		budget: RetryBudget,
 		loginFailed = false
 	): AccountFallbackOutcome<C> {
 		const now = Date.now();
@@ -720,8 +817,9 @@ export class AccountFallback {
 			kind: 'limited',
 			message,
 			reason: last.reason,
+			rotationReason: this.rotationReason(attempted, last.reason, budget) ?? last.reason,
 			accountId: last.accountId,
-			attempts,
+			attempts: attempted.size + budget.sameAccount,
 			retryAt,
 			estimated,
 			headers

@@ -234,6 +234,24 @@ describe('Analytics.getInsights', () => {
 		expect(insights.models[0]).toMatchObject({ mappingId: 'gpt-fast', requests: 2 });
 	});
 
+	it('lists same-account retries among the reasons without counting them as rotations', () => {
+		seedAccounts();
+		row(0, { accountId: 'acct-a', attempts: 2, rotationReason: 'upstream_retry' });
+		row(1, { accountId: 'acct-b', attempts: 3, rotationReason: 'upstream_transient' });
+		row(2, { accountId: 'acct-b', attempts: 2 });
+		row(3, { source: 'cursor', accountId: 'acct-a', attempts: 2, rotationReason: 'tool_args_repair' });
+
+		const insights = Analytics.getInsights('day', BASE - 60_000, BASE + 3_600_000);
+
+		expect(insights.totals.rotatedRequests).toBe(2);
+		expect(insights.rotation.series.map((point) => point.rotated)).toEqual([2]);
+		expect(insights.accounts.find((account) => account.accountId === 'acct-a')!.rotatedIn).toBe(0);
+		expect(insights.accounts.find((account) => account.accountId === 'acct-b')!.rotatedIn).toBe(2);
+		expect(insights.rotation.byReason).toHaveLength(4);
+		expect(insights.rotation.byReason).toContainEqual({ key: 'upstream_retry', count: 1 });
+		expect(insights.rotation.byReason).toContainEqual({ key: 'tool_args_repair', count: 1 });
+	});
+
 	it('counts rotation reasons only inside the period', () => {
 		const limited: Partial<RequestRecord> = { source: 'error', stopReason: 'error', error: 'limit', attempts: 1 };
 		row(-600, { ...limited, rotationReason: 'seven_day' });

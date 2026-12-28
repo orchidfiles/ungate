@@ -311,7 +311,7 @@ class AnthropicClient {
 					telemetry: {
 						accountId: outcome.accountId,
 						attempts: outcome.attempts,
-						rotationReason: outcome.reason,
+						rotationReason: outcome.rotationReason,
 						stopReason: 'error'
 					}
 				};

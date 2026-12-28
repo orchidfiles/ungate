@@ -42,7 +42,10 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 `AccountFallback.run` in `src/proxy/account-fallback.ts` sends a request through the saved Claude or ChatGPT accounts; `UsageLimitClassifier` decides what counts as a limit.
 
 - Only an exhausted subscription limit, an active account still in cooldown from one, or an account whose credentials cannot be used starts rotation, and only with auto-switch on. Ordinary 429 throttling and a rejected `overage` window alone do not rotate or set a cooldown.
-- Network errors, 500/502/503/504/529 and an early SSE `overloaded_error`, `api_error` or `server_error` are retried before output, up to `UPSTREAM_RETRY.maxRetries` times. A second failure on one account moves to the next one with reason `upstream_transient` and sets no cooldown.
+- Network errors, 500/502/503/504/529 and an early SSE `overloaded_error`, `api_error` or `server_error` are retried before output, within the limits of `UPSTREAM_RETRY`. A second failure on one account borrows the next one for this request only: the saved selection, `lastSwitchReason` and cooldowns stay as they are. If the borrowed account is limited or signed out, the client gets the original failure, not a 429 or 401.
+- `UpstreamHeadersTimeout` is never retried: the client has already waited too long, and the slow request may have used quota.
+- The client gets no bytes until the request is committed, so keep `UPSTREAM_RETRY.maxElapsedMs` + `HEADERS_TIMEOUT_MS.stream` + `SSE_GATE_MAX_MS` (20 + 90 + 10 s) under the 125 s after which Cursor aborts. Raising one of them means lowering another.
+- `attempts` in analytics counts every try, including the same account. A request repeated only on its own account (`upstream_retry`, `tool_args_repair`) does not count as a rotation; add a new reason of this kind to `ROTATED` in `src/database/insights.ts`.
 - An account that needs login, was removed, has no valid token, or still gets a 401 after the refresh retry rotates with reason `auth`. When every tried account failed on its login, the client gets a 429 with the earliest reset if auto-switch is on and another account is cooling down, otherwise a 401. With no active account to try, it is always a 401. Only a rejected or missing refresh token marks an account needs-login. A 401 from the model endpoint never does, even after a successful refresh: during a provider-wide outage one request would sign out the whole pool.
 - `SsePrecommitGate` can retry on another account only before output starts. Once text or a tool call has started, a limit sets the cooldown but the request is not replayed.
 - Account switches compare the policy revision, so a manual selection made during a request wins over the automatic one.
@@ -80,7 +83,9 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 
 ## Streaming
 
-- Cursor aborts a completion after about 125 s without a chunk. Codex and MiniMax streams send an empty chunk after 15 s of silence through `SseKeepalive`; call `touch()` on every chunk sent. The Claude stream has its own timer because it also enforces an upstream idle timeout.
+- Cursor aborts a completion after about 125 s without a chunk. Codex and MiniMax streams send an empty chunk after 15 s of silence through `SseKeepalive`; call `touch()` on every chunk sent. The Claude chat stream sends keepalives from its own timer in `OpenAIStreamHandler`.
+- An upstream that sends no bytes for `UPSTREAM_IDLE_TIMEOUT_MS` (180 s) is cut through `readWithin` in Claude and ChatGPT chat, `/v1/messages` and `/v1/responses`. MiniMax streams have no such limit.
+- Node's `fetch` has its own 300 s limits on waiting for headers and on silence in the body. Both reject with a `TypeError`, which `AccountFallback` treats as a network failure, so keep our timeouts below 300 s.
 - Codex and MiniMax tool calls are withheld until the upstream finishes successfully, so Cursor never runs a half-received call. An interrupted stream ends with `finish_reason: length`.
 
 ## ChatGPT Codex

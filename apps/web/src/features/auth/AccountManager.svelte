@@ -206,7 +206,8 @@ async function copyLoginLink(): Promise<void> {
 			</label>
 			<p class="text-xs text-surface-400">
 				When the active account reaches a usage limit or its login stops working, Ungate moves new requests to the next available
-				saved account and keeps using it. Responses already being streamed are not moved.
+				saved account and keeps using it. After repeated provider errors, only the affected request goes through another account.
+				Responses already being streamed are not moved.
 			</p>
 			{#if store.policy?.lastSwitchReason}
 				<p class="text-xs text-surface-400">

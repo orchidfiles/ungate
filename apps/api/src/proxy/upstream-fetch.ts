@@ -9,8 +9,9 @@ export class UpstreamHeadersTimeout extends Error {
 /**
  * Longest wait for response headers. A stream sends its headers before the model starts work; a
  * buffered (non-stream) reply sends them only when the whole answer is ready, so it gets longer.
+ * Node's `fetch` gives up on headers after 300 s by itself, so a larger value has no effect.
  */
-export const HEADERS_TIMEOUT_MS = { stream: 90_000, buffered: 600_000 } as const;
+export const HEADERS_TIMEOUT_MS = { stream: 90_000, buffered: 290_000 } as const;
 
 /**
  * `fetch` that fails with `UpstreamHeadersTimeout` when no headers arrive within `timeoutMs`. The

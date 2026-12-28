@@ -1,3 +1,6 @@
+import { SAME_ACCOUNT_RETRY } from '../proxy/account-fallback';
+import { TOOL_ARGS_REPAIR_REASON } from '../streaming/cursor-stream-handler';
+
 import { InsightsStats } from './insights-stats';
 import { RequestCost } from './request-cost';
 
@@ -37,6 +40,12 @@ const TURN_BINS: { key: string; max: number }[] = [
 
 /** Rows written after migration `_0013` carry `stop_reason`; older rows are "not tracked". */
 const TRACKED = 'stop_reason IS NOT NULL';
+
+/**
+ * Served after moving to another account. A retry or a tool-argument repair on the same account also
+ * has `attempts > 1` but is not a rotation; rows without a reason still count as one.
+ */
+const ROTATED = `attempts > 1 AND COALESCE(rotation_reason, '') NOT IN ('${SAME_ACCOUNT_RETRY}', '${TOOL_ARGS_REPAIR_REASON}')`;
 
 /** Rows with a known prompt size; failed and early-cancelled requests are stored with 0 input tokens. */
 const MEASURED = "source != 'error' AND input_tokens > 0";
@@ -161,7 +170,7 @@ export class UsageInsightsQuery {
 				SUM(CASE WHEN ${TRACKED} THEN 1 ELSE 0 END) AS tracked,
 				SUM(CASE WHEN cache_reported = 1 THEN cache_read_tokens ELSE 0 END) AS cacheRead,
 				SUM(CASE WHEN cache_reported = 1 THEN input_tokens ELSE 0 END) AS cacheInput,
-				SUM(CASE WHEN attempts > 1 THEN 1 ELSE 0 END) AS rotated,
+				SUM(CASE WHEN ${ROTATED} THEN 1 ELSE 0 END) AS rotated,
 				SUM(COALESCE(tool_call_count, 0)) AS toolCalls
 			FROM requests WHERE ${this.where()}
 		`);
@@ -231,7 +240,7 @@ export class UsageInsightsQuery {
 				SUM(CASE WHEN NOT ${RequestCost.unknownCondition('r')} THEN r.estimated_cost END) AS estimatedCost,
 				SUM(CASE WHEN ${RequestCost.unknownCondition('r')} THEN 1 ELSE 0 END) AS unknownCostRequests,
 				SUM(CASE WHEN r.source = 'error' THEN 1 ELSE 0 END) AS errors,
-				SUM(CASE WHEN r.attempts > 1 THEN 1 ELSE 0 END) AS rotatedIn,
+				SUM(CASE WHEN ${ROTATED} THEN 1 ELSE 0 END) AS rotatedIn,
 				MAX(r.timestamp) AS lastUsed
 			FROM requests r LEFT JOIN oauth_accounts a ON a.id = r.account_id
 			WHERE r.account_id IS NOT NULL AND r.timestamp >= @since AND r.timestamp <= @until
@@ -267,7 +276,7 @@ export class UsageInsightsQuery {
 	private rotationSeries(): RotationPoint[] {
 		return this.all<RotationPoint>(`
 			SELECT ${this.bucketSql()} AS bucket,
-				SUM(CASE WHEN attempts > 1 THEN 1 ELSE 0 END) AS rotated,
+				SUM(CASE WHEN ${ROTATED} THEN 1 ELSE 0 END) AS rotated,
 				SUM(CASE WHEN source = 'error' THEN 1 ELSE 0 END) AS errors,
 				SUM(CASE WHEN continuation = 1 THEN 1 ELSE 0 END) AS continuations,
 				COUNT(*) AS requests
