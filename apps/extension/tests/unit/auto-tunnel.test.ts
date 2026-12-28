@@ -206,7 +206,7 @@ describe('AutoTunnel with the Cursor proxy on', () => {
 
 		expect(mocks.clipboardWriteMock).not.toHaveBeenCalled();
 		expect(mocks.showInfoMock).not.toHaveBeenCalled();
-		expect(deps.ensureKeyEnabled).not.toHaveBeenCalled();
+		expect(deps.enableKeyIfAutoFixOn).not.toHaveBeenCalled();
 		expect(mocks.state?.autoTunnel.lastAppliedUrl).toBeNull();
 
 		state.cursorProxy.enabled = false;
