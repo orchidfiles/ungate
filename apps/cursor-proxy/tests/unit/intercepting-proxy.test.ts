@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { connect as connectHttp2, createServer as createHttp2Server, type Http2Server } from 'node:http2';
 import { request as httpsRequest } from 'node:https';
-import { createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net';
+import { connect as connectTcp, createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect as connectTls } from 'node:tls';
@@ -28,7 +28,9 @@ const requestId = ProtobufWire.encodeBytes(2, ProtobufWire.encodeString(1, 'requ
 
 describe('InterceptingProxy', () => {
 	const getCredentials = vi.fn<UngateEndpoint['getCredentials']>();
+	const hasClaudeAccount = vi.fn<UngateEndpoint['hasClaudeAccount']>();
 	const patch = vi.fn<(response: Buffer) => Buffer>();
+	const write = vi.fn<(line: string | Uint8Array) => boolean>(() => true);
 	let responseBody = '';
 	let directory = '';
 	let proxyPort = 0;
@@ -102,7 +104,6 @@ describe('InterceptingProxy', () => {
 	};
 
 	beforeAll(async () => {
-		vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
 		directory = mkdtempSync(join(tmpdir(), 'intercepting-proxy-test-'));
 		upstreamServer = createHttp2Server((request, response) => {
 			const chunks: Buffer[] = [];
@@ -124,7 +125,7 @@ describe('InterceptingProxy', () => {
 			responsePatchers: new Map([[patchedPath, { patch }]]),
 			agentPath: '/agent.v1.AgentService/Run',
 			appendPath,
-			endpoint: { getCredentials } as unknown as UngateEndpoint,
+			endpoint: { getCredentials, hasClaudeAccount } as unknown as UngateEndpoint,
 			certificate: new CertificateAuthority(directory, [host]).getServerCertificate()
 		});
 		await proxy.listen(proxyPort);
@@ -138,8 +139,61 @@ describe('InterceptingProxy', () => {
 
 	beforeEach(() => {
 		received = [];
+		write.mockClear();
+		// The shared Vitest config resets mocks before every test, so a spy set once in `beforeAll` would be lost.
+		vi.spyOn(process.stdout, 'write').mockImplementation((line) => write(line));
 		getCredentials.mockReset();
 		getCredentials.mockResolvedValue({ apiKey: 'key', baseUrl: 'https://tunnel.example/v1' });
+		hasClaudeAccount.mockReset();
+		hasClaudeAccount.mockResolvedValue(true);
+	});
+
+	it.each(['destroy', 'end'] as const)('notices at once that the client closed before TLS with %s', async (close) => {
+		const socket = await openTunnel();
+		socket[close]();
+
+		await vi.waitFor(() => expect(write).toHaveBeenCalled());
+		expect(write.mock.calls.map(([line]) => JSON.parse(String(line)) as unknown)).toEqual([
+			{ level: 'info', message: '[proxy] client closed the connection before TLS was established' }
+		]);
+	});
+
+	it('logs an error when the client rejects the certificate', async () => {
+		const socket = await openTunnel();
+		const secure = connectTls({ socket, servername: host, minVersion: 'TLSv1.3' });
+		secure.on('error', () => secure.destroy());
+
+		await vi.waitFor(() => expect(write).toHaveBeenCalled());
+		expect(write.mock.calls.map(([line]) => JSON.parse(String(line)) as unknown)).toEqual([
+			{
+				level: 'error',
+				message: '[proxy] client closed the connection during the TLS handshake, it may not trust the certificate'
+			}
+		]);
+	});
+
+	it('counts handshake bytes that arrive together with CONNECT', async () => {
+		const socket = connectTcp(proxyPort, '127.0.0.1');
+		const unfinishedHello = Buffer.from([22, 3, 1, 2, 0, 1]);
+		socket.write(Buffer.concat([Buffer.from(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}\r\n\r\n`), unfinishedHello]));
+		await new Promise((resolve) => socket.once('data', resolve));
+		socket.destroy();
+
+		await vi.waitFor(() => expect(write).toHaveBeenCalled());
+		expect(JSON.parse(String(write.mock.calls[0][0]))).toMatchObject({ level: 'error' });
+	});
+
+	it('logs a failed TLS handshake as an error', async () => {
+		const socket = await openTunnel();
+		socket.on('error', () => socket.destroy());
+		socket.write('not a TLS handshake');
+
+		await vi.waitFor(() => expect(write).toHaveBeenCalled());
+		socket.destroy();
+		expect(JSON.parse(String(write.mock.calls[0][0]))).toMatchObject({
+			level: 'error',
+			message: expect.stringContaining('[proxy] client TLS error: ') as string
+		});
 	});
 
 	it('patches the listed responses and forwards the original when patching fails', async () => {
@@ -192,6 +246,16 @@ describe('InterceptingProxy', () => {
 		}
 
 		expect(received.map(({ body }) => body)).toEqual(bodies);
+		expect(getCredentials).not.toHaveBeenCalled();
+	});
+
+	it('forwards a Claude model byte for byte when Ungate has no Claude account', async () => {
+		hasClaudeAccount.mockResolvedValue(false);
+		const body = gzipSync(createBinaryAppend(createMessage('claude-opus-5-6')));
+		const status = await post(body, { 'content-encoding': 'gzip' });
+
+		expect(status).toBe(200);
+		expect(received).toEqual([{ path: appendPath, body }]);
 		expect(getCredentials).not.toHaveBeenCalled();
 	});
 

@@ -10,7 +10,7 @@ import {
 	type IncomingHttpHeaders,
 	type OutgoingHttpHeaders
 } from 'node:http2';
-import { connect as connectTcp } from 'node:net';
+import { connect as connectTcp, type Socket } from 'node:net';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 
 import { AgentRequestRewriter } from './agent-request-rewriter';
@@ -41,6 +41,11 @@ export interface InterceptingProxyOptions {
 	certificate: ServerCertificate;
 }
 
+/** `_parent` is internal to Node: the only link from a TLS socket to the client socket under it. */
+interface TlsSocketWithParent {
+	_parent?: Socket;
+}
+
 const connectionHeaders = new Set([
 	'connection',
 	'host',
@@ -62,11 +67,15 @@ export class InterceptingProxy {
 	private readonly secureServer: Http2SecureServer;
 	private readonly upstreams = new Map<string, ClientHttp2Session>();
 	private readonly seenAgentPaths = new Set<string>();
+	/** Size of the CONNECT request per client socket; anything read beyond it belongs to TLS. */
+	private readonly bytesReadBeforeTls = new WeakMap<Socket, number>();
 
 	constructor(private readonly options: InterceptingProxyOptions) {
 		this.secureServer = createSecureServer({ ...options.certificate, allowHTTP1: true });
 		this.secureServer.on('request', (request, response) => this.forward(request, response));
-		this.secureServer.on('tlsClientError', (error: Error) => ProxyLog.error(`[proxy] client TLS error: ${error.message}`));
+		this.secureServer.on('tlsClientError', (error: NodeJS.ErrnoException, socket: TlsSocketWithParent) =>
+			this.logTlsError(error, socket)
+		);
 		this.secureServer.on('sessionError', (error) => ProxyLog.error(`[proxy] client session error: ${error.message}`));
 
 		this.server = createServer((_request, response) => response.writeHead(501).end());
@@ -80,6 +89,28 @@ export class InterceptingProxy {
 		});
 	}
 
+	/**
+	 * A client that leaves without sending a byte only dropped a connection it no longer needs. One that leaves
+	 * during the handshake may have rejected the certificate; Node reports both as the same ECONNRESET.
+	 */
+	private logTlsError(error: NodeJS.ErrnoException, tlsSocket: TlsSocketWithParent): void {
+		if (error.code !== 'ECONNRESET') {
+			ProxyLog.error(`[proxy] client TLS error: ${error.message}`);
+
+			return;
+		}
+
+		const socket = tlsSocket._parent;
+
+		if (socket && socket.bytesRead === this.bytesReadBeforeTls.get(socket)) {
+			ProxyLog.info('[proxy] client closed the connection before TLS was established');
+
+			return;
+		}
+
+		ProxyLog.error('[proxy] client closed the connection during the TLS handshake, it may not trust the certificate');
+	}
+
 	private accept(request: IncomingMessage, socket: Duplex, head: Buffer): void {
 		const target = new URL(`tcp://${request.url}`);
 		const host = target.hostname.replace(/^\[|\]$/g, '');
@@ -88,6 +119,11 @@ export class InterceptingProxy {
 		socket.on('error', () => socket.destroy());
 
 		if (this.options.hosts.includes(host) && port === 443) {
+			// Sockets of an HTTP server stay half-open, so a client that left before TLS would be noticed only
+			// by the 120 s handshake timeout.
+			socket.allowHalfOpen = false;
+			const clientSocket = socket as Socket;
+			this.bytesReadBeforeTls.set(clientSocket, clientSocket.bytesRead - head.length);
 			socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
 
 			if (head.length > 0) {

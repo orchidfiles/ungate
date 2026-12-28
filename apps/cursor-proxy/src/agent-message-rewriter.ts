@@ -56,8 +56,9 @@ export class AgentMessageRewriter {
 	constructor(private readonly endpoint: UngateEndpoint) {}
 
 	/**
-	 * Returns undefined when the message selects a model Ungate does not serve. Rejects when Ungate is unavailable:
-	 * the caller must fail the request, because forwarding it would bill the Cursor plan.
+	 * Returns undefined when the message selects a model Ungate does not serve or Ungate has no Claude account.
+	 * Rejects when Ungate is unavailable: the caller must fail the request, because forwarding it would bill the
+	 * Cursor plan.
 	 */
 	public async rewrite(message: Buffer): Promise<Buffer | undefined> {
 		const selection = this.findSelection(message);
@@ -69,6 +70,14 @@ export class AgentMessageRewriter {
 		const { layout, messageFields, request, requestFields, requestedModel, modelFields, modelId, ungateModel } = selection;
 		const cursorModel = modelId.payload.toString('utf8');
 		const conversationId = this.getString(requestFields, layout.conversationId);
+		const hasClaudeAccount = await this.endpoint.hasClaudeAccount();
+
+		if (!hasClaudeAccount) {
+			ProxyLog.info(`[agent] ${layout.name} ${conversationId}: no Claude account in Ungate, ${cursorModel} sent to Cursor`);
+
+			return undefined;
+		}
+
 		let name = ungateModel;
 
 		if (!modelsWithoutEffort.has(ungateModel)) {

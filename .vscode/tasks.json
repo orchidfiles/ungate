@@ -82,12 +82,27 @@
 			"problemMatcher": []
 		},
 		{
+			"label": "cursor-proxy build-watch",
+			"type": "shell",
+			"command": "pnpm run build:watch",
+			"options": {
+				"cwd": "${workspaceFolder}/apps/cursor-proxy"
+			},
+			"isBackground": true,
+			"presentation": {
+				"reveal": "always",
+				"panel": "dedicated"
+			},
+			"problemMatcher": []
+		},
+		{
 			"label": "build:watch all",
 			"dependsOn": [
 				"dev-kit build",
 				"shared build-watch",
 				"web build-watch",
-				"api build-watch"
+				"api build-watch",
+				"cursor-proxy build-watch"
 			],
 			"runOptions": {
 				"runOn": "default"

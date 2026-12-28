@@ -272,6 +272,38 @@ describe('TunnelManager quick tunnel adoption and retry', () => {
 		expect(mocks.killMock).toHaveBeenCalledWith(42);
 	});
 
+	it('kills the other leftovers after adopting an orphaned tunnel', async () => {
+		mocks.isRunningCommandMock.mockReturnValue(true);
+		mocks.findByLogPathMock.mockReturnValue([42, 51]);
+		FakeDetachedCloudflared.reportedHostname = 'kept.trycloudflare.com';
+		mocks.runtimeReadMock.mockReturnValue({
+			clients: {},
+			tunnelProvider: 'quick',
+			tunnel: { url: KEPT_URL, pid: 42, metricsPort: 45000 }
+		});
+		const manager = createManager();
+
+		await expect(manager.adoptOrphanedTunnel(47821)).resolves.toBe(true);
+
+		expect(manager.getState().status).toBe('running');
+		expect(mocks.killMock.mock.calls).toEqual([[51]]);
+	});
+
+	it('leaves the other tunnels alone when the orphaned one cannot be adopted', async () => {
+		mocks.isRunningCommandMock.mockReturnValue(true);
+		mocks.findByLogPathMock.mockReturnValue([42, 51]);
+		FakeDetachedCloudflared.reportedHostname = 'other.trycloudflare.com';
+		mocks.runtimeReadMock.mockReturnValue({
+			clients: {},
+			tunnelProvider: 'quick',
+			tunnel: { url: KEPT_URL, pid: 42, metricsPort: 45000 }
+		});
+
+		await expect(createManager().adoptOrphanedTunnel(47821)).resolves.toBe(false);
+
+		expect(mocks.killMock.mock.calls).toEqual([[42]]);
+	});
+
 	it('refuses to adopt an orphaned tunnel while a start is probing the same tunnel', async () => {
 		mocks.isRunningCommandMock.mockReturnValue(true);
 		mocks.runtimeReadMock.mockReturnValue({

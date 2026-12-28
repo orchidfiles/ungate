@@ -142,6 +142,22 @@ describe('CloudflaredProcess', () => {
 		expect(CloudflaredProcess.findByLogPath(logPath)).toEqual([11, 12]);
 	});
 
+	it('finds the tunnel serving a port on Windows through PowerShell, not ps', () => {
+		Object.defineProperty(process, 'platform', { value: 'win32' });
+		const command = '"C:\\bin\\cloudflared.exe" tunnel --url http://127.0.0.1:47821 --config NUL';
+		vi.mocked(cp.spawnSync).mockReturnValueOnce({
+			pid: 0,
+			output: [],
+			stdout: `11 cloudflared.exe tunnel --url http://127.0.0.1:47822\r\n12 ${command}\r\n`,
+			stderr: '',
+			status: 0,
+			signal: null
+		});
+
+		expect(CloudflaredProcess.findServing(47821)).toEqual({ pid: 12, command });
+		expect(vi.mocked(cp.spawnSync).mock.calls.map(([file]) => file)).toEqual(['powershell.exe']);
+	});
+
 	it('reads a live process command line and rejects a pid that is not cloudflared', () => {
 		const command = CloudflaredProcess.commandOf(process.pid);
 

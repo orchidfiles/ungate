@@ -14,7 +14,7 @@ interface RuntimeState {
 	clients?: Record<string, { lastSeenAt?: number }>;
 }
 
-const settingsTimeoutMs = 3000;
+const apiTimeoutMs = 3000;
 /** Same limit as `staleClientMs` in the extension. */
 const staleClientMs = 5000;
 
@@ -45,6 +45,23 @@ export class UngateEndpoint {
 		return credentials;
 	}
 
+	/**
+	 * False only when no Claude account is saved. An account that is cooling down or needs a new login counts:
+	 * its requests must fail in Ungate instead of being billed to the Cursor plan. Rejects when the API cannot answer.
+	 */
+	public async hasClaudeAccount(): Promise<boolean> {
+		const { api } = this.readState();
+
+		if (api?.status !== 'running' || !api.port) {
+			throw new Error('the Ungate API is not running');
+		}
+
+		const body = await this.readApi(api.port, '/auth/claude/accounts', 'Claude accounts');
+		const { accounts } = body as { accounts: unknown[] };
+
+		return accounts.length > 0;
+	}
+
 	/** An unreadable state counts as live: a half-written file must not stop the proxy. */
 	public hasLiveClients(): boolean {
 		try {
@@ -61,13 +78,7 @@ export class UngateEndpoint {
 	}
 
 	private async getApiKey(port: number): Promise<string> {
-		const response = await fetch(`http://127.0.0.1:${port}/settings`, { signal: AbortSignal.timeout(settingsTimeoutMs) });
-
-		if (!response.ok) {
-			throw new Error(`the Ungate API returned ${response.status} for its settings`);
-		}
-
-		const settings: unknown = await response.json();
+		const settings = await this.readApi(port, '/settings', 'settings');
 		const { apiKey } = settings as { apiKey?: string | null };
 
 		if (!apiKey) {
@@ -75,5 +86,15 @@ export class UngateEndpoint {
 		}
 
 		return apiKey;
+	}
+
+	private async readApi(port: number, path: string, subject: string): Promise<unknown> {
+		const response = await fetch(`http://127.0.0.1:${port}${path}`, { signal: AbortSignal.timeout(apiTimeoutMs) });
+
+		if (!response.ok) {
+			throw new Error(`the Ungate API returned ${response.status} for its ${subject}`);
+		}
+
+		return await response.json();
 	}
 }

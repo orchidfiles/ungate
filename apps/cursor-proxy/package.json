@@ -4,6 +4,7 @@
 	"type": "module",
 	"scripts": {
 		"build:bundle": "tsup",
+		"build:watch": "tsup --watch",
 		"lint": "eslint .",
 		"lint:fix": "eslint . --fix",
 		"test": "vitest run",

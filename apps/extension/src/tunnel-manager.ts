@@ -141,7 +141,8 @@ export class TunnelManager {
 
 	/**
 	 * Takes over a quick tunnel whose owner window is gone, so Stop and Restart in this window
-	 * reach it. Does nothing when this manager already runs or starts a tunnel.
+	 * reach it, and stops the other tunnels left by earlier sessions. Does nothing when this
+	 * manager already runs or starts a tunnel.
 	 */
 	async adoptOrphanedTunnel(port: number): Promise<boolean> {
 		if (this.adopting || this.state.status !== 'stopped' || this.cloudflared || this.ngrok) {
@@ -155,7 +156,13 @@ export class TunnelManager {
 			this.retryAttempt = 0;
 			this.quickTunnelPort = port;
 
-			return await this.adoptRunningTunnel(port, generation);
+			const adopted = await this.adoptRunningTunnel(port, generation);
+
+			if (adopted) {
+				this.stopLeftoverProcesses();
+			}
+
+			return adopted;
 		} finally {
 			this.adopting = false;
 		}

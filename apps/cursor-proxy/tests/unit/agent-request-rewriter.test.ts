@@ -54,8 +54,13 @@ class Fixture {
 		return frame[0] === 1 ? gunzipSync(payload) : payload;
 	}
 
-	public static async rewrite(input: Buffer, step: number, getCredentials: UngateEndpoint['getCredentials']): Promise<Buffer> {
-		const rewriter = new AgentRequestRewriter({ getCredentials } as UngateEndpoint);
+	public static async rewrite(
+		input: Buffer,
+		step: number,
+		getCredentials: UngateEndpoint['getCredentials'],
+		hasClaudeAccount: UngateEndpoint['hasClaudeAccount'] = () => Promise.resolve(true)
+	): Promise<Buffer> {
+		const rewriter = new AgentRequestRewriter({ getCredentials, hasClaudeAccount } as UngateEndpoint);
 		const chunks: Buffer[] = [];
 
 		for (let offset = 0; offset < input.length; offset += step) {
@@ -172,6 +177,24 @@ describe('AgentRequestRewriter', () => {
 		const unavailable = () => Promise.reject(new Error('the Ungate tunnel is not running'));
 
 		await expect(Fixture.rewrite(input, 1e6, unavailable)).rejects.toThrow('the Ungate tunnel is not running');
+	});
+
+	it('leaves Claude models to Cursor when Ungate has no Claude account', async () => {
+		const input = Fixture.frame(Fixture.message('claude-opus-5-6', { effort: 'high' }), true);
+		const unavailable = () => Promise.reject(new Error('the Ungate tunnel is not running'));
+		const result = await Fixture.rewrite(input, 1e6, unavailable, () => Promise.resolve(false));
+
+		expect(result).toEqual(input);
+		expect(output.map((line) => JSON.parse(line) as unknown)).toEqual([
+			{ level: 'info', message: '[agent] run conversation: no Claude account in Ungate, claude-opus-5-6 sent to Cursor' }
+		]);
+	});
+
+	it('fails instead of forwarding the request when the Claude accounts cannot be read', async () => {
+		const input = Fixture.frame(Fixture.message('claude-opus-5-6', { effort: 'high' }), false);
+		const unreadable = () => Promise.reject(new Error('the Ungate API is not running'));
+
+		await expect(Fixture.rewrite(input, 1e6, getCredentials, unreadable)).rejects.toThrow('the Ungate API is not running');
 	});
 
 	it('logs the model and conversation without chat text or credentials', async () => {

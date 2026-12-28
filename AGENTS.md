@@ -34,6 +34,7 @@ All user-facing Ungate settings belong in the dashboard UI (`apps/web`), not in 
 ungate/
 ├── apps/
 │   ├── api/          # Local proxy server (Fastify + TypeScript)
+│   ├── cursor-proxy/ # Experimental local proxy between Cursor and its server
 │   ├── extension/    # VS Code / Cursor extension
 │   └── web/          # Web UI (dashboard) in Svelte
 ├── packages/
@@ -46,12 +47,15 @@ Before changing code in these packages, read their skills:
 
 - `apps/api` — `.cursor/skills/ungate-api/SKILL.md`: routing, database, provider quirks, running a single test
 - `apps/extension` — `.cursor/skills/ungate-extension/SKILL.md`: tunnels, several windows, Cursor limits, native binaries
+- `apps/cursor-proxy` — `.cursor/skills/ungate-cursor-proxy/SKILL.md`: TLS interception, Claude model rewriting, requests without a Claude account
 
 Browser code (`apps/web`) imports from `@ungate/shared/frontend`, which must stay browser-safe. The message types between the extension and the webview are there too.
 
 ## Data flow
 
 Cursor → Cloudflare Tunnel → Ungate API → Provider API. Cursor cannot call localhost, so a public tunnel URL is required. Ungate listens on a custom OpenAI Base URL, transforms requests into the target provider format and back.
+
+With the experimental Cursor proxy on, `apps/cursor-proxy` adds the tunnel URL and the Ungate key to requests for built-in Claude models, so they need no Base URL in Cursor. They still reach the API through the tunnel.
 
 ## Packaging copies
 

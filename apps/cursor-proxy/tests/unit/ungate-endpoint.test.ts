@@ -77,6 +77,59 @@ describe('UngateEndpoint', () => {
 		});
 	});
 
+	describe('hasClaudeAccount', () => {
+		it.each([
+			{ accounts: [], expected: false },
+			{ accounts: [{ availability: 'available' }], expected: true },
+			{ accounts: [{ availability: 'cooling_down' }], expected: true },
+			{ accounts: [{ availability: 'needs_login' }], expected: true }
+		])('is $expected for $accounts, even without a tunnel', async ({ accounts, expected }) => {
+			writeState({ api, tunnel: { status: 'stopped', url: null } });
+			fetchMock.mockResolvedValue(Response.json({ accounts }));
+
+			await expect(endpoint.hasClaudeAccount()).resolves.toBe(expected);
+			expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:47821/auth/claude/accounts');
+		});
+
+		it.each([
+			{ status: 'stopped', port: 47821 },
+			{ status: 'running', port: null }
+		])('fails without a request when the API is not ready: %o', async (notReadyApi) => {
+			writeState({ api: notReadyApi, tunnel });
+
+			await expect(endpoint.hasClaudeAccount()).rejects.toThrow('the Ungate API is not running');
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it('stops waiting for an API that does not answer', async () => {
+			writeState({ api, tunnel });
+			const deadline = new AbortController();
+			const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+			fetchMock.mockImplementation(
+				(_input, init) =>
+					new Promise((_resolve, reject) => {
+						init?.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+					})
+			);
+
+			try {
+				const result = endpoint.hasClaudeAccount();
+				deadline.abort(new Error('timed out'));
+
+				await expect(result).rejects.toThrow('timed out');
+				expect(timeout).toHaveBeenCalledWith(3000);
+			} finally {
+				timeout.mockRestore();
+			}
+		});
+
+		it('fails when the API rejects the accounts request', async () => {
+			writeState({ api, tunnel });
+			fetchMock.mockResolvedValue(Response.json({ error: 'forbidden' }, { status: 403 }));
+			await expect(endpoint.hasClaudeAccount()).rejects.toThrow('the Ungate API returned 403 for its Claude accounts');
+		});
+	});
+
 	describe('hasLiveClients', () => {
 		it('is true while at least one window is fresh', () => {
 			writeState({ clients: { old: { lastSeenAt: Date.now() - 60_000 }, fresh: { lastSeenAt: Date.now() } } });

@@ -12,10 +12,10 @@ pnpm install
 
 In Cursor/VS Code:
 
-1. **Command Palette → Run Task → `build:watch all`** — builds dev-kit once and starts the shared, web, and api watchers.
+1. **Command Palette → Run Task → `build:watch all`** — builds dev-kit once and starts the shared, web, api, and cursor-proxy watchers.
 2. Press **F5** to launch the extension in debug mode. The proxy (`apps/api`) is spawned by the extension as a child Node process; its port is detected from stdout.
 
-Individual tasks (`dev-kit build`, `shared build-watch`, `api build-watch`, `web build-watch`) are available in the Run Task picker if you only need a subset. `@ungate/dev-kit` does not expose a watch task — it only ships the lint and vitest configs, so a single `build` after editing it (or after `pnpm install`) is enough.
+Individual tasks (`dev-kit build`, `shared build-watch`, `api build-watch`, `web build-watch`, `cursor-proxy build-watch`) are available in the Run Task picker if you only need a subset. A running Cursor proxy keeps the old code after a rebuild until you press Restart in its dashboard panel or reload the window. `@ungate/dev-kit` does not expose a watch task — it only ships the lint and vitest configs, so a single `build` after editing it (or after `pnpm install`) is enough.
 
 If you prefer running watchers yourself (no Cursor UI), the underlying commands are:
 
@@ -24,6 +24,7 @@ pnpm --filter @ungate/dev-kit build
 pnpm --filter @ungate/shared build:watch
 pnpm --filter @ungate/api build:watch
 pnpm --filter @ungate/web build:watch
+pnpm --filter @ungate/cursor-proxy build:watch
 ```
 
 If you only want to iterate on the proxy without the extension UI:
