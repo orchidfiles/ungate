@@ -305,7 +305,7 @@ describe('account usage', () => {
 	it('skips accounts that need login', async () => {
 		const a = add('claude', 'a');
 		const b = add('claude', 'b');
-		OAuthAccounts.markNeedsLogin(a.id, a.credentialVersion);
+		OAuthAccounts.markNeedsLogin(a.id, a.credentialVersion, 'refresh_rejected');
 		const seen: string[] = [];
 		vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
 			seen.push(headerOf(init, 'authorization'));

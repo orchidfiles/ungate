@@ -109,7 +109,7 @@ describe('account routes', () => {
 	it('rejects a stale or invalid policy change and selecting an account that needs login', async () => {
 		const active = save('claude', 'user');
 		const signedOut = save('claude', 'other');
-		OAuthAccounts.markNeedsLogin(signedOut.id, signedOut.credentialVersion);
+		OAuthAccounts.markNeedsLogin(signedOut.id, signedOut.credentialVersion, 'refresh_rejected');
 		const { revision } = OAuthAccounts.policy('claude');
 		OAuthAccounts.setAutoSwitch('claude', true);
 		const app = await withPlugin(authPlugin);

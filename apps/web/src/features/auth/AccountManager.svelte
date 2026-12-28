@@ -202,11 +202,11 @@ async function copyLoginLink(): Promise<void> {
 					checked={store.policy?.autoSwitch ?? true}
 					disabled={store.busy === 'policy'}
 					onchange={handleAutoSwitchChange} />
-				<span class="text-sm leading-5">Automatically switch on usage limits</span>
+				<span class="text-sm leading-5">Automatically switch accounts</span>
 			</label>
 			<p class="text-xs text-surface-400">
-				When the active account reports a usage limit, Ungate moves new requests to the next available saved account and keeps
-				using it. Requests already in progress are not moved.
+				When the active account reaches a usage limit or its login stops working, Ungate moves new requests to the next available
+				saved account and keeps using it. Responses already being streamed are not moved.
 			</p>
 			{#if store.policy?.lastSwitchReason}
 				<p class="text-xs text-surface-400">

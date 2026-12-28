@@ -4,6 +4,12 @@ import { AccountFormat } from '../../src/features/auth/account-format';
 
 const NOW = 1_800_000_000_000;
 
+describe('AccountFormat switch reasons', () => {
+	it('explains a switch caused by an unusable login', () => {
+		expect(AccountFormat.switchReason('auth')).toBe('previous account had no working login');
+	});
+});
+
 describe('AccountFormat usage texts', () => {
 	it.each([
 		{ ms: 0, text: 'just now' },
