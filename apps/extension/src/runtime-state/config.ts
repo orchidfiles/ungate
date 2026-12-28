@@ -26,6 +26,12 @@ export const config = {
 		noClientsGracePeriodMs: 3000,
 		// Delay before spawning API again after restart/clean exit.
 		restartDelayMs: 500,
+		// How long a stopping API may finish open streams before a second SIGTERM makes it cut them.
+		drainTimeoutMs: 10000,
+		// How long after the second SIGTERM the API has to exit before SIGKILL. An API that stopped
+		// answering gets both SIGTERMs at once.
+		// Must stay above the API's own 4 s limit for closing connections after the cut.
+		killGraceMs: 6000,
 		// Request timeout for periodic API health checks.
 		healthCheckRequestTimeoutMs: 2000,
 		// Consecutive missed /health probes before the API is treated as down.

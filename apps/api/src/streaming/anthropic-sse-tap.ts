@@ -2,14 +2,7 @@ import { logger } from 'src/utils/logger';
 
 import { RequestHeuristics } from '../metrics/request-heuristics';
 
-import {
-	SseTap,
-	UPSTREAM_IDLE_TIMEOUT_MS,
-	type SseTapEnd,
-	type SseTapHooks,
-	type SseTapReader,
-	type UpstreamIdle
-} from './sse-tap';
+import { SseTap, UPSTREAM_IDLE_TIMEOUT_MS, type SseTapEnd, type SseTapHooks, type SseTapReader } from './sse-tap';
 
 import type { AnthropicStreamEvent } from '../types/anthropic-stream';
 import type { StopReason } from '@ungate/shared';
@@ -68,7 +61,7 @@ export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
 		return new SseTap(this, this.hooks, {
 			idleTimeoutMs: this.idleTimeoutMs,
-			terminalEvent: (idle) => this.idleErrorEvent(idle)
+			terminalEvent: (message) => this.cutErrorEvent(message)
 		}).observe(body);
 	}
 
@@ -98,6 +91,10 @@ export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 		}
 	}
 
+	isTerminated(): boolean {
+		return this.stopped || this.streamError !== null;
+	}
+
 	finish(end: SseTapEnd): AnthropicStreamSummary {
 		if (this.streamError !== null) {
 			this.summary.stopReason = 'error';
@@ -107,6 +104,9 @@ export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 		} else if (end.kind === 'aborted') {
 			this.summary.stopReason = 'aborted';
 			this.summary.error = 'Client cancelled stream';
+		} else if (end.kind === 'cut') {
+			this.summary.stopReason = 'aborted';
+			this.summary.error = end.error.message;
 		} else if (end.kind === 'failed') {
 			this.summary.stopReason = 'error';
 			this.summary.error = `Upstream stream failed: ${String(end.error)}`;
@@ -119,8 +119,8 @@ export class AnthropicSseTap implements SseTapReader<AnthropicStreamSummary> {
 	}
 
 	/** Anthropic's own stream failure frame, which Claude Code reports (and retries) as an API error. */
-	private idleErrorEvent(idle: UpstreamIdle): string {
-		const data = { type: 'error', error: { type: 'api_error', message: `Upstream stream stalled: ${idle.message}` } };
+	private cutErrorEvent(message: string): string {
+		const data = { type: 'error', error: { type: 'api_error', message } };
 
 		return `event: error\ndata: ${JSON.stringify(data)}\n\n`;
 	}

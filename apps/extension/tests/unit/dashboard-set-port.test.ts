@@ -282,6 +282,23 @@ describe('Dashboard.setPort', () => {
 		expect(panel.webview.postMessage).toHaveBeenCalledWith({ type: 'port', port: 4783 });
 	});
 
+	it('reports the api status to the webview only when it changes', () => {
+		const panel = createPanel();
+		createWebviewPanelMock.mockReturnValue(panel);
+		const dashboard = createDashboard();
+		dashboard.show();
+		panel.webview.postMessage.mockClear();
+
+		dashboard.setApiStatus('running');
+		dashboard.setApiStatus('running');
+		dashboard.setApiStatus('stopped');
+
+		expect(panel.webview.postMessage.mock.calls).toEqual([
+			[{ type: 'api-status', status: 'running' }],
+			[{ type: 'api-status', status: 'stopped' }]
+		]);
+	});
+
 	it('maps the api port into the webview when the editor tab opens', () => {
 		const panel = createPanel();
 		createWebviewPanelMock.mockReturnValue(panel);

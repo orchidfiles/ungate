@@ -319,6 +319,7 @@ export class ExtensionController {
 
 	private applyApiServerStatus(state: ApiLifecycleStatus): void {
 		this.lastApiStatus = state;
+		this.dashboard.setApiStatus(state);
 		this.updateStatusBar();
 	}
 
@@ -801,6 +802,7 @@ export class ExtensionController {
 			warning: runtimeState.tunnel.warning
 		};
 		this.dashboard.setPort(this.currentPort);
+		this.dashboard.setApiStatus(runtimeState.api.status);
 		this.dashboard.sendTunnelState(this.currentTunnelState);
 		this.dashboard.sendKeyFixState(this.keyFix.isEnabled());
 		this.dashboard.sendAutoTunnelState(runtimeState.autoTunnel.enabled);

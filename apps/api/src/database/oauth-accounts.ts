@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { and, asc, eq, sql } from 'drizzle-orm';
+import { minBy } from 'lodash-es';
 
 import { AccountUsageStore } from '../usage/usage-store';
 import { logger } from '../utils/logger';
@@ -27,6 +28,15 @@ export interface AccountMetadata {
 	providerAccountId?: string | null;
 }
 export type LoginAccountSnapshot = OAuthAccountRow[];
+export interface PoolHealth {
+	available: boolean;
+	autoSwitch: boolean;
+	eligible: number;
+	coolingDown: number;
+	needsLogin: number;
+	earliestReset: number | null;
+	resetEstimated: boolean;
+}
 
 /** Why an account moved to needs-login. */
 export type NeedsLoginCause = 'no_refresh_token' | 'refresh_rejected';
@@ -140,6 +150,38 @@ export class OAuthAccounts {
 
 	private static defaultLabel(provider: SubscriptionProvider, savedCount: number): string {
 		return `${PROVIDER_LABEL[provider]} account ${savedCount + 1}`;
+	}
+
+	/**
+	 * Whether the pool can serve a request now, with account counts and no identities; null when no
+	 * account is saved. With auto-switch off only the active account serves requests, so it alone
+	 * decides `available` and the reset.
+	 */
+	static health(provider: SubscriptionProvider, now = Date.now()): PoolHealth | null {
+		const rows = this.list(provider);
+
+		if (rows.length === 0) {
+			return null;
+		}
+
+		const { autoSwitch, activeAccountId } = this.policy(provider);
+		const serving = rows.filter((row) => autoSwitch || row.id === activeAccountId);
+		const needsLogin = rows.filter((row) => row.needsLogin).length;
+		const eligible = rows.filter((row) => this.isEligible(row, now)).length;
+		const cooling = serving.filter((row) => !row.needsLogin && !this.isEligible(row, now));
+		const earliest = minBy(cooling, (row) => row.cooldownUntil);
+
+		const health: PoolHealth = {
+			available: serving.some((row) => this.isEligible(row, now)),
+			autoSwitch,
+			eligible,
+			coolingDown: rows.length - needsLogin - eligible,
+			needsLogin,
+			earliestReset: earliest?.cooldownUntil ?? null,
+			resetEstimated: earliest?.cooldownEstimated ?? false
+		};
+
+		return health;
 	}
 
 	static dto(account: OAuthAccountRow, activeId: string | null, now = Date.now()): SubscriptionAccount {

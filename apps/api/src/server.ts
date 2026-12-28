@@ -12,6 +12,7 @@ import { MultiHostListener } from './multi-host-listener';
 import { bridgeTransport } from './proxy/cursor-bridge-client';
 import { SocketBridgeTransport } from './proxy/cursor-bridge-transport';
 import { ApiRoutes } from './routes/api-routes';
+import { ServerShutdown } from './server-shutdown';
 
 /** Addresses that accept connections from `127.0.0.1`, where the dashboard and the extension connect. */
 const IPV4_LOOPBACK_HOSTS = new Set(['0.0.0.0', '::', '127.0.0.1']);
@@ -30,6 +31,7 @@ export async function startServer(): Promise<void> {
 
 	const app = Fastify({ logger: false, bodyLimit: BODY_LIMIT_BYTES });
 	app.decorate('config', config);
+	const shutdown = new ServerShutdown(app);
 
 	// Oversized bodies are rejected before any route runs. onError observes them without
 	// replacing Fastify's default handler, which preserves the standard 413 response.
@@ -60,13 +62,18 @@ export async function startServer(): Promise<void> {
 
 	// After the port is ours, so a second run that fails on the port never replaces a live socket.
 	// The leader window retries the socket on every runtime sync.
+	let socketTransport: SocketBridgeTransport | null = null;
+
 	if (bridgeTransport instanceof SocketBridgeTransport) {
+		socketTransport = bridgeTransport;
 		const socketPath = await bridgeTransport.serve(config.port);
 
 		if (socketPath) {
 			globalThis.console.log(`[startup] cursor bridge socket ${socketPath}`);
 		}
 	}
+
+	shutdown.onSignal(socketTransport);
 
 	// Always print port to stdout — extension parses this to detect the running port.
 	// Uses globalThis.console to bypass quiet mode.

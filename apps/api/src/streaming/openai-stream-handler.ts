@@ -7,6 +7,8 @@ import { ToolArgumentCoercer } from '../tools/argument-coercer';
 import { ToolNormalizer } from '../tools/normalizer';
 import { type ToolUseBlock, type StreamResult, type RequestContext } from '../types/proxy';
 
+import { OpenStreams } from './open-streams';
+import { ServerDraining } from './server-draining';
 import { readWithin, UPSTREAM_IDLE_TIMEOUT_MS, UpstreamIdle } from './sse-tap';
 
 import type { AnthropicStopReason, AnthropicStreamEvent } from '../types/anthropic-stream';
@@ -174,6 +176,14 @@ export class OpenAIStreamHandler {
 					reader.cancel(new Error(reason)).catch(() => {});
 				};
 				let failed = false;
+				let cut: ServerDraining | null = null;
+
+				// Shutdown: the cancelled reader reads as done, and the loop sends the terminal error.
+				const cutter = () => {
+					cut = new ServerDraining();
+					reader.cancel(cut).catch(() => {});
+				};
+				OpenStreams.add(cutter);
 
 				const safeEnqueue = (data: Uint8Array) => {
 					try {
@@ -340,6 +350,13 @@ export class OpenAIStreamHandler {
 						const { done, value } = chunk;
 
 						if (cancelled) {
+							break;
+						}
+
+						if (done && cut && !finalized) {
+							finalized = true;
+							safeEnqueue(new TextEncoder().encode(`data: ${JSON.stringify(OpenStreams.chatError())}\n\n`));
+							record({ source: context.source, error: (cut as ServerDraining).message }, 'aborted');
 							break;
 						}
 
@@ -557,6 +574,7 @@ export class OpenAIStreamHandler {
 						}
 					}
 				} finally {
+					OpenStreams.remove(cutter);
 					stopKeepalive();
 
 					try {

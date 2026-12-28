@@ -12,6 +12,8 @@ Fastify v5, spawned by the extension as a child Node.js process. Bundled with `t
 - The extension finds the port by matching `localhost:(\d+)` in stdout. Keep the `[ungate] listening on localhost:<port>` line in `src/server.ts`, and keep it outside quiet mode.
 - Admin routes (`/auth/*`, `/analytics*`, `/settings*`, `/clients*`) must stay unreachable through the tunnel. Register new ones inside the `LocalRequestGuard` scope in `src/routes/api-routes.ts`. The guard also rejects any `Origin` other than `vscode-webview://`, so websites open in the user's browser cannot call them.
 - `fetch` decodes a compressed upstream body but keeps its headers. Never forward the upstream `content-encoding` or `content-length`: the compressed length truncates the decoded body. Copy headers with `CompletionStreamingGateway.copyUpstreamHeaders`.
+- `ServerShutdown` owns SIGTERM, SIGINT and SIGHUP; a second handler elsewhere would end the process before the drain. The first signal stops accepting connections and gives open requests 30 s, a second one ends the wait. Streams still open are cut through `OpenStreams`, so every handler that streams to a client must add a cutter and remove it when the stream ends. A cut is recorded as `aborted`, not as a provider error. The extension sends the second SIGTERM after 10 s, or at once to an API that stopped answering `/health`, and SIGKILL 6 s after it (`apiServer` in its `src/runtime-state/config.ts`).
+- `GET /v1/pool` reports `available` by the same rules as `AccountFallback`: with auto-switch off only the active account counts.
 
 ## Tests
 
@@ -22,6 +24,8 @@ Fastify v5, spawned by the extension as a child Node.js process. Bundled with `t
 Types of `@ungate/shared` come from `packages/shared/lib`, which is a gitignored build output: after switching branches or editing `packages/shared/src`, type and lint errors about its exports can mean a stale build. Rebuild with `pnpm --filter @ungate/shared build`. To run tests without a rebuild, use a temporary Vitest config that aliases `@ungate/shared` to `packages/shared/src/index.ts` and `@ungate/shared/frontend` to `packages/shared/src/frontend.ts`; type checks and ESLint still read `lib`.
 
 Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails `tsc` and ESLint (TS2550); use `new Promise` with a captured `resolve`.
+
+Check connection handling on Node 22 and 24, which CI uses, not only on a newer local Node: `server.close()` waits there for a connection that never sent a request, while Node 26 closes it, so a shutdown test can pass locally without the fix. The installed `better-sqlite3` binary fits one Node ABI, so under another version the integration config fails in its database setup. Tests that do not touch the database can run there with a temporary Vitest config without `setupFiles` and `globalSetup`.
 
 ## Model routing
 

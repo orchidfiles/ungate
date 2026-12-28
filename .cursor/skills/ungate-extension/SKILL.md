@@ -31,6 +31,15 @@ Cursor encrypts its stored token with Electron `safeStorage`. `CursorKeyringPass
 - Windows share `~/.ungate/runtime-state.json`. The leader window runs the API and the key fix loop; the tunnel owner window handles the tunnel. Change shared state through `RuntimeStateStore`.
 - Timings (heartbeats, retries, timeouts) are in `src/runtime-state/config.ts`.
 
+## Stopping the API
+
+The API's side of the shutdown is in `.cursor/skills/ungate-api/SKILL.md` → Server.
+
+- Stop the API process only through `ApiServer.terminate()`, never with a bare `kill()`: a process with a blocked event loop never runs its SIGTERM handler and needs the SIGKILL deadline.
+- Start a new API only after `stoppingExit`. Until the old process exits it may hold the port, and its exit would be taken for the new one's.
+- A stopping API keeps logging, and `stdoutBuffer` still holds its `localhost:<port>` line. Reading the port from it again restarts the health checks, and their failures cut the drain short.
+- Keep `killGraceMs` above the 4 s the API itself may spend closing connections after the cut.
+
 ## Quick tunnel
 
 - `cloudflared` runs detached so that it survives an extension-host crash. The next window adopts it by the recorded pid and metrics port. Closing the last window still stops it.

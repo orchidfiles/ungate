@@ -93,7 +93,7 @@ Claude credentials refresh automatically. ChatGPT sessions expire after a while;
 
 ### Separate keys for other tools
 
-To let a script or another tool use the proxy, create a key for it under `Clients` in the dashboard settings instead of sharing Cursor's key. The key is shown once, usage appears per client in Analytics, and you can revoke it without touching the others. Send it as `Authorization: Bearer <key>` or `x-api-key`; `GET /v1/client` checks a key without spending tokens.
+To let a script or another tool use the proxy, create a key for it under `Clients` in the dashboard settings instead of sharing Cursor's key. The key is shown once, usage appears per client in Analytics, and you can revoke it without touching the others. Send it as `Authorization: Bearer <key>` or `x-api-key`; `GET /v1/client` checks a key without spending tokens. `GET /v1/pool` tells whether the Claude and ChatGPT accounts can take a request now (`available`), how many are cooling down or need a sign-in, and when the earliest limit resets; `reset_estimated` marks a reset time that is a guess.
 
 For example, to run the Claude Code CLI on the Claude accounts connected in Ungate, use the API URL without the `/v1` suffix:
 

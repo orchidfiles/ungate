@@ -1,12 +1,21 @@
 import { logger } from 'src/utils/logger';
 
-/** How a tapped stream ended. */
-export type SseTapEnd = { kind: 'complete' } | { kind: 'aborted' } | { kind: 'failed'; error: unknown };
+import { OpenStreams } from './open-streams';
+import { ServerDraining } from './server-draining';
+
+/** How a tapped stream ended; `cut` means this server stopped, which is not an upstream failure. */
+export type SseTapEnd =
+	| { kind: 'complete' }
+	| { kind: 'aborted' }
+	| { kind: 'cut'; error: ServerDraining }
+	| { kind: 'failed'; error: unknown };
 
 /** Reads a provider's events as they pass and turns the end of the stream into a summary. */
 export interface SseTapReader<S> {
 	/** Decoded text in arrival order; events may be split across calls. */
 	read(text: string): void;
+	/** The provider's terminal event has passed; the client must not get another one after it. */
+	isTerminated(): boolean;
 	finish(end: SseTapEnd): S;
 }
 
@@ -52,23 +61,29 @@ export async function readWithin<T>(reader: ReadableStreamDefaultReader<T>, ms: 
 	}
 }
 
-/** Cuts a silent upstream and tells the client, in the provider's own terms, that the stream failed. */
+/**
+ * Cuts a silent upstream (or one still open when the server finishes draining) and tells the
+ * client, in the provider's own terms, that the stream failed.
+ */
 export interface SseIdleWatchdog {
-	/** Longest wait for the next upstream chunk; 0 disables the watchdog. */
+	/** Longest wait for the next upstream chunk; 0 disables the idle cut. */
 	idleTimeoutMs: number;
-	/** One complete SSE frame the client reads as a terminal failure. */
-	terminalEvent: (idle: UpstreamIdle) => string;
+	/** One complete SSE frame the client reads as a terminal failure; `message` says why. */
+	terminalEvent: (message: string) => string;
 }
 
 /**
  * Byte-for-byte passthrough of one SSE body that lets `reader` see each chunk. A downstream cancel
  * cancels the upstream body. A reader or hook that throws is logged and never breaks the stream.
- * With a `watchdog`, an upstream silent for its timeout is cancelled and the stream ends with the
- * watchdog's terminal event instead of hanging.
+ * With a `watchdog`, an upstream silent for its timeout, or one still open when the server finishes
+ * draining, is cancelled and the stream ends with the watchdog's terminal event instead of hanging.
  */
 export class SseTap<S> {
 	private readonly decoder = new TextDecoder();
 	private ended = false;
+	/** Set when shutdown cut this stream; the cancelled upstream then reads as done. */
+	private cut: ServerDraining | null = null;
+	private cutter: () => void = () => undefined;
 
 	constructor(
 		private readonly reader: SseTapReader<S>,
@@ -78,11 +93,27 @@ export class SseTap<S> {
 
 	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
 		const upstream = body.getReader();
+		this.cutter = () => {
+			this.cut = new ServerDraining();
+			void upstream.cancel(this.cut).catch(() => undefined);
+		};
+
+		if (this.watchdog) {
+			OpenStreams.add(this.cutter);
+		}
 
 		return new ReadableStream<Uint8Array>({
 			pull: async (controller) => {
 				try {
 					const { done, value } = await readWithin(upstream, this.watchdog?.idleTimeoutMs ?? 0);
+
+					if (done && this.cut && !this.reader.isTerminated()) {
+						this.sendTerminalEvent(controller, OpenStreams.clientMessage);
+						this.end({ kind: 'cut', error: this.cut });
+						controller.close();
+
+						return;
+					}
 
 					if (done) {
 						// The blank line completes a last event the upstream left unterminated.
@@ -96,11 +127,10 @@ export class SseTap<S> {
 					controller.enqueue(value);
 					this.read(this.decoder.decode(value, { stream: true }));
 				} catch (error) {
-					if (error instanceof UpstreamIdle && this.watchdog) {
+					if (error instanceof UpstreamIdle) {
 						logger.error(`Cutting SSE stream: ${error.message}`);
 						void upstream.cancel(error).catch(() => undefined);
-						// A leading blank line closes any event the upstream left half-sent.
-						controller.enqueue(new TextEncoder().encode(`\n\n${this.watchdog.terminalEvent(error)}`));
+						this.sendTerminalEvent(controller, `Upstream stream stalled: ${error.message}`);
 						this.end({ kind: 'failed', error });
 						controller.close();
 
@@ -119,6 +149,13 @@ export class SseTap<S> {
 		});
 	}
 
+	/** A leading blank line closes any event the upstream left half-sent. */
+	private sendTerminalEvent(controller: ReadableStreamDefaultController<Uint8Array>, message: string): void {
+		if (this.watchdog) {
+			controller.enqueue(new TextEncoder().encode(`\n\n${this.watchdog.terminalEvent(message)}`));
+		}
+	}
+
 	private read(text: string): void {
 		try {
 			this.reader.read(text);
@@ -133,6 +170,7 @@ export class SseTap<S> {
 		}
 
 		this.ended = true;
+		OpenStreams.remove(this.cutter);
 		let cause = how;
 
 		if (this.hooks.signal?.aborted) {

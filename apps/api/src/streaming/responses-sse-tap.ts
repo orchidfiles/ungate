@@ -1,13 +1,6 @@
 import { ResponsesSseProcessor, StreamStateFactory, type StreamState } from '../proxy/responses-stream-mapper';
 
-import {
-	SseTap,
-	UPSTREAM_IDLE_TIMEOUT_MS,
-	type SseTapEnd,
-	type SseTapHooks,
-	type SseTapReader,
-	type UpstreamIdle
-} from './sse-tap';
+import { SseTap, UPSTREAM_IDLE_TIMEOUT_MS, type SseTapEnd, type SseTapHooks, type SseTapReader } from './sse-tap';
 
 /** How a Codex stream ended and what its events reported. */
 export interface CodexStreamSummary {
@@ -41,7 +34,7 @@ export class ResponsesSseTap implements SseTapReader<CodexStreamSummary> {
 	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
 		return new SseTap(this, this.hooks, {
 			idleTimeoutMs: this.idleTimeoutMs,
-			terminalEvent: (idle) => this.idleFailedEvent(idle)
+			terminalEvent: (message) => this.cutFailedEvent(message)
 		}).observe(body);
 	}
 
@@ -57,11 +50,15 @@ export class ResponsesSseTap implements SseTapReader<CodexStreamSummary> {
 		}
 	}
 
+	isTerminated(): boolean {
+		return Boolean(this.state.terminal);
+	}
+
 	/** Codex's own failure frame for a stream the upstream stopped feeding; Codex retries the turn. */
-	private idleFailedEvent(idle: UpstreamIdle): string {
+	private cutFailedEvent(message: string): string {
 		const data = {
 			type: 'response.failed',
-			response: { status: 'failed', error: { code: 'server_error', message: `Upstream stream stalled: ${idle.message}` } }
+			response: { status: 'failed', error: { code: 'server_error', message } }
 		};
 
 		return `event: response.failed\ndata: ${JSON.stringify(data)}\n\n`;
@@ -78,6 +75,9 @@ export class ResponsesSseTap implements SseTapReader<CodexStreamSummary> {
 		} else if (end.kind === 'aborted') {
 			summary.outcome = 'aborted';
 			summary.error = 'Client cancelled stream';
+		} else if (end.kind === 'cut') {
+			summary.outcome = 'aborted';
+			summary.error = end.error.message;
 		} else if (end.kind === 'failed') {
 			summary.outcome = 'failed';
 			summary.error = `Upstream stream failed: ${String(end.error)}`;

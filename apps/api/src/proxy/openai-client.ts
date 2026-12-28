@@ -4,7 +4,9 @@ import { OpenAIOAuthService } from '../auth/openai/openai-oauth-service';
 import { config } from '../config';
 import { Settings } from '../database/app-settings';
 import { CompletionRequestTelemetry } from '../metrics/completion-request-telemetry';
+import { OpenStreams } from '../streaming/open-streams';
 import { DEFAULT_STREAM_TIMING } from '../streaming/openai-stream-handler';
+import { ServerDraining } from '../streaming/server-draining';
 import { SseKeepalive } from '../streaming/sse-keepalive';
 import { readWithin, UpstreamIdle } from '../streaming/sse-tap';
 
@@ -534,6 +536,14 @@ export class OpenAiClient {
 				});
 				keepalive.start();
 
+				// Shutdown: the cancelled reader reads as done, and the code after the loop sends the terminal error.
+				let cut: ServerDraining | null = null;
+				const cutter = () => {
+					cut = new ServerDraining();
+					void cancelReader(cut);
+				};
+				OpenStreams.add(cutter);
+
 				try {
 					let incomplete = STREAM_INCOMPLETE;
 
@@ -570,6 +580,9 @@ export class OpenAiClient {
 
 					if (state.terminal === 'failed') {
 						OpenAiClient.recordOutcome(telemetry, state.failure?.message ?? 'ChatGPT stream failed');
+					} else if (!state.terminal && cut) {
+						send(OpenStreams.chatError());
+						OpenAiClient.recordOutcome(telemetry, (cut as ServerDraining).message, true);
 					} else if (!state.terminal) {
 						logger.error(`[Codex] ${incomplete}`);
 						send(StreamChunkMapper.chunk(state, {}, 'length'));
@@ -590,6 +603,7 @@ export class OpenAiClient {
 					OpenAiClient.recordOutcome(telemetry, `Stream processing failed: ${String(error)}`);
 					controller.error(error);
 				} finally {
+					OpenStreams.remove(cutter);
 					keepalive.stop();
 					// Not awaited: the client already has its terminal event, so upstream cancellation must not delay it.
 					void cancelReader();

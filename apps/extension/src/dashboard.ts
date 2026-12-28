@@ -6,7 +6,7 @@ import * as vscode from 'vscode';
 import { SharedLogStore } from './runtime-state/shared-log-store';
 import { LogRingBuffer } from './utils/log-ring-buffer';
 
-import type { DashboardPlacement, LogEntry, TunnelState, WebviewToExtension } from '@ungate/shared/frontend';
+import type { ApiStatus, DashboardPlacement, LogEntry, TunnelState, WebviewToExtension } from '@ungate/shared/frontend';
 
 const LOG_BUFFER_SIZE = 500;
 const LOG_POLL_INTERVAL_MS = 500;
@@ -37,6 +37,7 @@ export class Dashboard implements vscode.WebviewViewProvider {
 	private readonly apiLogBuffer = new LogRingBuffer(LOG_BUFFER_SIZE);
 	private readonly tunnelLogBuffer = new LogRingBuffer(LOG_BUFFER_SIZE);
 	private currentPort: number | null = null;
+	private apiStatus: ApiStatus | null = null;
 	private apiLogFileOffset = 0;
 	private tunnelLogFileOffset = 0;
 	private logPollTimer: NodeJS.Timeout | null = null;
@@ -123,6 +124,16 @@ export class Dashboard implements vscode.WebviewViewProvider {
 
 		this.sendPort();
 		this.rebuildHtml();
+	}
+
+	/** Lets the settings page see a restart through: the port message is not sent when the port stays the same. */
+	setApiStatus(status: ApiStatus): void {
+		if (this.apiStatus === status) {
+			return;
+		}
+
+		this.apiStatus = status;
+		this.postToWebviews({ type: 'api-status', status });
 	}
 
 	pushLog(source: 'api' | 'tunnel', entry: LogEntry): void {

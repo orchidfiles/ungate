@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiServer } from 'src/api-server';
 import { config } from 'src/runtime-state/config';
@@ -527,6 +529,177 @@ describe('ApiServer.runHealthCheckCycle', () => {
 		await internals.runHealthCheckCycle();
 
 		expect(stopSpy).not.toHaveBeenCalled();
+	});
+});
+
+describe('ApiServer stopping its API process', () => {
+	class FakeChild extends EventEmitter {
+		pid = 4242;
+		stdout = new EventEmitter();
+		stderr = new EventEmitter();
+		unref = vi.fn();
+		kill = vi.fn();
+	}
+
+	const LISTENING = Buffer.from('[ungate] listening on localhost:4783\n');
+
+	async function startedServer() {
+		const created = createServer();
+		const child = new FakeChild();
+		spawnMock.mockImplementationOnce(() => child as never);
+		vi.spyOn(getInternals(created.server), 'startHealthCheck').mockImplementation(() => {});
+		await created.server.start();
+		child.stdout.emit('data', LISTENING);
+
+		return { ...created, child, internals: getInternals(created.server) };
+	}
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() => Promise.reject(new Error('connection refused')))
+		);
+		spawnMock.mockClear();
+		spawnSyncMock.mockImplementation((_runtime, args: string[]) => {
+			const stdout = args[1]?.includes('process.execPath')
+				? '/usr/local/bin/node'
+				: '{"abi":"137","platform":"darwin","arch":"arm64"}';
+
+			return { error: undefined, status: 0, stdout, stderr: '' };
+		});
+		sleepMock.mockReset();
+		sleepMock.mockResolvedValue(undefined);
+		ensureInstalledMock.mockReset();
+		ensureInstalledMock.mockResolvedValue(undefined);
+		runtimeReadMock.mockReturnValue(createRuntimeState([], null));
+		runtimeMutateMock.mockImplementation((mutator) => Promise.resolve(mutator(createRuntimeState([], null))));
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	it('does not take the old port back from what a stopping API prints', async () => {
+		const { server, child, internals, onPortDetected } = await startedServer();
+		expect(internals.port).toBe(4783);
+		onPortDetected.mockClear();
+
+		await server.restart();
+		child.stdout.emit('data', Buffer.from('[shutdown] SIGTERM: draining\n'));
+
+		expect(internals.port).toBeNull();
+		expect(onPortDetected).not.toHaveBeenCalled();
+	});
+
+	it('does not take the old port back from a log line printed before SIGTERM is sent', async () => {
+		const { server, child, internals, onPortDetected } = await startedServer();
+		onPortDetected.mockClear();
+		let release: () => void = () => undefined;
+		resetApiForRestartMock.mockImplementationOnce(() => new Promise<void>((resolve) => (release = resolve)));
+
+		const restarting = server.restart();
+		child.stdout.emit('data', Buffer.from('→ Model: "x"\n'));
+		expect(child.kill).not.toHaveBeenCalled();
+		release();
+		await restarting;
+
+		expect(internals.port).toBeNull();
+		expect(onPortDetected).not.toHaveBeenCalled();
+	});
+
+	it('does not take the port back from an unresponsive API that logs while stopping', async () => {
+		const { child, internals, onPortDetected } = await startedServer();
+		internals.lastStatus = 'running';
+		for (let attempt = 0; attempt < config.apiServer.healthCheckFailureLimit; attempt += 1) {
+			await internals.runHealthCheckCycle();
+		}
+		expect(internals.port).toBeNull();
+		onPortDetected.mockClear();
+
+		child.stdout.emit('data', Buffer.from('[shutdown] SIGTERM: draining\n'));
+
+		expect(internals.port).toBeNull();
+		expect(onPortDetected).not.toHaveBeenCalled();
+	});
+
+	it('hurries a slow restart with a second SIGTERM and kills an API that ignores both', async () => {
+		const { server, child } = await startedServer();
+
+		await server.restart();
+		expect(child.kill.mock.calls).toEqual([[]]);
+
+		await vi.advanceTimersByTimeAsync(config.apiServer.drainTimeoutMs);
+		expect(child.kill.mock.calls).toEqual([[], []]);
+
+		await vi.advanceTimersByTimeAsync(config.apiServer.killGraceMs);
+		expect(child.kill.mock.calls).toEqual([[], [], ['SIGKILL']]);
+	});
+
+	it('hurries the drain but keeps one set of deadlines when restarted twice', async () => {
+		const { server, child } = await startedServer();
+
+		await server.restart();
+		await server.restart();
+		expect(child.kill.mock.calls).toEqual([[], []]);
+
+		await vi.advanceTimersByTimeAsync(config.apiServer.drainTimeoutMs + config.apiServer.killGraceMs);
+		expect(child.kill.mock.calls).toEqual([[], [], [], ['SIGKILL']]);
+	});
+
+	it('gives a stopped API the whole drain window before hurrying and killing it', async () => {
+		const { server, child } = await startedServer();
+
+		await server.stop();
+		await vi.advanceTimersByTimeAsync(config.apiServer.drainTimeoutMs - 1);
+		expect(child.kill.mock.calls).toEqual([[]]);
+
+		await vi.advanceTimersByTimeAsync(1);
+		expect(child.kill.mock.calls).toEqual([[], []]);
+
+		await vi.advanceTimersByTimeAsync(config.apiServer.killGraceMs);
+		expect(child.kill.mock.calls).toEqual([[], [], ['SIGKILL']]);
+	});
+
+	it('sends nothing more once the API has exited', async () => {
+		const { server, child } = await startedServer();
+
+		await server.stop();
+		child.emit('exit', null, 'SIGTERM');
+		await vi.advanceTimersByTimeAsync(config.apiServer.drainTimeoutMs + config.apiServer.killGraceMs);
+
+		expect(child.kill).toHaveBeenCalledTimes(1);
+	});
+
+	it('starts again after stopping a process that never spawned', async () => {
+		const { server, child } = await startedServer();
+		Object.assign(child, { pid: undefined });
+
+		await server.stop();
+		void server.start();
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(spawnMock).toHaveBeenCalledTimes(2);
+	});
+
+	it('starts a new API only after the unresponsive one has exited', async () => {
+		const { server, child, internals } = await startedServer();
+		internals.lastStatus = 'running';
+		for (let attempt = 0; attempt < config.apiServer.healthCheckFailureLimit; attempt += 1) {
+			await internals.runHealthCheckCycle();
+		}
+		expect(child.kill).toHaveBeenCalledTimes(1);
+
+		const starting = server.start();
+		await vi.advanceTimersByTimeAsync(config.apiServer.killGraceMs);
+		// The second SIGTERM makes an API that recovers meanwhile end its streams properly before SIGKILL.
+		expect(child.kill.mock.calls).toEqual([[], [], ['SIGKILL']]);
+		expect(spawnMock).toHaveBeenCalledTimes(1);
+
+		child.emit('exit', null, 'SIGKILL');
+		await starting;
+		expect(spawnMock).toHaveBeenCalledTimes(2);
 	});
 });
 
