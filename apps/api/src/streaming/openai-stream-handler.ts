@@ -153,6 +153,8 @@ export class OpenAIStreamHandler {
 				let sentStart = false;
 				let nextToolCallIndex = 0;
 				let completedToolCallCount = 0;
+				let sentText = false;
+				let refusalCategory: string | null = null;
 				let salvageFailed = false;
 				const streamStartedAt = Date.now();
 				let lastEmitAt = streamStartedAt;
@@ -267,7 +269,7 @@ export class OpenAIStreamHandler {
 					return true;
 				};
 
-				const mapFinishReason = (unexpectedEof: boolean): 'stop' | 'length' | 'tool_calls' => {
+				const mapFinishReason = (unexpectedEof: boolean): 'stop' | 'length' | 'content_filter' | 'tool_calls' => {
 					if (
 						unexpectedEof ||
 						salvageFailed ||
@@ -276,6 +278,10 @@ export class OpenAIStreamHandler {
 						stopReason === 'model_context_window_exceeded'
 					) {
 						return 'length';
+					}
+
+					if (stopReason === 'refusal') {
+						return 'content_filter';
 					}
 
 					if (completedToolCallCount > 0) {
@@ -294,12 +300,24 @@ export class OpenAIStreamHandler {
 					stopKeepalive();
 
 					logger.log(
-						`Stream stop_reason=${stopReason ?? 'none'} unexpectedEof=${unexpectedEof} completedToolCalls=${completedToolCallCount} maxUpstreamGapMs=${maxUpstreamGapMs}`
+						`Stream stop_reason=${stopReason ?? 'none'} refusalCategory=${refusalCategory ?? 'none'} unexpectedEof=${unexpectedEof} completedToolCalls=${completedToolCallCount} maxUpstreamGapMs=${maxUpstreamGapMs}`
 					);
 
 					if (unexpectedEof && activeToolCalls.size > 0) {
 						logger.error(`Unexpected EOF with open tool calls ${describeOpenTools()}`);
 						activeToolCalls.clear();
+					}
+
+					if (stopReason === 'refusal') {
+						if (!sentStart) {
+							safeEnqueue(new TextEncoder().encode(AnthropicToOpenai.streamStart(streamId, modelName)));
+							sentStart = true;
+						}
+
+						const notice = AnthropicToOpenai.refusalNotice(refusalCategory);
+						safeEnqueue(
+							new TextEncoder().encode(AnthropicToOpenai.streamChunk(streamId, modelName, sentText ? `\n\n${notice}` : notice))
+						);
 					}
 
 					const finishReason = mapFinishReason(unexpectedEof);
@@ -477,6 +495,7 @@ export class OpenAIStreamHandler {
 									}
 
 									safeEnqueue(new TextEncoder().encode(AnthropicToOpenai.streamChunk(streamId, modelName, event.delta.text)));
+									sentText = true;
 								}
 
 								if (event.type === 'message_start' && event.message?.usage) {
@@ -496,6 +515,10 @@ export class OpenAIStreamHandler {
 								if (event.type === 'message_delta') {
 									if (event.delta?.stop_reason) {
 										stopReason = event.delta.stop_reason;
+									}
+
+									if (event.delta?.stop_details?.category) {
+										refusalCategory = event.delta.stop_details.category;
 									}
 
 									if (event.usage && finalUsage) {

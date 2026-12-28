@@ -22,8 +22,23 @@ export class AnthropicToOpenai {
 		}
 
 		const stopReason = anthropicResponse.stop_reason;
+		const refusalCategory = stopReason === 'refusal' ? (anthropicResponse.stop_details?.category ?? null) : null;
+
+		if (stopReason === 'refusal') {
+			logger.log(`Claude refusal stop_reason=refusal category=${refusalCategory ?? 'none'}`);
+
+			const notice = AnthropicToOpenai.refusalNotice(refusalCategory);
+			content = content ? `${content}\n\n${notice}` : notice;
+		}
+
 		const finishReason =
-			stopReason === 'end_turn' || stopReason === null ? 'stop' : stopReason === 'max_tokens' ? 'length' : 'stop';
+			stopReason === 'refusal'
+				? 'content_filter'
+				: stopReason === 'end_turn' || stopReason === null
+					? 'stop'
+					: stopReason === 'max_tokens'
+						? 'length'
+						: 'stop';
 
 		const result: OpenAIChatResponse = {
 			id: `chatcmpl-${anthropicResponse.id ?? Date.now()}`,
@@ -39,6 +54,10 @@ export class AnthropicToOpenai {
 		};
 
 		return result;
+	}
+
+	static refusalNotice(category?: string | null): string {
+		return category ? `Claude declined this request (category: ${category}).` : 'Claude declined this request.';
 	}
 
 	static streamStart(id: string, model: string): string {
@@ -57,7 +76,7 @@ export class AnthropicToOpenai {
 		id: string,
 		model: string,
 		content?: string,
-		finishReason?: 'stop' | 'length' | 'tool_calls' | null,
+		finishReason?: 'stop' | 'length' | 'content_filter' | 'tool_calls' | null,
 		usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null
 	): string {
 		const chunk: {
