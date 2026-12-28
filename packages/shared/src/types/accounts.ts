@@ -1,4 +1,4 @@
-export type SubscriptionProvider = 'claude' | 'openai';
+export type SubscriptionProvider = 'claude' | 'openai' | 'gemini';
 export type AccountAvailability = 'available' | 'cooling_down' | 'needs_login';
 
 /** Safe for dashboards: never includes OAuth tokens. Times are Unix milliseconds. */
@@ -16,13 +16,23 @@ export interface SubscriptionAccount {
 	cooldownUntil: number | null;
 	cooldownReason: string | null;
 	cooldownEstimated: boolean;
+	/** Models out of quota on this account while the account itself stays usable (Gemini). */
+	modelCooldowns: AccountModelCooldown[];
 	/** Last known subscription usage; null until a usage fetch or proxied response reported it. */
 	usage: AccountUsage | null;
 }
 
+export interface AccountModelCooldown {
+	/** Upstream model name. */
+	model: string;
+	until: number;
+	reason: string;
+	estimated: boolean;
+}
+
 /** One subscription rate-limit window (e.g. Claude's 5-hour window, ChatGPT's weekly window). */
 export interface UsageWindow {
-	/** '5h' | '7d' | '7d_opus' | '7d_sonnet' | … for Claude; 'primary' | 'secondary' for ChatGPT. */
+	/** '5h' | '7d' | '7d_opus' | '7d_sonnet' | … for Claude; 'primary' | 'secondary' for ChatGPT; the Code Assist model id for Gemini. */
 	id: string;
 	/** Human-readable name, e.g. "5-hour", "Weekly", "Weekly (Opus)". */
 	label: string;
@@ -102,6 +112,12 @@ export interface AccountLoginSession {
 	error?: string;
 	expiresAt: number;
 }
+/** Google OAuth client used for Gemini sign-in; the secret is never returned. */
+export interface GeminiOAuthClientStatus {
+	source: 'dashboard' | 'environment' | null;
+	clientId: string | null;
+}
+
 export type AccountErrorCode =
 	| 'invalid_request'
 	| 'account_not_found'
@@ -109,7 +125,8 @@ export type AccountErrorCode =
 	| 'account_unavailable'
 	| 'revision_conflict'
 	| 'login_pending'
-	| 'login_start_failed';
+	| 'login_start_failed'
+	| 'login_not_configured';
 /** Error body of every account/session endpoint. `pendingSessionId` accompanies `login_pending` (409). */
 export interface AccountErrorResponse {
 	error: string;

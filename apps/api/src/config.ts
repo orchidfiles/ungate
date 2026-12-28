@@ -45,6 +45,28 @@ export const config = {
 		codexUrl: 'https://chatgpt.com/backend-api/codex',
 		/** Subscription usage (what Codex `/status` shows). */
 		usageUrl: 'https://chatgpt.com/backend-api/wham/usage'
+	},
+	gemini: {
+		/** The installed-app OAuth client is not bundled; `GeminiOAuthClient` reads the user's own. */
+		clientVersion: '2.33.0',
+		userAgent: `antigravity/hub/2.33.0 (aidev_client; os_type=${process.platform}; arch=${process.arch}; cl=1023160026)`,
+		oauth: {
+			authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+			tokenUrl: 'https://oauth2.googleapis.com/token',
+			userInfoUrl: 'https://www.googleapis.com/oauth2/v2/userinfo',
+			scope: [
+				'https://www.googleapis.com/auth/cloud-platform',
+				'https://www.googleapis.com/auth/userinfo.email',
+				'https://www.googleapis.com/auth/userinfo.profile',
+				'https://www.googleapis.com/auth/aicode',
+				'https://www.googleapis.com/auth/cclog',
+				'https://www.googleapis.com/auth/experimentsandconfigs'
+			].join(' '),
+			callbackPath: '/oauth2callback',
+			successUrl: 'https://developers.google.com/gemini-code-assist/auth_success_gemini'
+		},
+		/** Consumer Antigravity endpoint. Never fall back to the enterprise Code Assist host. */
+		codeAssistUrl: 'https://daily-cloudcode-pa.googleapis.com/v1internal'
 	}
 } as const;
 

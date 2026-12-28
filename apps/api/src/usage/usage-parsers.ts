@@ -14,6 +14,8 @@ import type { UsageWindow } from '@ungate/shared';
  *   reset_at | reset_after_seconds }`.
  * - ChatGPT response headers: `x-codex-{primary,secondary}-used-percent`, `-window-minutes`,
  *   `-reset-at` (unix seconds) or `-reset-after-seconds`.
+ * - Gemini `POST v1internal:retrieveUserQuota`: per-model `{ remainingFraction, resetTime }` buckets.
+ *   Code Assist responses carry no rate-limit headers.
  */
 
 const MINUTES_PER_DAY = 24 * 60;
@@ -45,6 +47,14 @@ interface CodexWindowInput {
 	usedPercent: number;
 	windowMinutes?: number;
 	resetsAt?: number;
+}
+
+interface GeminiBucket {
+	modelId: string;
+	/** Lowercased; empty when the bucket reports none. */
+	tokenType: string;
+	remaining: number;
+	resetsAt: number | null;
 }
 
 const CODEX_WINDOW_IDS: CodexWindowId[] = ['primary', 'secondary'];
@@ -357,5 +367,63 @@ export class UsageParser {
 		}
 
 		return orgType || null;
+	}
+
+	private static getGeminiBucket(value: unknown): GeminiBucket | undefined {
+		const bucket = UsageLimitClassifier.record(value);
+		const remaining = UsageLimitClassifier.finiteNumber(bucket?.remainingFraction);
+
+		if (!bucket || remaining === undefined || typeof bucket.modelId !== 'string' || !bucket.modelId.trim()) {
+			return undefined;
+		}
+
+		const parsed: GeminiBucket = {
+			modelId: bucket.modelId.trim(),
+			tokenType: '',
+			remaining,
+			resetsAt: UsageLimitClassifier.parseResetTimestamp(bucket.resetTime) ?? null
+		};
+
+		if (typeof bucket.tokenType === 'string') {
+			parsed.tokenType = bucket.tokenType.trim().toLowerCase();
+		}
+
+		return parsed;
+	}
+
+	/**
+	 * Gemini Code Assist `POST v1internal:retrieveUserQuota` body (what gemini-cli's `/stats` shows):
+	 * `{ buckets: [{ modelId, tokenType, remainingFraction: 0–1, remainingAmount, resetTime: ISO }] }`.
+	 * One window per bucket, id = model id (suffixed with the token type when a model has several);
+	 * used percent is `1 - remainingFraction`. Buckets without a fraction are skipped.
+	 */
+	static getGeminiQuotaBuckets(body: unknown): UsageWindow[] {
+		const raw = UsageLimitClassifier.record(body)?.buckets;
+
+		if (!Array.isArray(raw)) {
+			return [];
+		}
+
+		const buckets = raw
+			.map((value) => this.getGeminiBucket(value))
+			.filter((bucket): bucket is GeminiBucket => bucket !== undefined);
+
+		return buckets.map((bucket) => {
+			const window: UsageWindow = {
+				id: bucket.modelId,
+				label: bucket.modelId,
+				usedPercent: Math.round(this.clampPercent((1 - bucket.remaining) * 100)),
+				resetsAt: bucket.resetsAt,
+				windowMinutes: null
+			};
+			const sameModel = buckets.filter((other) => other.modelId === bucket.modelId);
+
+			if (sameModel.length > 1 && bucket.tokenType) {
+				window.id = `${bucket.modelId}_${bucket.tokenType}`;
+				window.label = `${bucket.modelId} (${this.titleCase(bucket.tokenType)})`;
+			}
+
+			return window;
+		});
 	}
 }

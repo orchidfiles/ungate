@@ -332,6 +332,9 @@ async function copyLoginLink(): Promise<void> {
 			{#each store.accounts as account (account.id)}
 				{@const badge = availabilityBadges[store.availability(account)]}
 				{@const cooldown = AccountFormat.cooldown(account, store.now)}
+				{@const modelCooldowns = account.modelCooldowns
+					.map((entry) => AccountFormat.modelCooldown(entry, store.now))
+					.filter((text) => text !== null)}
 				{@const disabledReason = useDisabledReason(account)}
 				{@const subtitle = AccountFormat.subtitle(account)}
 				<li
@@ -392,6 +395,12 @@ async function copyLoginLink(): Promise<void> {
 							{:else if store.availability(account) === 'needs_login'}
 								<p class="text-xs text-error-400">The saved login expired or was revoked. Reconnect to use this account.</p>
 							{/if}
+							{#each modelCooldowns as text (text)}
+								<p class="flex items-center gap-1 text-xs text-warning-400">
+									<IconClock class="size-3.5" />
+									{text}
+								</p>
+							{/each}
 							{#if editingId !== account.id}
 								{#if account.usage}
 									<div class="pt-1">
@@ -429,7 +438,7 @@ async function copyLoginLink(): Promise<void> {
 										Use account
 									</button>
 								{/if}
-								{#if store.availability(account) === 'cooling_down'}
+								{#if store.availability(account) === 'cooling_down' || modelCooldowns.length > 0}
 									<button
 										class="btn btn-sm preset-outlined-warning-500"
 										type="button"

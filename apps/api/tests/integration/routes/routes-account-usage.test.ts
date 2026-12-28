@@ -5,6 +5,7 @@ import { config } from 'src/config';
 import { OAuthAccounts, type OAuthAccountRow } from 'src/database/oauth-accounts';
 import anthropicPlugin from 'src/routes/anthropic';
 import authPlugin from 'src/routes/auth';
+import { ModelCooldowns } from 'src/usage/model-cooldowns';
 import { UsageFetcher } from 'src/usage/usage-fetcher';
 import { AccountUsageStore } from 'src/usage/usage-store';
 
@@ -492,6 +493,57 @@ describe('cooldown lift on upgrade', () => {
 		} finally {
 			await app.close();
 		}
+	});
+
+	it('lifts a Gemini model cooldown once a fresh fetch shows quota for that model', async () => {
+		const a = OAuthAccounts.saveLogin(
+			'gemini',
+			{ accessToken: 'token-g', refreshToken: 'refresh-g', expiresAt: Date.now() + HOUR },
+			{ providerUserId: 'g', providerAccountId: 'project-g', email: 'g@example.com' },
+			[]
+		);
+		const cooldown = { until: Date.now() + HOUR, reason: 'gemini_quota_exhausted', estimated: false, markedAt: Date.now() - 1000 };
+		ModelCooldowns.mark(a.id, 'gemini-4-carbon', cooldown);
+		ModelCooldowns.mark(a.id, 'gemini-flash', cooldown);
+		vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+			json({
+				buckets: [
+					{ modelId: 'gemini-4-carbon', remainingFraction: 0.5 },
+					{ modelId: 'gemini-flash', remainingFraction: 0 }
+				]
+			})
+		);
+		const app = await withPlugin(authPlugin);
+		try {
+			const response = await app.inject({ method: 'POST', url: '/auth/gemini/usage/refresh', payload: { accountId: a.id } });
+			expect(response.json<AccountListResponse>().accounts[0].modelCooldowns.map(({ model }) => model)).toEqual(['gemini-flash']);
+		} finally {
+			await app.close();
+		}
+	});
+
+	it('keeps a Gemini model cooldown set while the quota request was in flight', async () => {
+		const a = OAuthAccounts.saveLogin(
+			'gemini',
+			{ accessToken: 'token-g', refreshToken: 'refresh-g', expiresAt: Date.now() + HOUR },
+			{ providerUserId: 'g', providerAccountId: 'project-g', email: 'g@example.com' },
+			[]
+		);
+		vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+			ModelCooldowns.mark(a.id, 'gemini-4-carbon', {
+				until: Date.now() + HOUR,
+				reason: 'gemini_quota_exhausted',
+				estimated: false,
+				markedAt: Date.now()
+			});
+
+			return Promise.resolve(json({ buckets: [{ modelId: 'gemini-4-carbon', remainingFraction: 0.5 }] }));
+		});
+
+		await UsageFetcher.refresh('gemini', a.id, true);
+
+		expect(AccountUsageStore.get(a.id)?.windows).toMatchObject([{ id: 'gemini-4-carbon', usedPercent: 50 }]);
+		expect(ModelCooldowns.get(a.id, 'gemini-4-carbon')).toBeDefined();
 	});
 
 	it('keeps the cooldown while a window is still exhausted on the same plan', async () => {

@@ -178,7 +178,6 @@ describe('Claude account fallback (proxyRequest)', () => {
 		expect(json.error.type).toBe('rate_limit_error');
 		expect(json.error.message).toContain('All saved Claude subscription accounts');
 		expect(json.error.message).toContain(new Date(resetB * 1000).toISOString());
-		expect(OAuthAccounts.earliestCooldownEnd('claude')).toBe(resetB * 1000);
 		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBe(resetA * 1000);
 		expect(OAuthAccounts.get(b.id)?.cooldownUntil).toBe(resetB * 1000);
 		// The policy still points at the last account it switched to; no account is tried twice.
@@ -810,7 +809,7 @@ describe('ChatGPT Codex account fallback (OpenAiClient.proxy)', () => {
 		expect(json.error.type).toBe('usage_limit_reached');
 		expect(json.error.message).toContain('All saved ChatGPT subscription accounts');
 		expect(json.error.message).toContain('(estimated)');
-		const earliest = OAuthAccounts.earliestCooldownEnd('openai')!;
+		const earliest = Math.min(...OAuthAccounts.list('openai').map((row) => row.cooldownUntil!));
 		expect(earliest).toBeGreaterThanOrEqual(before + 60_000);
 		expect(earliest).toBeLessThanOrEqual(Date.now() + 60_000);
 		expect(Number(result.response.headers.get('retry-after'))).toBeLessThanOrEqual(60);

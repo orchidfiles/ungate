@@ -1,8 +1,5 @@
 import { logger } from 'src/utils/logger';
 
-import { OAuthAccounts } from '../database/oauth-accounts';
-import { UsageFetcher } from '../usage/usage-fetcher';
-
 import { AccountFallback, type InspectedAttempt } from './account-fallback';
 import { ResponsesSseProcessor } from './responses-stream-mapper';
 import { UsageLimitClassifier } from './usage-limit-classifier';
@@ -118,7 +115,8 @@ export class SsePrecommitGate {
 				buffered.push(result.value);
 				size += result.value.byteLength;
 
-				text += decoder.decode(result.value, { stream: true }).replaceAll('\r\n', '\n');
+				// Normalized over the whole buffer: a read can end between the `\r` and `\n` of a separator.
+				text = (text + decoder.decode(result.value, { stream: true })).replaceAll('\r\n', '\n');
 				const parts = text.split('\n\n');
 				text = parts.pop() ?? '';
 
@@ -183,7 +181,8 @@ export class SsePrecommitGate {
 		provider: SubscriptionProvider,
 		accountId: string,
 		credentialVersion: number | undefined,
-		headers: Headers
+		headers: Headers,
+		model?: string
 	): (error: Record<string, unknown> | undefined) => void {
 		let handled = false;
 
@@ -199,10 +198,7 @@ export class SsePrecommitGate {
 				return;
 			}
 
-			const until = limit.resetAt ?? Date.now();
-			if (OAuthAccounts.markCooldown(accountId, until, limit.reason, limit.estimated, credentialVersion)) {
-				UsageFetcher.refreshAfterCooldown(provider, accountId);
-			}
+			const until = AccountFallback.coolDown(provider, accountId, limit, credentialVersion, model);
 			logger.log(
 				`[accounts] ${provider} account ${accountId} usage limit after stream commit (${limit.reason}); no retry, cooldown until ${new Date(until).toISOString()}`
 			);
@@ -273,6 +269,10 @@ export class SsePrecommitGate {
 			return this.decideCodex(event);
 		}
 
+		if (provider === 'gemini') {
+			return this.decideGemini(event);
+		}
+
 		return this.decideAnthropic(event);
 	}
 
@@ -341,6 +341,46 @@ export class SsePrecommitGate {
 		}
 
 		return this.commit(type);
+	}
+
+	/**
+	 * Code Assist `streamGenerateContent?alt=sse`: each event is `{ response: { candidates, usageMetadata } }`;
+	 * an in-stream failure is a google.rpc status `{ error: { code, status, details } }`.
+	 */
+	private static decideGemini(event: Record<string, unknown>): Decision {
+		const error = UsageLimitClassifier.record(event.error);
+
+		if (error) {
+			return this.fail(error);
+		}
+
+		const candidates = UsageLimitClassifier.record(event.response)?.candidates;
+
+		if (!Array.isArray(candidates)) {
+			return CONTINUE;
+		}
+
+		const candidate = UsageLimitClassifier.record(candidates[0]);
+
+		if (typeof candidate?.finishReason === 'string') {
+			return this.commit(`finish:${candidate.finishReason}`);
+		}
+
+		const parts = UsageLimitClassifier.record(candidate?.content)?.parts;
+
+		if (!Array.isArray(parts)) {
+			return CONTINUE;
+		}
+
+		const hasOutput = parts
+			.map((part) => UsageLimitClassifier.record(part))
+			.some((part) => (typeof part?.text === 'string' && part.text !== '') || !!part?.functionCall);
+
+		if (!hasOutput) {
+			return CONTINUE;
+		}
+
+		return this.commit('parts');
 	}
 
 	private static isEventStream(response: Response): boolean {

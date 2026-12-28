@@ -26,13 +26,13 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 ## Model routing
 
 - `model_mappings` is the source of truth: each model ID maps to one provider. There is no global provider setting.
-- Branch order in `src/routes/openai.ts` matters: MiniMax (mapping or name prefix) → mapped OpenAI → mapped Cursor → Claude as the default. A Cursor mapping never falls through to Claude.
+- Branch order in `src/routes/openai.ts` matters: MiniMax (mapping or name prefix) → mapped OpenAI → mapped Cursor → mapped Gemini → Claude as the default. Cursor and Gemini mappings never fall through to Claude.
 - Cursor strips a trailing reasoning tier from the model ID and sends the effort separately, so `gpt-5.6-sol-fast-medium` arrives as `gpt-5.6-sol-fast`. `ModelMappings.resolveForChatCompletion` restores it. The dropped-suffix match must stay ahead of the upstream match, otherwise rows that differ only by service tier collapse into one.
 
 ## Database
 
 - SQLite through Drizzle and better-sqlite3. `~/.ungate/data.db` is the default, `~/.ungate/data-dev.db` is used in dev through `DB_PATH`. Check which one the running process uses before debugging auth or analytics.
-- Claude and ChatGPT logins live in `oauth_accounts` (tokens, cooldown, needs-login state, one row per account); `oauth_policies` holds the active account and auto-switch per provider. `provider_settings` holds the MiniMax key; Claude/OpenAI rows there come only from older builds and are adopted at startup.
+- Claude, ChatGPT and Gemini logins live in `oauth_accounts` (tokens, cooldown, needs-login state, one row per account); `oauth_policies` holds the active account and auto-switch per provider. `provider_settings` holds the MiniMax key and the user's Gemini OAuth client (`gemini-oauth-client`: `account_id` = client ID, `access_token` = secret); Claude/OpenAI rows there come only from older builds and are adopted at startup.
 - Generate migrations with `pnpm drizzle-kit generate --name <index>`; files are named `_0000.sql`, `_0001.sql`, …
 - When a rebase renumbers a migration, change the file name and its `idx`, `tag` and `when` in `drizzle/meta/_journal.json`. `when` must be later than in the previous entry: Drizzle silently skips a migration whose `when` is not above the last applied one. A local database that already ran a later `when` from another branch skips it too.
 - Default models are seeded only by migrations, with `INSERT OR IGNORE`. There are no runtime defaults in code.
@@ -44,6 +44,7 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 - Only an exhausted subscription limit, an active account still in cooldown from one, or an account whose credentials cannot be used starts rotation, and only with auto-switch on. Ordinary 429 throttling, `overloaded_error`, `server_error` and a rejected `overage` window alone do not rotate or set a cooldown.
 - An account that needs login, was removed, has no valid token, or still gets a 401 after the refresh retry rotates with reason `auth`. When every tried account failed on its login, the client gets a 429 with the earliest reset if auto-switch is on and another account is cooling down, otherwise a 401. With no active account to try, it is always a 401. Only a rejected or missing refresh token marks an account needs-login. A 401 from the model endpoint never does, even after a successful refresh: during a provider-wide outage one request would sign out the whole pool.
 - `SsePrecommitGate` can retry on another account only before output starts. Once text or a tool call has started, a limit sets the cooldown but the request is not replayed.
+- Gemini quota is per model: with `model` set, a limit cools down only that model on the account (`ModelCooldowns`, in memory) and the account stays available for other models.
 - Account switches compare the policy revision, so a manual selection made during a request wins over the automatic one.
 - The switch reason is saved as `lastSwitchReason` and shown in the dashboard. Give every new reason a text in `apps/web/src/features/auth/account-format.ts`; without one the user sees the raw code, and no test or type check catches it.
 - `telemetryDeferred` on the request context means the stream records its own analytics row; the route must not record a second one.
@@ -79,7 +80,9 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 
 ## Streaming
 
-- Cursor aborts a completion after about 125 s without a chunk. Codex and MiniMax streams send an empty chunk after 15 s of silence through `SseKeepalive`; call `touch()` on every chunk sent. The Claude stream has its own timer because it also enforces an upstream idle timeout.
+- Cursor aborts a completion after about 125 s without a chunk. Codex, MiniMax, Cursor and Gemini streams send an empty chunk after 15 s of silence through `SseKeepalive`; call `touch()` on every chunk sent. The Claude stream has its own keepalive timer. Claude and Gemini streams also abort an upstream that stays silent for 180 s.
+- A network read can end between the `\r` and `\n` of an SSE separator. Normalize CRLF over the accumulated buffer, not per chunk, or two events merge and are lost.
+- The client's abort can fail the upstream read before the downstream `cancel` arrives. Check the abort signal in the error path too, or the cancel is recorded as `source: 'error'`.
 - Codex and MiniMax tool calls are withheld until the upstream finishes successfully, so Cursor never runs a half-received call. An interrupted stream ends with `finish_reason: length`.
 
 ## ChatGPT Codex
@@ -87,6 +90,10 @@ Vitest does not type-check. `Promise.withResolvers` passes at runtime but fails 
 `/responses` streams tool calls in two formats, and both must become OpenAI `tool_calls`: `function_call` with `response.function_call_arguments.*`, and `custom_tool_call` with `response.custom_tool_call_input.*`.
 
 **Codex CLI as the client.** `/v1/responses` sends the body to the ChatGPT account pool as it came: `model_mappings` and the extra instruction do not apply, so the model must be an upstream name. Only the headers matched by `FORWARDED` in `src/routes/responses.ts` are sent, with the account's token and workspace id added; the client key must never go upstream. The one change to the body: after an account switch ChatGPT can refuse reasoning encrypted for the previous account, so `EncryptedReasoning` drops those items and the request is repeated once. Compaction items are kept, because they hold the only copy of the compacted history. Codex must be set up as a custom `model_providers` entry, as in the README: by its source code, it compresses request bodies with zstd only for the built-in OpenAI provider with a ChatGPT login, and the API does not decode zstd.
+
+## Gemini
+
+OpenAI messages cannot carry Gemini's `thoughtSignature`. `GeminiThoughtSignatures` keeps the signatures of tool calls in memory, keyed by account, model and the whole call, and puts them back when Cursor replays the call. On a miss (another account, an API restart) the synthetic signature from `src/adapter/openai-to-gemini.ts` is sent.
 
 ## MiniMax
 

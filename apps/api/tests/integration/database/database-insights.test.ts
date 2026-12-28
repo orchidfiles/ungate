@@ -60,6 +60,19 @@ describe('Analytics.getInsights', () => {
 		]);
 	});
 
+	it('reports Gemini costs as unknown, including failures on Gemini-routed models', () => {
+		getSqlite()
+			.prepare(
+				"INSERT OR IGNORE INTO model_mappings (id, label, provider, upstream_model) VALUES ('ungate-gemini-test', 'Gemini', 'gemini', 'gemini-4-carbon')"
+			)
+			.run();
+		row(0, { source: 'gemini', model: 'ungate-gemini-test', accountId: 'acct-g' });
+		row(1, { source: 'error', model: 'ungate-gemini-test', accountId: 'acct-g' });
+
+		expect(Analytics.getRecent().map((request) => request.estimatedCost)).toEqual([null, null]);
+		expect(getSqlite().prepare("SELECT estimated_cost AS cost FROM requests WHERE source = 'gemini'").all()).toEqual([{ cost: 0 }]);
+	});
+
 	it('counts failed requests on Cursor-routed models as unknown cost', () => {
 		seedAccounts();
 		getSqlite()

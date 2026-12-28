@@ -24,6 +24,21 @@ describe('database-requests', () => {
 		});
 	});
 
+	it('stores no made-up Gemini price when tokens are updated', () => {
+		const id = Requests.record({
+			model: 'ungate-gemini-4-carbon',
+			source: 'gemini',
+			inputTokens: 10,
+			outputTokens: 20,
+			stream: true,
+			latencyMs: null
+		});
+		Requests.updateTokens(id, 100, 200);
+
+		const row = getDb().select().from(schema.requests).where(eq(schema.requests.id, id)).get();
+		expect(row).toMatchObject({ inputTokens: 100, outputTokens: 200, estimatedCost: 0 });
+	});
+
 	it('reports a failed request on a Cursor-routed model as unknown cost', () => {
 		getDb()
 			.insert(schema.modelMappings)

@@ -9,6 +9,7 @@ const resolveForChatCompletionMock = vi.fn();
 const proxyMiniMaxRequestMock = vi.fn();
 const proxyOpenAIRequestMock = vi.fn();
 const proxyRequestMock = vi.fn();
+const geminiProxyMock = vi.fn();
 const requestsRecordMock = vi.fn();
 const lastStopReasonMock = vi.fn();
 const cursorInvokeMock = vi.fn();
@@ -16,6 +17,12 @@ const cursorInvokeMock = vi.fn();
 vi.mock('src/proxy/cursor-bridge-client', () => ({
 	cursorBridgeClient: {
 		invoke: (...args: unknown[]) => cursorInvokeMock(...args)
+	}
+}));
+
+vi.mock('src/proxy/gemini-client', () => ({
+	GeminiClient: {
+		proxy: (...args: unknown[]) => geminiProxyMock(...args)
 	}
 }));
 
@@ -297,6 +304,69 @@ describe('routes-openai', () => {
 			expect.any(AbortSignal),
 			expect.objectContaining({ clientId: 'cursor' })
 		);
+		await app.close();
+	});
+
+	it('routes a gemini mapping to the Gemini client and never falls through to Claude', async () => {
+		const mapping = {
+			id: 'ungate-gemini-4-carbon-medium',
+			provider: 'gemini',
+			upstreamModel: 'gemini-4-carbon',
+			reasoningBudget: 'medium'
+		};
+		resolveForChatCompletionMock.mockReturnValueOnce(mapping);
+		geminiProxyMock.mockResolvedValueOnce({
+			response: new Response(JSON.stringify({ id: 'chatcmpl-gemini', choices: [{ message: { content: 'hi' } }] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			}),
+			context: { startTime: Date.now(), model: 'gemini-4-carbon', source: 'gemini', inputTokens: 5, outputTokens: 6 }
+		});
+
+		const app = await withPlugin(openaiPlugin, { apiKey: 'secret' });
+		const response = await app.inject({
+			method: 'POST',
+			url: '/v1/chat/completions',
+			headers: { 'x-api-key': 'secret' },
+			payload: { model: 'ungate-gemini-4-carbon-medium', messages: [{ role: 'user', content: 'hi' }], stream: false }
+		});
+
+		expect(response.statusCode).toBe(200);
+		expect(response.json()).toEqual({ id: 'chatcmpl-gemini', choices: [{ message: { content: 'hi' } }] });
+		expect(geminiProxyMock).toHaveBeenCalledWith(
+			expect.objectContaining({ model: 'ungate-gemini-4-carbon-medium' }),
+			mapping,
+			expect.any(AbortSignal)
+		);
+		expect(proxyRequestMock).not.toHaveBeenCalled();
+		expect(proxyOpenAIRequestMock).not.toHaveBeenCalled();
+		expect(proxyMiniMaxRequestMock).not.toHaveBeenCalled();
+		expect(requestsRecordMock).toHaveBeenCalledWith(
+			expect.objectContaining({ source: 'gemini', inputTokens: 5, outputTokens: 6 })
+		);
+		await app.close();
+	});
+
+	it.each([
+		{ stopReason: 'aborted', status: 499, source: 'gemini' },
+		{ stopReason: 'error', status: 502, source: 'error' }
+	])('records a failed gemini request with stopReason $stopReason as source $source', async ({ stopReason, status, source }) => {
+		resolveForChatCompletionMock.mockReturnValueOnce({ id: 'g', provider: 'gemini', upstreamModel: 'gemini-4-carbon' });
+		geminiProxyMock.mockResolvedValueOnce({
+			response: new Response(JSON.stringify({ error: { message: 'failed', type: 'api_error' } }), { status }),
+			context: { startTime: Date.now(), model: 'g', source: 'gemini', telemetry: { stopReason } }
+		});
+
+		const app = await withPlugin(openaiPlugin, { apiKey: 'secret' });
+		const response = await app.inject({
+			method: 'POST',
+			url: '/v1/chat/completions',
+			headers: { 'x-api-key': 'secret' },
+			payload: { model: 'g', messages: [{ role: 'user', content: 'hi' }] }
+		});
+
+		expect(response.statusCode).toBe(status);
+		expect(requestsRecordMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ source, stopReason }));
 		await app.close();
 	});
 

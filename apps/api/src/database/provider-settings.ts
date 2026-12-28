@@ -7,7 +7,32 @@ import { getDb } from './index';
 
 import type { AIProviderName, OAuthCredentials } from '../auth/base-provider';
 
+/** `provider_settings` row of the user's Gemini OAuth client: `account_id` = client id, `access_token` = client secret. */
+const GEMINI_OAUTH_CLIENT = 'gemini-oauth-client';
+
 export class ProviderSettings {
+	static getGeminiOAuthClient(): { clientId: string; clientSecret: string } | null {
+		const row = getDb().select().from(providerSettings).where(eq(providerSettings.provider, GEMINI_OAUTH_CLIENT)).get();
+
+		if (!row?.accountId) {
+			return null;
+		}
+
+		return { clientId: row.accountId, clientSecret: row.accessToken };
+	}
+
+	static saveGeminiOAuthClient(clientId: string, clientSecret: string): void {
+		getDb()
+			.insert(providerSettings)
+			.values({ provider: GEMINI_OAUTH_CLIENT, accessToken: clientSecret, accountId: clientId, createdAt: Date.now() })
+			.onConflictDoUpdate({ target: providerSettings.provider, set: { accessToken: clientSecret, accountId: clientId } })
+			.run();
+	}
+
+	static removeGeminiOAuthClient(): void {
+		getDb().delete(providerSettings).where(eq(providerSettings.provider, GEMINI_OAUTH_CLIENT)).run();
+	}
+
 	static get(provider: AIProviderName) {
 		if (provider === 'claude' || provider === 'openai') {
 			const row = OAuthAccounts.active(provider);

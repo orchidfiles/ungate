@@ -1,6 +1,7 @@
 import { logger } from 'src/utils/logger';
 
 import { OAuthAccounts, PROVIDER_LABEL, type OAuthAccountRow } from '../database/oauth-accounts';
+import { ModelCooldowns, type ModelCooldown } from '../usage/model-cooldowns';
 import { UsageFetcher } from '../usage/usage-fetcher';
 import { AccountUsageStore } from '../usage/usage-store';
 
@@ -8,7 +9,7 @@ import { UsageLimitClassifier, type UsageLimitClassification } from './usage-lim
 
 import type { SubscriptionProvider } from '@ungate/shared';
 
-/** Minimal shape both `OAuth.getValidToken` and `OpenAIOAuthService.getValidToken` return. */
+/** Minimal shape every subscription provider's `getValidToken` returns. */
 export interface PinnedCredentials {
 	localAccountId?: string;
 	credentialVersion?: number;
@@ -31,6 +32,8 @@ export interface PinnedAttempt<C extends PinnedCredentials> {
 
 export interface AccountFallbackOptions<C extends PinnedCredentials> {
 	provider: SubscriptionProvider;
+	/** Upstream model, for providers with per-model quota: a limit then cools down only this model on the account. */
+	model?: string;
 	/** Valid credentials for exactly this local account (refreshing if needed), or null. */
 	getCredentials: (accountId: string) => Promise<C | null>;
 	/**
@@ -100,6 +103,13 @@ interface AuthFailure<C> {
 /** Rotation reason for an account whose credentials cannot be used (needs login, removed, rejected after refresh). */
 const AUTH_ROTATION = 'auth';
 
+interface RetryTime {
+	at: number;
+	estimated: boolean;
+	/** Reason of the cooldown that ends at `at`. */
+	reason: string;
+}
+
 const NO_CREDENTIALS = { kind: 'no_credentials' } as const;
 
 /** Hop-by-hop / representation headers that are stale once a body has been read and re-wrapped. */
@@ -122,7 +132,7 @@ export class AccountFallback {
 	 * No database transaction spans a network call.
 	 */
 	static async run<C extends PinnedCredentials>(options: AccountFallbackOptions<C>): Promise<AccountFallbackOutcome<C>> {
-		const { provider } = options;
+		const { provider, model } = options;
 		const inspect = options.inspect ?? ((response: Response) => this.inspectHttp(provider, response));
 		const attempted = new Set<string>();
 		let lastLimit: LimitRecord | undefined;
@@ -130,7 +140,7 @@ export class AccountFallback {
 		let lastRotation: string | null = null;
 		/** The last upstream 401, answered as-is when no account in the pool could serve the request. */
 		let lastAuthFailure: AuthFailure<C> | undefined;
-		let current = this.initialCandidate(provider);
+		let current = this.initialCandidate(provider, model);
 
 		while (current) {
 			options.signal?.throwIfAborted();
@@ -138,19 +148,25 @@ export class AccountFallback {
 			attempted.add(account.id);
 			const fresh = OAuthAccounts.get(account.id, provider);
 
-			if (!fresh || !OAuthAccounts.isEligible(fresh)) {
+			const modelCooldown = this.modelCooldown(account.id, model);
+
+			if (!fresh || !OAuthAccounts.isEligible(fresh) || modelCooldown) {
 				const unavailable = this.unavailableReason(fresh);
 				let switchReason = AUTH_ROTATION;
 				lastRotation = AUTH_ROTATION;
 
 				if (fresh && !fresh.needsLogin) {
-					lastLimit = { accountId: fresh.id, reason: fresh.cooldownReason ?? 'cooling_down', headers: {} };
+					lastLimit = {
+						accountId: fresh.id,
+						reason: modelCooldown?.reason ?? fresh.cooldownReason ?? 'cooling_down',
+						headers: {}
+					};
 					lastRotation = lastLimit.reason;
 					switchReason = unavailable;
 				}
 
 				logger.log(`[accounts] ${provider} account ${account.id} unavailable (${unavailable}), skipping`);
-				current = this.advance(provider, revision, account.id, switchReason, attempted);
+				current = this.advance(provider, revision, account.id, switchReason, attempted, model);
 				continue;
 			}
 
@@ -159,7 +175,7 @@ export class AccountFallback {
 			if (!credentials || (credentials.localAccountId !== undefined && credentials.localAccountId !== account.id)) {
 				lastRotation = AUTH_ROTATION;
 				logger.log(`[accounts] ${provider} account ${account.id} has no usable credentials, skipping`);
-				current = this.advance(provider, revision, account.id, AUTH_ROTATION, attempted);
+				current = this.advance(provider, revision, account.id, AUTH_ROTATION, attempted, model);
 				continue;
 			}
 
@@ -182,7 +198,7 @@ export class AccountFallback {
 				};
 				lastRotation = AUTH_ROTATION;
 				logger.log(`[accounts] ${provider} account ${account.id} rejected (401${refreshed ? ' after refresh' : ''}), skipping`);
-				current = this.advance(provider, revision, account.id, AUTH_ROTATION, attempted);
+				current = this.advance(provider, revision, account.id, AUTH_ROTATION, attempted, model);
 				continue;
 			}
 
@@ -208,27 +224,23 @@ export class AccountFallback {
 			const { limit } = inspected;
 			await this.release(sent.response);
 			await this.release(inspected.response);
-			const until = limit.resetAt ?? Date.now();
-			if (OAuthAccounts.markCooldown(account.id, until, limit.reason, limit.estimated, sent.credentials.credentialVersion)) {
-				// Picks up an upgrade promptly; the fetch can only lift the cooldown, never extend it.
-				UsageFetcher.refreshAfterCooldown(provider, account.id);
-			}
+			const until = this.coolDown(provider, account.id, limit, sent.credentials.credentialVersion, model);
 			lastLimit = { accountId: account.id, reason: limit.reason, headers: this.safeRetryHeaders(sent.response.headers) };
 			lastRotation = limit.reason;
 			logger.log(
 				`[accounts] ${provider} account ${account.id} usage limit (${limit.reason}); cooldown until ${this.describeTime(until, limit.estimated)}`
 			);
-			current = this.advance(provider, revision, account.id, limit.reason, attempted);
+			current = this.advance(provider, revision, account.id, limit.reason, attempted, model);
 		}
 
 		if (lastLimit) {
-			return this.limitedOutcome(provider, lastLimit, attempted.size);
+			return this.limitedOutcome(provider, lastLimit, attempted.size, model);
 		}
 
-		const poolLimit = this.untriedPoolLimit(provider, attempted);
+		const poolLimit = this.untriedPoolLimit(provider, attempted, model);
 
 		if (poolLimit) {
-			return this.limitedOutcome(provider, poolLimit, attempted.size, true);
+			return this.limitedOutcome(provider, poolLimit, attempted.size, model, true);
 		}
 
 		if (lastAuthFailure) {
@@ -246,6 +258,86 @@ export class AccountFallback {
 		}
 
 		return NO_CREDENTIALS;
+	}
+
+	/**
+	 * Cools down the account, or only `model` on it when the provider's quota is per model, and
+	 * returns the end time. A stale request (older credential generation) changes nothing.
+	 */
+	static coolDown(
+		provider: SubscriptionProvider,
+		accountId: string,
+		limit: UsageLimitClassification,
+		credentialVersion?: number,
+		model?: string
+	): number {
+		const now = Date.now();
+		const until = limit.resetAt ?? now;
+		let marked = false;
+
+		if (model === undefined) {
+			marked = OAuthAccounts.markCooldown(accountId, until, limit.reason, limit.estimated, credentialVersion);
+		} else {
+			const row = OAuthAccounts.get(accountId, provider);
+			marked = !!row && (credentialVersion === undefined || row.credentialVersion === credentialVersion);
+
+			if (marked) {
+				ModelCooldowns.mark(accountId, model, { until, reason: limit.reason, estimated: limit.estimated, markedAt: now });
+			}
+		}
+
+		if (marked) {
+			// Picks up an upgrade promptly; the fetch can only lift the cooldown, never extend it.
+			UsageFetcher.refreshAfterCooldown(provider, accountId);
+		}
+
+		return until;
+	}
+
+	private static modelCooldown(accountId: string, model: string | undefined): ModelCooldown | undefined {
+		if (model === undefined) {
+			return undefined;
+		}
+
+		return ModelCooldowns.get(accountId, model);
+	}
+
+	/** Ids of accounts that cannot serve `model` right now although the account itself is available. */
+	private static modelLimitedIds(provider: SubscriptionProvider, model: string | undefined): string[] {
+		return OAuthAccounts.list(provider)
+			.map((row) => row.id)
+			.filter((id) => this.modelCooldown(id, model));
+	}
+
+	/** Earliest moment any signed-in account can serve the request again, or null when none is cooling down. */
+	private static earliestRetry(provider: SubscriptionProvider, model: string | undefined, now: number): RetryTime | null {
+		const retries: RetryTime[] = [];
+
+		for (const row of OAuthAccounts.list(provider).filter((account) => !account.needsLogin)) {
+			const retry = this.accountRetry(row, model, now);
+
+			if (retry) {
+				retries.push(retry);
+			}
+		}
+
+		return retries.sort((a, b) => a.at - b.at)[0] ?? null;
+	}
+
+	/** The later of the account's own cooldown and the model's cooldown on it. */
+	private static accountRetry(row: OAuthAccountRow, model: string | undefined, now: number): RetryTime | null {
+		const cooldown = this.modelCooldown(row.id, model);
+		let retry: RetryTime | null = null;
+
+		if (row.cooldownUntil !== null && row.cooldownUntil > now) {
+			retry = { at: row.cooldownUntil, estimated: row.cooldownEstimated, reason: row.cooldownReason ?? 'cooling_down' };
+		}
+
+		if (cooldown && cooldown.until > (retry?.at ?? now)) {
+			retry = { at: cooldown.until, estimated: cooldown.estimated, reason: cooldown.reason };
+		}
+
+		return retry;
 	}
 
 	private static unavailableReason(account: OAuthAccountRow | undefined): string {
@@ -271,14 +363,16 @@ export class AccountFallback {
 	}
 
 	/**
-	 * Default HTTP-level inspection. Only 429s can be usage limits for either provider, so other
-	 * responses pass through untouched (body unread). A 429 body is read once to classify; a
-	 * non-limit 429 is rebuilt with the same status/body and stale length/encoding headers removed.
+	 * Default HTTP-level inspection. Only 429s (plus Gemini's 403 `SUBSCRIPTION_REQUIRED`) can be
+	 * usage limits, so other responses pass through untouched (body unread). A candidate body is read
+	 * once to classify; a non-limit one is rebuilt with the same status/body and stale
+	 * length/encoding headers removed.
 	 */
 	static async inspectHttp(provider: SubscriptionProvider, response: Response): Promise<InspectedAttempt> {
 		const attempt: InspectedAttempt = { response };
+		const candidate = response.status === 429 || (provider === 'gemini' && response.status === 403);
 
-		if (response.status !== 429) {
+		if (!candidate) {
 			return attempt;
 		}
 
@@ -375,7 +469,7 @@ export class AccountFallback {
 		return result;
 	}
 
-	private static initialCandidate(provider: SubscriptionProvider): Candidate | undefined {
+	private static initialCandidate(provider: SubscriptionProvider, model: string | undefined): Candidate | undefined {
 		const { policy, account } = OAuthAccounts.selection(provider);
 
 		if (account) {
@@ -390,7 +484,10 @@ export class AccountFallback {
 
 		// Nothing active (e.g. the last active account was removed while others were cooling down):
 		// adopt the first eligible saved account, CAS-guarded so a concurrent manual pick wins.
-		const first = OAuthAccounts.nextEligible(provider, null);
+		// When every account is limited for this model, any eligible one is adopted so the client gets a 429, not a 401.
+		const first =
+			OAuthAccounts.nextEligible(provider, null, this.modelLimitedIds(provider, model)) ??
+			OAuthAccounts.nextEligible(provider, null);
 
 		if (!first || !OAuthAccounts.compareAndSelect(provider, policy.revision, null, first.id, 'auto_recover')) {
 			return undefined;
@@ -417,13 +514,15 @@ export class AccountFallback {
 		revision: number,
 		failedId: string,
 		reason: string,
-		attempted: Set<string>
+		attempted: Set<string>,
+		model: string | undefined
 	): Candidate | undefined {
 		if (!OAuthAccounts.policy(provider).autoSwitch) {
 			return undefined;
 		}
 
-		const next = OAuthAccounts.switchToNextEligible(provider, revision, failedId, reason, attempted);
+		const exclude = new Set([...attempted, ...this.modelLimitedIds(provider, model)]);
+		const next = OAuthAccounts.switchToNextEligible(provider, revision, failedId, reason, exclude);
 		const after = OAuthAccounts.selection(provider);
 
 		if (next) {
@@ -438,7 +537,7 @@ export class AccountFallback {
 			return switched;
 		}
 
-		if (after.account && !attempted.has(after.account.id) && OAuthAccounts.isEligible(after.account)) {
+		if (after.account && !exclude.has(after.account.id) && OAuthAccounts.isEligible(after.account)) {
 			logger.log(`[accounts] ${provider} following concurrent selection ${after.account.id} after ${failedId} (${reason})`);
 
 			const followed: Candidate = { account: after.account, revision: after.policy.revision };
@@ -453,21 +552,24 @@ export class AccountFallback {
 	 * Limit to report when every tried account failed on its login while others were skipped because
 	 * they are cooling down: the client then learns when to retry instead of getting a bare 401.
 	 */
-	private static untriedPoolLimit(provider: SubscriptionProvider, attempted: Set<string>): LimitRecord | undefined {
+	private static untriedPoolLimit(
+		provider: SubscriptionProvider,
+		attempted: Set<string>,
+		model: string | undefined
+	): LimitRecord | undefined {
 		const lastTried = [...attempted].at(-1);
 
 		if (!lastTried || !OAuthAccounts.policy(provider).autoSwitch) {
 			return undefined;
 		}
 
-		const retryAt = OAuthAccounts.earliestCooldownEnd(provider);
+		const retry = this.earliestRetry(provider, model, Date.now());
 
-		if (retryAt === null) {
+		if (!retry) {
 			return undefined;
 		}
 
-		const cooling = OAuthAccounts.list(provider).find((row) => !row.needsLogin && row.cooldownUntil === retryAt);
-		const limit: LimitRecord = { accountId: lastTried, reason: cooling?.cooldownReason ?? 'cooling_down', headers: {} };
+		const limit: LimitRecord = { accountId: lastTried, reason: retry.reason, headers: {} };
 
 		return limit;
 	}
@@ -476,6 +578,7 @@ export class AccountFallback {
 		provider: SubscriptionProvider,
 		last: LimitRecord,
 		attempts: number,
+		model: string | undefined,
 		loginFailed = false
 	): AccountFallbackOutcome<C> {
 		const now = Date.now();
@@ -485,14 +588,20 @@ export class AccountFallback {
 		let retryAt: number | null = null;
 		let estimated = false;
 		let message: string;
+		let scope = '';
+
+		if (model !== undefined) {
+			scope = ` for ${model}`;
+		}
 
 		if (autoSwitch) {
-			retryAt = OAuthAccounts.earliestCooldownEnd(provider, now);
-			estimated = OAuthAccounts.list(provider).some((row) => row.cooldownUntil === retryAt && row.cooldownEstimated);
-			message = `All saved ${label} subscription accounts have reached their usage limit.`;
+			const retry = this.earliestRetry(provider, model, now);
+			retryAt = retry?.at ?? null;
+			estimated = retry?.estimated ?? false;
+			message = `All saved ${label} subscription accounts have reached their usage limit${scope}.`;
 
 			if (loginFailed) {
-				message = `No saved ${label} account is available: at least one was rejected or needs to sign in again, the rest have reached their usage limit.`;
+				message = `No saved ${label} account is available: at least one was rejected or needs to sign in again, the rest have reached their usage limit${scope}.`;
 			}
 
 			if (retryAt) {
@@ -501,17 +610,23 @@ export class AccountFallback {
 				message += ' Reconnect or add another account in Ungate.';
 			}
 		} else {
-			estimated = !!failed?.cooldownEstimated;
+			let retry: RetryTime | null = null;
+
+			if (failed) {
+				retry = this.accountRetry(failed, model, now);
+			}
+
+			estimated = retry?.estimated ?? false;
 			message = `The active ${label} account`;
 
 			if (failed) {
 				message = `${label} account "${failed.label}"`;
 			}
 
-			message += ' has reached its usage limit and automatic account switching is off.';
+			message += ` has reached its usage limit${scope} and automatic account switching is off.`;
 
-			if (failed?.cooldownUntil && failed.cooldownUntil > now) {
-				retryAt = failed.cooldownUntil;
+			if (retry) {
+				retryAt = retry.at;
 				message += ` Retry after ${this.describeTime(retryAt, estimated)}, or select another account in Ungate.`;
 			} else {
 				message += ' Select another account in Ungate.';
