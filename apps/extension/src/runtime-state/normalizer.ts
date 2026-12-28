@@ -55,6 +55,10 @@ export class RuntimeStateNormalizer {
 			};
 		}
 
+		if (parsed.success && parsed.data.cursorProxy) {
+			next.cursorProxy = { ...next.cursorProxy, ...parsed.data.cursorProxy };
+		}
+
 		if (parsed.success && parsed.data.tunnelProvider) {
 			next.tunnelProvider = parsed.data.tunnelProvider;
 		}

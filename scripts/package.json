@@ -5,6 +5,8 @@
 	"scripts": {
 		"tunnel": "tsx tunnel/main.ts",
 		"build-package": "sh build-package/run.sh",
+		"reinstall-extension": "bash reinstall-extension/run.sh",
+		"list-cursor-models": "bash list-cursor-models/run.sh",
 		"check-tunnels": "sh check-tunnels/run.sh",
 		"reset-sqlite-binary": "sh reset-sqlite-binary/run.sh",
 		"update-node-version": "sh update-node-version/run.sh",

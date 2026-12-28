@@ -43,6 +43,7 @@ The API's side of the shutdown is in `.cursor/skills/ungate-api/SKILL.md` → Se
 ## Quick tunnel
 
 - `cloudflared` runs detached so that it survives an extension-host crash. The next window adopts it by the recorded pid and metrics port. Closing the last window still stops it.
+- The runtime state records one pid, so `start()`, `stop()` and a successful `adoptOrphanedTunnel()` also stop every other `cloudflared` Ungate started. They are recognized by the `--logfile` argument, so a `cloudflared` the user runs is never touched. After a failed adoption leave the others alone: the next start or stop cleans them up.
 - The public URL comes from `GET /quicktunnel` on the metrics port, not from the log. `api.trycloudflare.com` in that response is not a tunnel hostname; ignore it.
 - Failed starts and unexpected exits are retried with backoff. `stop()` or a newer `start()` must cancel every pending retry (the `generation` check).
 - Windows has no `ps`: process command lines come from `Get-CimInstance` there, and from `/proc` on Linux.

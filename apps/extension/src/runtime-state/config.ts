@@ -9,7 +9,16 @@ export const config = {
 		stateFilePath: path.join(baseDir, 'runtime-state.json'),
 		lockPath: path.join(baseDir, 'runtime-state.lock'),
 		sharedLogPath: path.join(baseDir, 'extension.log'),
-		cloudflaredLogPath: path.join(baseDir, 'cloudflared.log')
+		cloudflaredLogPath: path.join(baseDir, 'cloudflared.log'),
+		cursorProxyLogPath: path.join(baseDir, 'cursor-proxy.log')
+	},
+	cursorProxy: {
+		port: 4790,
+		logFollowIntervalMs: 250,
+		// Pauses between automatic restarts; after the last one the user decides.
+		restartDelaysMs: [1000, 5000, 15000],
+		// Uptime after which earlier crashes no longer count towards that limit.
+		stableAfterMs: 60000
 	},
 	runtimeState: {
 		// Max age for a client heartbeat before the window is considered stale.

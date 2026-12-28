@@ -10,7 +10,7 @@ export * from './helpers/utils';
 export * from './schemas';
 
 import type { DashboardPlacement } from './constants';
-import type { ApiStatus, LogEntry, TunnelProvider, TunnelState } from './types';
+import type { ApiStatus, LogEntry, LogSource, RuntimeCursorProxyState, TunnelProvider, TunnelState } from './types';
 
 export type ExtensionToWebview =
 	| { type: 'port'; port: number | null }
@@ -21,9 +21,10 @@ export type ExtensionToWebview =
 	| { type: 'tunnel-config'; provider: TunnelProvider; tokenSet: boolean; domain: string | null }
 	| { type: 'dashboard-placement-state'; placement: DashboardPlacement }
 	| { type: 'cursor-provider-state'; enabled: boolean; billingGuard: boolean }
-	| { type: 'log'; source: 'api' | 'tunnel'; entry: LogEntry }
-	| { type: 'log-bulk'; source: 'api' | 'tunnel'; entries: LogEntry[] }
-	| { type: 'logs-cleared'; source: 'api' | 'tunnel' };
+	| { type: 'cursor-proxy-state'; state: RuntimeCursorProxyState }
+	| { type: 'log'; source: LogSource; entry: LogEntry }
+	| { type: 'log-bulk'; source: LogSource; entries: LogEntry[] }
+	| { type: 'logs-cleared'; source: LogSource };
 
 export type WebviewToExtension =
 	| { type: 'webview-ready' }
@@ -39,4 +40,6 @@ export type WebviewToExtension =
 	| { type: 'set-ngrok-domain'; domain: string | null }
 	| { type: 'set-cursor-provider-enabled'; enabled: boolean }
 	| { type: 'set-cursor-billing-guard'; enabled: boolean }
-	| { type: 'clear-logs'; source: 'api' | 'tunnel' };
+	| { type: 'set-cursor-proxy-enabled'; enabled: boolean }
+	| { type: 'restart-cursor-proxy' }
+	| { type: 'clear-logs'; source: LogSource };

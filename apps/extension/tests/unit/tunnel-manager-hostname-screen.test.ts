@@ -54,6 +54,7 @@ vi.mock('node:fs', async (importOriginal) => {
 vi.mock('src/runtime-state', () => {
 	return {
 		CloudflaredProcess: {
+			findByLogPath: () => [],
 			isRunningCommand: (pid: number, port: number | null) => mocks.isRunningCommandMock(pid, port),
 			terminate: (pid: number) => process.kill(pid)
 		},

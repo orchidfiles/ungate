@@ -87,6 +87,8 @@ export class TunnelManager {
 		}
 
 		if (adopted) {
+			this.stopLeftoverProcesses();
+
 			return;
 		}
 
@@ -95,6 +97,7 @@ export class TunnelManager {
 		}
 
 		this.stopProcesses();
+		this.stopLeftoverProcesses();
 
 		const provider = RuntimeStateStore.read().tunnelProvider;
 
@@ -118,8 +121,9 @@ export class TunnelManager {
 	}
 
 	/**
-	 * Stops whatever this manager runs and the detached cloudflared recorded in the runtime state,
-	 * which a crashed extension host may have left behind without any window adopting it.
+	 * Stops whatever this manager runs, the detached cloudflared recorded in the runtime state,
+	 * which a crashed extension host may have left behind without any window adopting it, and
+	 * older ones the state no longer records.
 	 */
 	stop(): void {
 		this.generation++;
@@ -131,12 +135,14 @@ export class TunnelManager {
 
 		this.stopProcesses();
 		this.stopRecordedProcess();
+		this.stopLeftoverProcesses();
 		this.setState({ status: 'stopped', url: null, error: null });
 	}
 
 	/**
 	 * Takes over a quick tunnel whose owner window is gone, so Stop and Restart in this window
-	 * reach it. Does nothing when this manager already runs or starts a tunnel.
+	 * reach it, and stops the other tunnels left by earlier sessions. Does nothing when this
+	 * manager already runs or starts a tunnel.
 	 */
 	async adoptOrphanedTunnel(port: number): Promise<boolean> {
 		if (this.adopting || this.state.status !== 'stopped' || this.cloudflared || this.ngrok) {
@@ -150,7 +156,13 @@ export class TunnelManager {
 			this.retryAttempt = 0;
 			this.quickTunnelPort = port;
 
-			return await this.adoptRunningTunnel(port, generation);
+			const adopted = await this.adoptRunningTunnel(port, generation);
+
+			if (adopted) {
+				this.stopLeftoverProcesses();
+			}
+
+			return adopted;
 		} finally {
 			this.adopting = false;
 		}
@@ -190,6 +202,31 @@ export class TunnelManager {
 		}
 
 		this.retirePid(pid);
+	}
+
+	/**
+	 * The runtime state records one pid, so a tunnel replaced without being stopped would run
+	 * forever. Kills every quick tunnel Ungate started except the one this manager holds.
+	 */
+	private stopLeftoverProcesses(): void {
+		const currentPid = this.cloudflared?.getPid() ?? null;
+		const leftovers = CloudflaredProcess.findByLogPath(config.paths.cloudflaredLogPath).filter(
+			(pid) => pid !== currentPid && !this.retiredPids.has(pid)
+		);
+
+		if (leftovers.length === 0) {
+			return;
+		}
+
+		for (const pid of leftovers) {
+			this.retirePid(pid);
+		}
+
+		this.onLog({
+			timestamp: Date.now(),
+			level: 'info',
+			message: `Stopped cloudflared left from earlier sessions: ${leftovers.join(', ')}`
+		});
 	}
 
 	private retirePid(pid: number): void {

@@ -1,3 +1,5 @@
+import { gunzipSync } from 'node:zlib';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AccountLoginSessions } from 'src/auth/account-login-sessions';
@@ -8,6 +10,12 @@ import { OpenAIOAuthClient } from 'src/auth/openai/oauth-client';
 import { OpenAIOAuthService } from 'src/auth/openai/openai-oauth-service';
 import { OAuthAccounts } from 'src/database/oauth-accounts';
 import { proxyRequest } from 'src/proxy/anthropic-client';
+
+interface SentMessage {
+	headers: Record<string, string>;
+	body: Uint8Array;
+	dispatcher?: object;
+}
 
 const add = (id: string) =>
 	OAuthAccounts.saveLogin(
@@ -180,6 +188,45 @@ describe('account-scoped tokens', () => {
 		expect(result.response.status).toBe(200);
 		expect(seen).toEqual(['Bearer live-a', 'Bearer refreshed-a']);
 		expect(OAuthAccounts.get(b.id)?.accessToken).toBe('old-b');
+	});
+
+	it('compresses the Claude 401 retry and sends it through the same dispatcher', async () => {
+		const a = add('a');
+		OAuthAccounts.updateCredentials(a.id, a.credentialVersion, {
+			accessToken: 'live-a',
+			refreshToken: 'refresh-a',
+			expiresAt: Date.now() + 3_600_000
+		});
+		const text = 'long chat '.repeat(1000);
+		const sent: SentMessage[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init: SentMessage) => {
+				if (url.includes('/oauth/token')) {
+					return Promise.resolve(claudeTokens('a', 'refreshed-a'));
+				}
+
+				sent.push(init);
+
+				return Promise.resolve(
+					sent.length === 1 ? new Response('{}', { status: 401 }) : new Response('{"usage":{}}', { status: 200 })
+				);
+			})
+		);
+
+		const body = { model: 'm', messages: [{ role: 'user', content: text }], max_tokens: 1 } as never;
+		const result = await proxyRequest('/v1/messages', body);
+
+		expect(result.response.status).toBe(200);
+		expect(sent.map(({ headers }) => headers.Authorization)).toEqual(['Bearer live-a', 'Bearer refreshed-a']);
+		expect(sent.map(({ headers }) => headers['Content-Encoding'])).toEqual(['gzip', 'gzip']);
+
+		for (const message of sent) {
+			expect(gunzipSync(message.body).toString('utf8')).toContain(text);
+		}
+
+		expect(sent[0].dispatcher).toBeDefined();
+		expect(sent[1].dispatcher).toBe(sent[0].dispatcher);
 	});
 });
 

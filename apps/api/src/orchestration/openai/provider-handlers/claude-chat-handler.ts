@@ -18,7 +18,7 @@ export class ClaudeChatHandler {
 		reply: FastifyReply,
 		requestTelemetry: RequestTelemetry = {}
 	): Promise<FastifyReply> {
-		HeadersExtractor.logRequestDetails(request.headers, request.url, request.method, 'OpenAI /v1/chat/completions');
+		HeadersExtractor.logRequest(request.headers, 'OpenAI /v1/chat/completions');
 
 		const anthropicBody = CompletionModelRouting.toAnthropicRequest(openaiBody, resolvedModel);
 		const signal = CompletionStreamingGateway.clientAbortSignal(reply);
