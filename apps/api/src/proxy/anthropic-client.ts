@@ -10,6 +10,7 @@ import { type AnthropicCaller, TRANSLATED_CALLER } from './anthropic-caller';
 import { RequestBuilder } from './request-builder';
 import { SsePrecommitGate } from './sse-precommit-gate';
 import { ToolMapper } from './tool-mapper';
+import { fetchWithHeadersTimeout, HEADERS_TIMEOUT_MS } from './upstream-fetch';
 
 import type { RequestSource, AnthropicRequest, AnthropicError, ContentBlock, Tool } from '../types';
 import type { ProxyResult, ToolUseBlock } from '../types/proxy';
@@ -194,14 +195,15 @@ class AnthropicClient {
 		payload: string,
 		token: AccountTokenInfo,
 		headersFor: PreparedRequest['headersFor'],
+		headersTimeoutMs: number,
 		signal?: AbortSignal
 	): Promise<PinnedAttempt> {
-		const response = await fetch(url, {
-			signal,
-			method: 'POST',
-			headers: headersFor(token.accessToken),
-			body: payload
-		});
+		const response = await fetchWithHeadersTimeout(
+			url,
+			{ method: 'POST', headers: headersFor(token.accessToken), body: payload },
+			headersTimeoutMs,
+			signal
+		);
 
 		const attempt: PinnedAttempt = { response, credentials: token };
 
@@ -222,12 +224,12 @@ class AnthropicClient {
 		}
 
 		attempt.credentials = refreshed;
-		attempt.response = await fetch(url, {
-			signal,
-			method: 'POST',
-			headers: headersFor(refreshed.accessToken),
-			body: payload
-		});
+		attempt.response = await fetchWithHeadersTimeout(
+			url,
+			{ method: 'POST', headers: headersFor(refreshed.accessToken), body: payload },
+			headersTimeoutMs,
+			signal
+		);
 		logger.log(`Retry after refresh: ${attempt.response.status}`);
 
 		return attempt;
@@ -277,11 +279,16 @@ class AnthropicClient {
 
 			const url = `${config.anthropic.apiUrl}${endpoint}?beta=true`;
 			const payload = JSON.stringify(preparedBody);
+			let headersTimeoutMs: number = HEADERS_TIMEOUT_MS.buffered;
+
+			if (preparedBody.stream) {
+				headersTimeoutMs = HEADERS_TIMEOUT_MS.stream;
+			}
 
 			const outcome = await AccountFallback.run<AccountTokenInfo>({
 				provider: 'claude',
 				getCredentials: (accountId) => OAuth.getValidToken(accountId),
-				send: (token) => this.sendPinned(url, payload, token, headersFor, signal),
+				send: (token) => this.sendPinned(url, payload, token, headersFor, headersTimeoutMs, signal),
 				// Streams: explicit early SSE usage-limit errors rotate before anything is committed.
 				inspect: SsePrecommitGate.inspector('claude', { signal }),
 				signal
@@ -304,7 +311,7 @@ class AnthropicClient {
 					telemetry: {
 						accountId: outcome.accountId,
 						attempts: outcome.attempts,
-						rotationReason: outcome.reason,
+						rotationReason: outcome.rotationReason,
 						stopReason: 'error'
 					}
 				};

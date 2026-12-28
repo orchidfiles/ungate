@@ -346,6 +346,78 @@ describe('OpenAiClient streamed responses', () => {
 		}
 	});
 
+	it.each([
+		{
+			stream: true,
+			status: 200,
+			fragments: ['partial', '"finish_reason":"length"', '[DONE]'],
+			recordedErrors: ['ChatGPT stream ended before completion: upstream idle for 0s']
+		},
+		// The route records a buffered request, so the client itself writes no row.
+		{ stream: false, status: 502, fragments: ['upstream idle'], recordedErrors: [] }
+	])('cuts a silent upstream (stream: $stream)', async ({ stream, status, fragments, recordedErrors }) => {
+		let upstreamCancelled = false;
+		const upstream = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					const event = { type: 'response.output_text.delta', delta: 'partial' };
+					controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+				},
+				cancel() {
+					upstreamCancelled = true;
+				}
+			})
+		);
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
+		const record = vi.spyOn(Requests, 'record');
+		const previousTimeout = OpenAiClient.upstreamIdleTimeoutMs;
+		OpenAiClient.upstreamIdleTimeoutMs = 20;
+
+		try {
+			const result = await OpenAiClient.proxy({ model: 'gpt-test', messages: [], stream });
+			const output = await result.response.text();
+
+			expect(upstreamCancelled).toBe(true);
+			expect(result.response.status).toBe(status);
+			expect(fragments.filter((fragment) => !output.includes(fragment))).toEqual([]);
+			expect(record.mock.calls.map(([row]) => row.error)).toEqual(recordedErrors);
+		} finally {
+			OpenAiClient.upstreamIdleTimeoutMs = previousTimeout;
+		}
+	});
+
+	it('waits 180 s for a silent upstream by default', async () => {
+		let upstreamCancelled = false;
+		const upstream = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					const event = { type: 'response.output_text.delta', delta: 'partial' };
+					controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+				},
+				cancel() {
+					upstreamCancelled = true;
+				}
+			})
+		);
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(upstream));
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+		try {
+			const result = await OpenAiClient.proxy({ model: 'gpt-test', messages: [], stream: true });
+			const outputPromise = result.response.text();
+
+			await vi.advanceTimersByTimeAsync(0);
+			await vi.advanceTimersByTimeAsync(179_999);
+			expect(upstreamCancelled).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(upstreamCancelled).toBe(true);
+			const output = await outputPromise;
+			expect(output).toContain('"finish_reason":"length"');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('preserves interleaved function and custom tool arguments independently', async () => {
 		const output = await proxy([
 			{

@@ -37,7 +37,7 @@ let reasons = $derived([...insights.rotation.byReason].reverse());
 <div class="grid gap-4 lg:grid-cols-2">
 	<ChartCard
 		title="Rotations and errors over time"
-		note="Rotated = served after another account hit its limit"
+		note="Rotated = moved to another account after a limit, a login problem or repeated provider errors"
 		empty={!hasRotation}
 		emptyText="No rotations or errors"
 		class="lg:col-span-2">
@@ -74,16 +74,16 @@ let reasons = $derived([...insights.rotation.byReason].reverse());
 	</ChartCard>
 
 	<ChartCard
-		title="Rotation reasons"
+		title="Rotation and retry reasons"
 		empty={reasons.length === 0}
-		emptyText="No account rotations">
+		emptyText="No account rotations or retries">
 		<div class="h-56">
 			<BarChart
 				data={reasons}
 				y="key"
 				x="count"
 				orientation="horizontal"
-				series={[{ key: 'count', label: 'Rotations', color: SERIES_COLORS[4] }]}
+				series={[{ key: 'count', label: 'Requests', color: SERIES_COLORS[4] }]}
 				padding={defaultChartPadding({ top: 10, right: 10, bottom: 30, left: 110 })}
 				height={224} />
 		</div>

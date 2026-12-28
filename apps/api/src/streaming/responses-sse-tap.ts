@@ -1,6 +1,13 @@
 import { ResponsesSseProcessor, StreamStateFactory, type StreamState } from '../proxy/responses-stream-mapper';
 
-import { SseTap, type SseTapEnd, type SseTapHooks, type SseTapReader } from './sse-tap';
+import {
+	SseTap,
+	UPSTREAM_IDLE_TIMEOUT_MS,
+	type SseTapEnd,
+	type SseTapHooks,
+	type SseTapReader,
+	type UpstreamIdle
+} from './sse-tap';
 
 /** How a Codex stream ended and what its events reported. */
 export interface CodexStreamSummary {
@@ -22,15 +29,20 @@ export interface ResponsesSseTapHooks extends SseTapHooks<CodexStreamSummary> {
 export class ResponsesSseTap implements SseTapReader<CodexStreamSummary> {
 	private readonly state: StreamState;
 
+	/** An upstream silent for `idleTimeoutMs` is cut and the stream ends with `response.failed`. */
 	constructor(
 		model: string,
-		private readonly hooks: ResponsesSseTapHooks
+		private readonly hooks: ResponsesSseTapHooks,
+		private readonly idleTimeoutMs = UPSTREAM_IDLE_TIMEOUT_MS
 	) {
 		this.state = StreamStateFactory.create(model);
 	}
 
 	observe(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-		return new SseTap(this, this.hooks).observe(body);
+		return new SseTap(this, this.hooks, {
+			idleTimeoutMs: this.idleTimeoutMs,
+			terminalEvent: (idle) => this.idleFailedEvent(idle)
+		}).observe(body);
 	}
 
 	read(text: string): void {
@@ -43,6 +55,16 @@ export class ResponsesSseTap implements SseTapReader<CodexStreamSummary> {
 				this.hooks.onError(result.upstreamError);
 			}
 		}
+	}
+
+	/** Codex's own failure frame for a stream the upstream stopped feeding; Codex retries the turn. */
+	private idleFailedEvent(idle: UpstreamIdle): string {
+		const data = {
+			type: 'response.failed',
+			response: { status: 'failed', error: { code: 'server_error', message: `Upstream stream stalled: ${idle.message}` } }
+		};
+
+		return `event: response.failed\ndata: ${JSON.stringify(data)}\n\n`;
 	}
 
 	finish(end: SseTapEnd): CodexStreamSummary {

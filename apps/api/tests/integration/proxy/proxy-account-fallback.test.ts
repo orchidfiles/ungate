@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
 import { OAuthAccounts, type OAuthAccountRow } from 'src/database/oauth-accounts';
+import { UPSTREAM_RETRY } from 'src/proxy/account-fallback';
 import { proxyRequest } from 'src/proxy/anthropic-client';
 import { OpenAiClient } from 'src/proxy/openai-client';
 import { UsageFetcher } from 'src/usage/usage-fetcher';
@@ -232,10 +233,17 @@ describe('Claude account fallback (proxyRequest)', () => {
 		const throttledJson: { error: { message: string } } = await throttled.response.json();
 		expect(throttledJson.error.message).toBe('Slow down');
 
-		const overloaded = await proxyRequest('/v1/messages', claudeBody);
-		expect(overloaded.response.status).toBe(529);
-		const unavailable = await proxyRequest('/v1/messages', claudeBody);
-		expect(unavailable.response.status).toBe(503);
+		// With the transient retry budget off, a 5xx is answered as-is (retries: proxy-upstream-retry.test.ts).
+		const savedRetries = UPSTREAM_RETRY.maxRetries;
+		UPSTREAM_RETRY.maxRetries = 0;
+		try {
+			const overloaded = await proxyRequest('/v1/messages', claudeBody);
+			expect(overloaded.response.status).toBe(529);
+			const unavailable = await proxyRequest('/v1/messages', claudeBody);
+			expect(unavailable.response.status).toBe(503);
+		} finally {
+			UPSTREAM_RETRY.maxRetries = savedRetries;
+		}
 
 		expect(fetchMock).toHaveBeenCalledTimes(3);
 		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(a.id);
@@ -945,16 +953,21 @@ describe('ChatGPT Codex account fallback (OpenAiClient.proxy)', () => {
 		expect(json.error.message).toContain('ChatGPT account id missing');
 	});
 
-	it('network failure → 502 without a cooldown; client abort → 499', async () => {
+	it('network failure → 502 without a cooldown once retries are spent; client abort → 499', async () => {
 		const a = add('openai', 'a');
 		add('openai', 'b');
 		const fetchMock = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
 		vi.stubGlobal('fetch', fetchMock);
+		const attempts = 1 + UPSTREAM_RETRY.maxRetries;
+		const savedDelay = UPSTREAM_RETRY.baseDelayMs;
+		UPSTREAM_RETRY.baseDelayMs = 1;
 
-		const failed = await OpenAiClient.proxy(openAiBody);
+		const failed = await OpenAiClient.proxy(openAiBody).finally(() => {
+			UPSTREAM_RETRY.baseDelayMs = savedDelay;
+		});
 
 		expect(failed.response.status).toBe(502);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock).toHaveBeenCalledTimes(attempts);
 		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeNull();
 
 		const controller = new AbortController();
@@ -963,6 +976,6 @@ describe('ChatGPT Codex account fallback (OpenAiClient.proxy)', () => {
 
 		expect(aborted.response.status).toBe(499);
 		expect(aborted.context).toMatchObject({ source: 'openai', telemetry: { stopReason: 'aborted' } });
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock).toHaveBeenCalledTimes(attempts);
 	});
 });

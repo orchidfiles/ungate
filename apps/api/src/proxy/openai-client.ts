@@ -6,6 +6,7 @@ import { Settings } from '../database/app-settings';
 import { CompletionRequestTelemetry } from '../metrics/completion-request-telemetry';
 import { DEFAULT_STREAM_TIMING } from '../streaming/openai-stream-handler';
 import { SseKeepalive } from '../streaming/sse-keepalive';
+import { readWithin, UpstreamIdle } from '../streaming/sse-tap';
 
 import { AccountFallback } from './account-fallback';
 import { EncryptedReasoning } from './encrypted-reasoning';
@@ -19,6 +20,7 @@ import {
 	type StreamState
 } from './responses-stream-mapper';
 import { SsePrecommitGate } from './sse-precommit-gate';
+import { fetchWithHeadersTimeout, HEADERS_TIMEOUT_MS } from './upstream-fetch';
 import { UsageLimitClassifier } from './usage-limit-classifier';
 
 import type { OAuthCredentials } from '../auth/base-provider';
@@ -30,6 +32,8 @@ import type { RequestTelemetry } from '@ungate/shared';
 /** Codex `/responses` requires non-empty `instructions` (api_error otherwise). */
 const CODEX_INSTRUCTIONS_FALLBACK =
 	'You are a coding assistant integrated with the user editor. Follow the conversation and use tools when appropriate.';
+
+const STREAM_INCOMPLETE = 'ChatGPT stream ended before completion';
 
 const ENV_CHATGPT_INSTRUCTIONS = process.env.CHATGPT_INSTRUCTIONS?.trim();
 
@@ -76,6 +80,7 @@ type PoolOutcome =
 
 export class OpenAiClient {
 	static keepaliveIntervalMs = DEFAULT_STREAM_TIMING.keepaliveIntervalMs;
+	static upstreamIdleTimeoutMs = DEFAULT_STREAM_TIMING.upstreamIdleTimeoutMs;
 
 	/**
 	 * `requestTelemetry` (the caller's client and request shape) goes on the context before a
@@ -215,7 +220,7 @@ export class OpenAiClient {
 			limited.context.telemetry = {
 				accountId: outcome.accountId,
 				attempts: outcome.attempts,
-				rotationReason: outcome.reason,
+				rotationReason: outcome.rotationReason,
 				stopReason: 'error'
 			};
 
@@ -349,19 +354,24 @@ export class OpenAiClient {
 		callerHeaders: Record<string, string>,
 		signal?: AbortSignal
 	): Promise<Response> {
-		return fetch(`${config.openai.codexUrl}/responses`, {
-			signal,
-			method: 'POST',
-			headers: {
-				originator: 'codex_cli_rs',
-				...callerHeaders,
-				'content-type': 'application/json',
-				authorization: `Bearer ${accessToken}`,
-				'chatgpt-account-id': accountId,
-				accept: 'text/event-stream'
+		// Codex always streams, so headers come before the model starts work.
+		return fetchWithHeadersTimeout(
+			`${config.openai.codexUrl}/responses`,
+			{
+				method: 'POST',
+				headers: {
+					originator: 'codex_cli_rs',
+					...callerHeaders,
+					'content-type': 'application/json',
+					authorization: `Bearer ${accessToken}`,
+					'chatgpt-account-id': accountId,
+					accept: 'text/event-stream'
+				},
+				body: requestBody
 			},
-			body: requestBody
-		});
+			HEADERS_TIMEOUT_MS.stream,
+			signal
+		);
 	}
 
 	private static errorResult(
@@ -523,8 +533,17 @@ export class OpenAiClient {
 				keepalive.start();
 
 				try {
+					let incomplete = STREAM_INCOMPLETE;
+
 					while (!cancelled && !state.terminal) {
-						const { done, value } = await reader.read();
+						const chunk = await OpenAiClient.readChunk(reader);
+
+						if (chunk instanceof UpstreamIdle) {
+							incomplete = `${STREAM_INCOMPLETE}: ${chunk.message}`;
+							break;
+						}
+
+						const { done, value } = chunk;
 
 						if (cancelled || done) {
 							break;
@@ -550,11 +569,10 @@ export class OpenAiClient {
 					if (state.terminal === 'failed') {
 						OpenAiClient.recordOutcome(telemetry, state.failure?.message ?? 'ChatGPT stream failed');
 					} else if (!state.terminal) {
-						const message = 'ChatGPT stream ended before completion';
-						logger.error(`[Codex] ${message}`);
+						logger.error(`[Codex] ${incomplete}`);
 						send(StreamChunkMapper.chunk(state, {}, 'length'));
 						send('[DONE]');
-						OpenAiClient.recordOutcome(telemetry, message);
+						OpenAiClient.recordOutcome(telemetry, incomplete);
 					} else {
 						OpenAiClient.recordOutcome(telemetry);
 					}
@@ -592,6 +610,21 @@ export class OpenAiClient {
 		});
 	}
 
+	/** The next upstream chunk, or `UpstreamIdle` when the upstream stays silent too long; the caller cancels the reader. */
+	private static async readChunk(
+		reader: ReadableStreamDefaultReader<Uint8Array>
+	): Promise<ReadableStreamReadResult<Uint8Array> | UpstreamIdle> {
+		try {
+			return await readWithin(reader, this.upstreamIdleTimeoutMs);
+		} catch (error) {
+			if (error instanceof UpstreamIdle) {
+				return error;
+			}
+
+			throw error;
+		}
+	}
+
 	/** Writes the stream's single analytics row; later calls for the same stream do nothing. */
 	private static recordOutcome(telemetry: StreamTelemetry, error?: string, aborted = false): void {
 		if (telemetry.recorded) {
@@ -626,10 +659,18 @@ export class OpenAiClient {
 		let finishReason = 'stop';
 		const reader = response.body!.getReader();
 		const decoder = new TextDecoder();
+		let incomplete = STREAM_INCOMPLETE;
 
 		try {
 			while (!state.terminal) {
-				const { done, value } = await reader.read();
+				const chunk = await this.readChunk(reader);
+
+				if (chunk instanceof UpstreamIdle) {
+					incomplete = `${STREAM_INCOMPLETE}: ${chunk.message}`;
+					break;
+				}
+
+				const { done, value } = chunk;
 
 				if (done) {
 					break;
@@ -665,7 +706,7 @@ export class OpenAiClient {
 
 		if (state.terminal === 'failed' || !state.terminal) {
 			const failure = state.failure ?? {
-				message: 'ChatGPT stream ended before completion',
+				message: incomplete,
 				type: 'api_error',
 				code: 'stream_incomplete'
 			};
