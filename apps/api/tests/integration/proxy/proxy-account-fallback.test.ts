@@ -161,8 +161,14 @@ describe('Claude account fallback (proxyRequest)', () => {
 			vi.fn(() => {
 				calls++;
 				const limited = claudeUsageLimit(calls === 1 ? resetA : resetB);
+				const claim = calls === 1 ? 'seven_day' : 'five_hour';
 
-				return Promise.resolve(new Response(limited.body, limited.init));
+				return Promise.resolve(
+					new Response(limited.body, {
+						...limited.init,
+						headers: { ...limited.init.headers, 'anthropic-ratelimit-unified-representative-claim': claim }
+					})
+				);
 			})
 		);
 
@@ -174,6 +180,11 @@ describe('Claude account fallback (proxyRequest)', () => {
 		const retryAfter = Number(result.response.headers.get('retry-after'));
 		expect(retryAfter).toBeGreaterThan(1700);
 		expect(retryAfter).toBeLessThanOrEqual(1800);
+		// Claude Code reads these as a usage limit and, with a reset this far out, stops retrying.
+		expect(result.response.headers.get('anthropic-ratelimit-unified-status')).toBe('rejected');
+		expect(result.response.headers.get('anthropic-ratelimit-unified-reset')).toBe(String(resetB));
+		expect(result.response.headers.get('anthropic-ratelimit-unified-representative-claim')).toBe('five_hour');
+		expect(result.response.headers.get('x-should-retry')).toBe('false');
 		const json: { type: string; error: { type: string; message: string } } = await result.response.json();
 		expect(json.type).toBe('error');
 		expect(json.error.type).toBe('rate_limit_error');
@@ -186,14 +197,112 @@ describe('Claude account fallback (proxyRequest)', () => {
 		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(b.id);
 	});
 
+	it('all limited, the first account frees up first → its window, reset and retry hints win over the last answer', async () => {
+		add('claude', 'a');
+		add('claude', 'b');
+		const resetA = SEC() + 40;
+		const resetB = SEC() + 7200;
+		const limitedWith = (reset: number, claim: string) => {
+			const limited = claudeUsageLimit(reset);
+
+			return new Response(limited.body, {
+				...limited.init,
+				headers: {
+					...limited.init.headers,
+					'anthropic-ratelimit-unified-representative-claim': claim,
+					'retry-after-ms': '7200000',
+					'x-should-retry': 'false'
+				}
+			});
+		};
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValueOnce(limitedWith(resetA, 'five_hour')).mockResolvedValueOnce(limitedWith(resetB, 'seven_day'))
+		);
+
+		const { response } = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(response.status).toBe(429);
+		expect(response.headers.get('anthropic-ratelimit-unified-representative-claim')).toBe('five_hour');
+		expect(response.headers.get('anthropic-ratelimit-unified-reset')).toBe(String(resetA));
+		expect(Number(response.headers.get('retry-after'))).toBeLessThanOrEqual(40);
+		expect(response.headers.get('retry-after-ms')).toBeNull();
+		expect(response.headers.get('x-should-retry')).toBeNull();
+	});
+
+	it('all limited without a reset from upstream → the estimate is only a retry hint, not a reset time', async () => {
+		add('claude', 'a');
+		add('claude', 'b');
+		const { body } = claudeUsageLimit();
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() =>
+				Promise.resolve(
+					new Response(body, {
+						status: 429,
+						headers: {
+							'content-type': 'application/json',
+							'anthropic-ratelimit-unified-status': 'rejected',
+							'anthropic-ratelimit-unified-representative-claim': 'five_hour'
+						}
+					})
+				)
+			)
+		);
+
+		const { response } = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(response.status).toBe(429);
+		expect(response.headers.get('anthropic-ratelimit-unified-representative-claim')).toBe('five_hour');
+		expect(response.headers.get('anthropic-ratelimit-unified-reset')).toBeNull();
+		const retryAfter = Number(response.headers.get('retry-after'));
+		expect(retryAfter).toBeGreaterThanOrEqual(1);
+		expect(retryAfter).toBeLessThanOrEqual(60);
+		const json: { error: { message: string } } = await response.json();
+		expect(json.error.message).toContain('(estimated)');
+	});
+
+	it('the reported window and reset never come from an account that needs login', async () => {
+		const a = add('claude', 'a');
+		const b = add('claude', 'b');
+		const reset = SEC() + 1800;
+		OAuthAccounts.markCooldown(a.id, reset * 1000, 'anthropic_usage_limit_7d', true);
+		OAuthAccounts.markNeedsLogin(a.id, a.credentialVersion, 'refresh_rejected');
+		const limited = claudeUsageLimit(reset);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() =>
+				Promise.resolve(
+					new Response(limited.body, {
+						...limited.init,
+						headers: { ...limited.init.headers, 'anthropic-ratelimit-unified-representative-claim': 'five_hour' }
+					})
+				)
+			)
+		);
+
+		const { response } = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(response.status).toBe(429);
+		expect(OAuthAccounts.get(b.id)?.cooldownUntil).toBe(reset * 1000);
+		expect(response.headers.get('anthropic-ratelimit-unified-representative-claim')).toBe('five_hour');
+		expect(response.headers.get('anthropic-ratelimit-unified-reset')).toBe(String(reset));
+	});
+
 	it('auto-switch off → no switch, but the cooldown is recorded and a clear 429 is returned', async () => {
 		const a = add('claude', 'a');
 		add('claude', 'b');
 		OAuthAccounts.setAutoSwitch('claude', false);
+		const reset = SEC() + 3600;
 		const fetchMock = vi.fn(() => {
-			const limited = claudeUsageLimit();
+			const limited = claudeUsageLimit(reset);
 
-			return Promise.resolve(new Response(limited.body, limited.init));
+			return Promise.resolve(
+				new Response(limited.body, {
+					...limited.init,
+					headers: { ...limited.init.headers, 'anthropic-ratelimit-unified-representative-claim': 'five_hour' }
+				})
+			);
 		});
 		vi.stubGlobal('fetch', fetchMock);
 
@@ -201,10 +310,72 @@ describe('Claude account fallback (proxyRequest)', () => {
 
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(result.response.status).toBe(429);
+		expect(result.response.headers.get('anthropic-ratelimit-unified-representative-claim')).toBe('five_hour');
+		expect(result.response.headers.get('anthropic-ratelimit-unified-reset')).toBe(String(reset));
+		expect(result.response.headers.get('x-should-retry')).toBe('false');
 		const json: { error: { message: string } } = await result.response.json();
 		expect(json.error.message).toContain('automatic account switching is off');
 		expect(OAuthAccounts.policy('claude').activeAccountId).toBe(a.id);
 		expect(OAuthAccounts.get(a.id)?.cooldownUntil).toBeGreaterThan(Date.now());
+	});
+
+	it('auto-switch off, a longer cooldown set by a parallel request → its window and reset are reported', async () => {
+		const a = add('claude', 'a');
+		OAuthAccounts.setAutoSwitch('claude', false);
+		const longer = SEC() + 7200;
+		const limited = claudeUsageLimit(SEC() + 1800);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() => {
+				OAuthAccounts.markCooldown(a.id, longer * 1000, 'anthropic_usage_limit_7d', false);
+
+				return Promise.resolve(
+					new Response(limited.body, {
+						...limited.init,
+						headers: { ...limited.init.headers, 'anthropic-ratelimit-unified-representative-claim': 'five_hour' }
+					})
+				);
+			})
+		);
+
+		const { response } = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(response.status).toBe(429);
+		expect(response.headers.get('anthropic-ratelimit-unified-representative-claim')).toBe('seven_day');
+		expect(response.headers.get('anthropic-ratelimit-unified-reset')).toBe(String(longer));
+	});
+
+	it('auto-switch off, no reset from upstream → the estimate is only a retry hint, not a reset time', async () => {
+		add('claude', 'a');
+		OAuthAccounts.setAutoSwitch('claude', false);
+		const { body } = claudeUsageLimit();
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() =>
+				Promise.resolve(
+					new Response(body, {
+						status: 429,
+						headers: {
+							'content-type': 'application/json',
+							'anthropic-ratelimit-unified-status': 'rejected',
+							'anthropic-ratelimit-unified-representative-claim': 'five_hour'
+						}
+					})
+				)
+			)
+		);
+
+		const { response } = await proxyRequest('/v1/messages', claudeBody);
+
+		expect(response.status).toBe(429);
+		expect(response.headers.get('anthropic-ratelimit-unified-representative-claim')).toBe('five_hour');
+		expect(response.headers.get('anthropic-ratelimit-unified-reset')).toBeNull();
+		const retryAfter = Number(response.headers.get('retry-after'));
+		expect(retryAfter).toBeGreaterThanOrEqual(1);
+		expect(retryAfter).toBeLessThanOrEqual(60);
+		const json: { error: { message: string } } = await response.json();
+		expect(json.error.message).toContain('automatic account switching is off');
+		expect(json.error.message).toContain('(estimated)');
 	});
 
 	it('ordinary 429 (no unified rejection) and 5xx never rotate or cool down', async () => {
@@ -821,7 +992,41 @@ describe('ChatGPT Codex account fallback (OpenAiClient.proxy)', () => {
 		const earliest = OAuthAccounts.earliestCooldownEnd('openai')!;
 		expect(earliest).toBeGreaterThanOrEqual(before + 60_000);
 		expect(earliest).toBeLessThanOrEqual(Date.now() + 60_000);
+		// Codex would show `resets_at` as the exact reset time, so a guess is left out.
+		expect(json.error).not.toHaveProperty('resets_at');
+		expect(result.response.headers.get('anthropic-ratelimit-unified-status')).toBeNull();
 		expect(Number(result.response.headers.get('retry-after'))).toBeLessThanOrEqual(60);
+	});
+
+	it('auto-switch off, no reset from upstream → 429 without resets_at', async () => {
+		add('openai', 'a');
+		OAuthAccounts.setAutoSwitch('openai', false);
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() => Promise.resolve(codexUsageLimit()))
+		);
+
+		const result = await OpenAiClient.proxy(openAiBody);
+
+		expect(result.response.status).toBe(429);
+		const json: { error: { message: string; type: string } } = await result.response.json();
+		expect(json.error.type).toBe('usage_limit_reached');
+		expect(json.error).not.toHaveProperty('resets_at');
+		expect(json.error.message).toContain('(estimated)');
+	});
+
+	it('all limited with known resets → resets_at is the earliest one in epoch seconds', async () => {
+		add('openai', 'a');
+		add('openai', 'b');
+		const resetA = SEC() + 1800;
+		const resetB = SEC() + 7200;
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(codexUsageLimit(resetA)).mockResolvedValueOnce(codexUsageLimit(resetB)));
+
+		const result = await OpenAiClient.proxy(openAiBody);
+
+		expect(result.response.status).toBe(429);
+		const json: { error: { type: string; resets_at?: number } } = await result.response.json();
+		expect(json.error).toMatchObject({ type: 'usage_limit_reached', resets_at: resetA });
 	});
 
 	it('ordinary rate_limit_exceeded 429 does not rotate and keeps upstream detail', async () => {

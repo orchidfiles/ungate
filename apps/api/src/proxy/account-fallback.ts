@@ -100,6 +100,14 @@ interface LimitRecord {
 	headers: Record<string, string>;
 }
 
+/** The limit reported to the client: the one on the account that becomes usable first. */
+interface ReportedLimit {
+	retryAt: number | null;
+	estimated: boolean;
+	/** Cooldown reason of that account; names the Claude window. */
+	reason: string;
+}
+
 /** A failed upstream response kept in memory while other accounts are tried. */
 interface HeldAnswer<C> {
 	accountId: string;
@@ -127,6 +135,9 @@ const SAFE_RETRY_HEADERS = ['retry-after', 'retry-after-ms', 'x-should-retry'];
 
 /** Rotation reason for an account left after repeated transient upstream failures (it is not cooled down). */
 const TRANSIENT_ROTATION = 'upstream_transient';
+
+/** A pool-wide limit lifting later than this is not worth a client's automatic retries. */
+const LONG_LIMIT_MS = 60_000;
 
 /** Upstream statuses that say "try again shortly" rather than "this request is wrong". */
 const TRANSIENT_STATUSES = new Set([500, 502, 503, 504, 529]);
@@ -772,11 +783,18 @@ export class AccountFallback {
 		const failed = OAuthAccounts.get(last.accountId, provider);
 		let retryAt: number | null = null;
 		let estimated = false;
+		let limitReason = last.reason;
 		let message: string;
 
 		if (autoSwitch) {
 			retryAt = OAuthAccounts.earliestCooldownEnd(provider, now);
-			estimated = OAuthAccounts.list(provider).some((row) => row.cooldownUntil === retryAt && row.cooldownEstimated);
+
+			if (retryAt) {
+				const earliest = OAuthAccounts.list(provider).find((row) => !row.needsLogin && row.cooldownUntil === retryAt);
+				estimated = !!earliest?.cooldownEstimated;
+				limitReason = earliest?.cooldownReason ?? last.reason;
+			}
+
 			message = `All saved ${label} subscription accounts have reached their usage limit.`;
 
 			if (loginFailed) {
@@ -800,18 +818,14 @@ export class AccountFallback {
 
 			if (failed?.cooldownUntil && failed.cooldownUntil > now) {
 				retryAt = failed.cooldownUntil;
+				limitReason = failed.cooldownReason ?? last.reason;
 				message += ` Retry after ${this.describeTime(retryAt, estimated)}, or select another account in Ungate.`;
 			} else {
 				message += ' Select another account in Ungate.';
 			}
 		}
 
-		// Upstream hints are kept, but retry-after reflects the earliest *account-wide* retry time when known.
-		const headers: Record<string, string> = { ...last.headers };
-
-		if (retryAt) {
-			headers['retry-after'] = String(Math.max(1, Math.ceil((retryAt - now) / 1000)));
-		}
+		const headers = this.limitHeaders(provider, last.headers, { retryAt, estimated, reason: limitReason }, now);
 
 		const outcome: AccountFallbackOutcome<C> = {
 			kind: 'limited',
@@ -826,5 +840,53 @@ export class AccountFallback {
 		};
 
 		return outcome;
+	}
+
+	/**
+	 * Headers for a 429 answered locally. `upstream` holds the hints of the last account tried; once
+	 * the retry time of the reported limit is known it replaces the hints that contradict it.
+	 * Claude clients also get Anthropic's unified-limit headers. Claude Code ignores the status and
+	 * reset without `representative-claim`, so the window is named whenever the cooldown reason has
+	 * it. An estimated reset is not sent as a reset time, because clients show it as exact.
+	 */
+	static limitHeaders(
+		provider: SubscriptionProvider,
+		upstream: Record<string, string>,
+		limit: ReportedLimit,
+		now: number
+	): Record<string, string> {
+		const { retryAt, estimated, reason } = limit;
+		const headers: Record<string, string> = { ...upstream };
+		const isLong = retryAt !== null && retryAt - now > LONG_LIMIT_MS;
+
+		if (retryAt) {
+			headers['retry-after'] = String(Math.max(1, Math.ceil((retryAt - now) / 1000)));
+			delete headers['retry-after-ms'];
+
+			if (!isLong && headers['x-should-retry'] === 'false') {
+				delete headers['x-should-retry'];
+			}
+		}
+
+		if (provider !== 'claude') {
+			return headers;
+		}
+
+		headers['anthropic-ratelimit-unified-status'] = 'rejected';
+		const claim = UsageLimitClassifier.anthropicClaim(reason);
+
+		if (claim) {
+			headers['anthropic-ratelimit-unified-representative-claim'] = claim;
+		}
+
+		if (retryAt && !estimated) {
+			headers['anthropic-ratelimit-unified-reset'] = String(Math.ceil(retryAt / 1000));
+		}
+
+		if (isLong) {
+			headers['x-should-retry'] = 'false';
+		}
+
+		return headers;
 	}
 }

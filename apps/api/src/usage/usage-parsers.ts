@@ -19,7 +19,6 @@ import type { UsageWindow } from '@ungate/shared';
 const MINUTES_PER_DAY = 24 * 60;
 const MINUTES_PER_WEEK = 7 * MINUTES_PER_DAY;
 
-const CLAUDE_BODY_PREFIXES: Record<string, string> = { five_hour: '5h', seven_day: '7d' };
 const CLAUDE_UTILIZATION_HEADER = /^anthropic-ratelimit-unified-([a-z0-9_]+)-utilization$/;
 
 /**
@@ -125,30 +124,13 @@ export class UsageParser {
 		return window;
 	}
 
-	/** `five_hour` → `5h`, `seven_day_opus` → `7d_opus`; undefined for keys that are not windows. */
-	private static getClaudeWindowId(key: string): string | undefined {
-		const match = /^(five_hour|seven_day)(?:_(.+))?$/.exec(key);
-
-		if (!match) {
-			return undefined;
-		}
-
-		const prefix = CLAUDE_BODY_PREFIXES[match[1]];
-
-		if (!match[2]) {
-			return prefix;
-		}
-
-		return `${prefix}_${match[2]}`;
-	}
-
 	/** Claude `/api/oauth/usage` body → windows; `null` windows (or null utilization) are cleared. */
 	static getClaudeEndpointUsage(body: unknown): UsageEndpointResult {
 		const result: UsageEndpointResult = { planType: null, windows: [], cleared: [] };
 		const root = UsageLimitClassifier.record(body) ?? {};
 
 		for (const [key, value] of Object.entries(root)) {
-			const id = this.getClaudeWindowId(key);
+			const id = UsageLimitClassifier.claudeWindowId(key);
 
 			if (!id) {
 				continue;

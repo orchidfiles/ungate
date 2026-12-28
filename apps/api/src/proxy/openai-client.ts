@@ -51,6 +51,7 @@ interface CodexError {
 	message: string;
 	type: string;
 	code?: string;
+	resets_at?: number;
 }
 
 interface BufferedResult {
@@ -210,13 +211,14 @@ export class OpenAiClient {
 		if (outcome.kind === 'limited') {
 			logger.log(`ChatGPT Codex usage limit: no eligible account (${outcome.reason})`);
 
-			const limited = this.errorResult(
-				model,
-				startTime,
-				429,
-				{ message: outcome.message, type: 'usage_limit_reached' },
-				outcome.headers
-			);
+			const error: CodexError = { message: outcome.message, type: 'usage_limit_reached' };
+
+			// Codex shows `resets_at` (epoch seconds) as the exact reset time, so a guess is left out.
+			if (outcome.retryAt && !outcome.estimated) {
+				error.resets_at = Math.ceil(outcome.retryAt / 1000);
+			}
+
+			const limited = this.errorResult(model, startTime, 429, error, outcome.headers);
 			limited.context.telemetry = {
 				accountId: outcome.accountId,
 				attempts: outcome.attempts,

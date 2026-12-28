@@ -271,7 +271,8 @@ describe('routes-responses', () => {
 
 	it('keeps the usage-limit answer and its retry hint when recording fails', async () => {
 		const account = add('a');
-		OAuthAccounts.markCooldown(account.id, Date.now() + 600_000, 'codex_usage_limit_reached', false, undefined);
+		const until = Date.now() + 600_000;
+		OAuthAccounts.markCooldown(account.id, until, 'codex_usage_limit_reached', false, undefined);
 		vi.spyOn(Requests, 'record').mockImplementation(() => {
 			throw new Error('database is locked');
 		});
@@ -285,7 +286,7 @@ describe('routes-responses', () => {
 		});
 
 		expect(response.statusCode).toBe(429);
-		expect(response.json()).toMatchObject({ error: { type: 'usage_limit_reached' } });
+		expect(response.json()).toMatchObject({ error: { type: 'usage_limit_reached', resets_at: Math.ceil(until / 1000) } });
 		expect(Number(response.headers['retry-after'])).toBeGreaterThan(0);
 		await app.close();
 	});

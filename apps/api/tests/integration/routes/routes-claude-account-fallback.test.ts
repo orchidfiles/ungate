@@ -36,7 +36,8 @@ const usageLimited = (resetSec: number) =>
 		headers: {
 			'content-type': 'application/json',
 			'anthropic-ratelimit-unified-status': 'rejected',
-			'anthropic-ratelimit-unified-reset': String(resetSec)
+			'anthropic-ratelimit-unified-reset': String(resetSec),
+			'anthropic-ratelimit-unified-representative-claim': 'five_hour'
 		}
 	});
 
@@ -60,6 +61,8 @@ interface ClaudeEndpoint {
 	url: string;
 	payload: Record<string, unknown>;
 	headers: Record<string, string>;
+	/** Whether the client gets Anthropic's own limit headers. */
+	unifiedHeaders: boolean;
 }
 
 const endpoints: ClaudeEndpoint[] = [
@@ -68,14 +71,16 @@ const endpoints: ClaudeEndpoint[] = [
 		plugin: anthropicPlugin,
 		url: '/v1/messages',
 		payload: { model: 'claude-sonnet-4-6', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] },
-		headers: { 'x-api-key': 'secret' }
+		headers: { 'x-api-key': 'secret' },
+		unifiedHeaders: true
 	},
 	{
 		name: '/v1/chat/completions (Claude path)',
 		plugin: openaiPlugin,
 		url: '/v1/chat/completions',
 		payload: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }], stream: false },
-		headers: { authorization: 'Bearer secret' }
+		headers: { authorization: 'Bearer secret' },
+		unifiedHeaders: false
 	}
 ];
 
@@ -88,7 +93,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-describe.each(endpoints)('Claude account fallback through $name', ({ plugin, url, payload, headers }) => {
+describe.each(endpoints)('Claude account fallback through $name', ({ plugin, url, payload, headers, unifiedHeaders }) => {
 	it('A limited → B answers; B becomes active and A is cooled down', async () => {
 		const a = addClaude('a');
 		const b = addClaude('b');
@@ -134,6 +139,12 @@ describe.each(endpoints)('Claude account fallback through $name', ({ plugin, url
 			const retryAfter = Number(response.headers['retry-after']);
 			expect(retryAfter).toBeGreaterThan(1700);
 			expect(retryAfter).toBeLessThanOrEqual(1800);
+			expect(response.headers['x-should-retry']).toBe('false');
+			expect([
+				response.headers['anthropic-ratelimit-unified-status'],
+				response.headers['anthropic-ratelimit-unified-representative-claim'],
+				response.headers['anthropic-ratelimit-unified-reset']
+			]).toEqual(unifiedHeaders ? ['rejected', 'five_hour', String(resetSec)] : [undefined, undefined, undefined]);
 			expect(response.body).toContain('All saved Claude subscription accounts');
 		} finally {
 			await app.close();

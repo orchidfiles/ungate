@@ -134,6 +134,44 @@ describe('UsageLimitClassifier — Anthropic Claude Code OAuth', () => {
 		expect(result).toMatchObject({ kind: 'usage_limit', resetAt: NOW + 86_400_000, reason: 'anthropic_usage_limit_7d' });
 	});
 
+	it('names the window from the representative claim when no window reports itself rejected', () => {
+		const reasonFor = (claim: string) =>
+			classify(429, {
+				'anthropic-ratelimit-unified-status': 'rejected',
+				'anthropic-ratelimit-unified-representative-claim': claim
+			}).reason;
+
+		expect(reasonFor('five_hour')).toBe('anthropic_usage_limit_5h');
+		expect(reasonFor('seven_day_opus')).toBe('anthropic_usage_limit_7d_opus');
+		expect(reasonFor('overage')).toBe('anthropic_usage_limit');
+	});
+
+	it('puts the claimed window last when several are rejected, and never repeats it', () => {
+		const rejected = {
+			'anthropic-ratelimit-unified-status': 'rejected',
+			'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+			'anthropic-ratelimit-unified-5h-status': 'rejected'
+		};
+		const both = classify(429, { ...rejected, 'anthropic-ratelimit-unified-7d-status': 'rejected' });
+
+		expect(both.reason).toBe('anthropic_usage_limit_7d_5h');
+		expect(UsageLimitClassifier.anthropicClaim(both.reason)).toBe('five_hour');
+		expect(classify(429, rejected).reason).toBe('anthropic_usage_limit_5h');
+	});
+
+	it.each([
+		['anthropic_usage_limit_5h', 'five_hour'],
+		['anthropic_usage_limit_7d', 'seven_day'],
+		['anthropic_usage_limit_7d_opus', 'seven_day_opus'],
+		['anthropic_usage_limit_5h_7d', 'seven_day'],
+		['anthropic_usage_limit_5h_7d_sonnet', 'seven_day_sonnet'],
+		['anthropic_usage_limit', undefined],
+		['anthropic_usage_limit_30d', undefined],
+		['cooling_down', undefined]
+	])('reads the claim back from the cooldown reason %s', (reason, claim) => {
+		expect(UsageLimitClassifier.anthropicClaim(reason)).toBe(claim);
+	});
+
 	it('falls back to retry-after, then a 60s estimate', () => {
 		expect(classify(429, { 'anthropic-ratelimit-unified-status': 'rejected', 'retry-after': '45' }).resetAt).toBe(NOW + 45_000);
 		expect(classify(429, { 'anthropic-ratelimit-unified-status': 'rejected' })).toMatchObject({
