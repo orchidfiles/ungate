@@ -100,6 +100,14 @@ interface LimitRecord {
 	headers: Record<string, string>;
 }
 
+/** The limit reported to the client: the one on the account that becomes usable first. */
+interface ReportedLimit {
+	retryAt: number | null;
+	estimated: boolean;
+	/** Cooldown reason of that account; names the Claude window. */
+	reason: string;
+}
+
 /** A failed upstream response kept in memory while other accounts are tried. */
 interface HeldAnswer<C> {
 	accountId: string;
@@ -775,11 +783,18 @@ export class AccountFallback {
 		const failed = OAuthAccounts.get(last.accountId, provider);
 		let retryAt: number | null = null;
 		let estimated = false;
+		let limitReason = last.reason;
 		let message: string;
 
 		if (autoSwitch) {
 			retryAt = OAuthAccounts.earliestCooldownEnd(provider, now);
-			estimated = OAuthAccounts.list(provider).some((row) => row.cooldownUntil === retryAt && row.cooldownEstimated);
+
+			if (retryAt) {
+				const earliest = OAuthAccounts.list(provider).find((row) => !row.needsLogin && row.cooldownUntil === retryAt);
+				estimated = !!earliest?.cooldownEstimated;
+				limitReason = earliest?.cooldownReason ?? last.reason;
+			}
+
 			message = `All saved ${label} subscription accounts have reached their usage limit.`;
 
 			if (loginFailed) {
@@ -803,13 +818,14 @@ export class AccountFallback {
 
 			if (failed?.cooldownUntil && failed.cooldownUntil > now) {
 				retryAt = failed.cooldownUntil;
+				limitReason = failed.cooldownReason ?? last.reason;
 				message += ` Retry after ${this.describeTime(retryAt, estimated)}, or select another account in Ungate.`;
 			} else {
 				message += ' Select another account in Ungate.';
 			}
 		}
 
-		const headers = this.limitHeaders(provider, last.headers, retryAt, now);
+		const headers = this.limitHeaders(provider, last.headers, { retryAt, estimated, reason: limitReason }, now);
 
 		const outcome: AccountFallbackOutcome<C> = {
 			kind: 'limited',
@@ -827,24 +843,48 @@ export class AccountFallback {
 	}
 
 	/**
-	 * Headers for a pool-wide 429. Upstream hints are kept, but `retry-after` reflects the earliest
-	 * account-wide retry time when known. Claude clients also get Anthropic's own unified-limit
-	 * signal (`rejected` with the reset in epoch seconds) so they report a usage limit, not a
-	 * transient 429; when the reset is more than `LONG_LIMIT_MS` away they are told not to retry.
+	 * Headers for a 429 answered locally. `upstream` holds the hints of the last account tried; once
+	 * the retry time of the reported limit is known it replaces the hints that contradict it.
+	 * Claude clients also get Anthropic's unified-limit headers. Claude Code ignores the status and
+	 * reset without `representative-claim`, so the window is named whenever the cooldown reason has
+	 * it. An estimated reset is not sent as a reset time, because clients show it as exact.
 	 */
 	static limitHeaders(
 		provider: SubscriptionProvider,
 		upstream: Record<string, string>,
-		retryAt: number | null,
+		limit: ReportedLimit,
 		now: number
 	): Record<string, string> {
+		const { retryAt, estimated, reason } = limit;
 		const headers: Record<string, string> = { ...upstream };
-		if (retryAt) headers['retry-after'] = String(Math.max(1, Math.ceil((retryAt - now) / 1000)));
-		if (provider !== 'claude') return headers;
-		headers['anthropic-ratelimit-unified-status'] = 'rejected';
+		const isLong = retryAt !== null && retryAt - now > LONG_LIMIT_MS;
+
 		if (retryAt) {
+			headers['retry-after'] = String(Math.max(1, Math.ceil((retryAt - now) / 1000)));
+			delete headers['retry-after-ms'];
+
+			if (!isLong && headers['x-should-retry'] === 'false') {
+				delete headers['x-should-retry'];
+			}
+		}
+
+		if (provider !== 'claude') {
+			return headers;
+		}
+
+		headers['anthropic-ratelimit-unified-status'] = 'rejected';
+		const claim = UsageLimitClassifier.anthropicClaim(reason);
+
+		if (claim) {
+			headers['anthropic-ratelimit-unified-representative-claim'] = claim;
+		}
+
+		if (retryAt && !estimated) {
 			headers['anthropic-ratelimit-unified-reset'] = String(Math.ceil(retryAt / 1000));
-			if (retryAt - now > LONG_LIMIT_MS) headers['x-should-retry'] = 'false';
+		}
+
+		if (isLong) {
+			headers['x-should-retry'] = 'false';
 		}
 
 		return headers;

@@ -8,6 +8,17 @@ describe('AccountFormat switch reasons', () => {
 	it('explains a switch caused by an unusable login', () => {
 		expect(AccountFormat.switchReason('auth')).toBe('previous account had no working login');
 	});
+
+	it.each([
+		['anthropic_usage_limit', 'Claude usage limit reached'],
+		['anthropic_usage_limit_5h', 'Claude usage limit reached (5h window)'],
+		['anthropic_usage_limit_7d_opus', 'Claude usage limit reached (7d opus window)'],
+		['anthropic_usage_limit_7d_5h', 'Claude usage limit reached (7d, 5h windows)'],
+		['anthropic_usage_limit_5h_7d_opus', 'Claude usage limit reached (5h, 7d opus windows)']
+	])('names the limited windows of %s', (reason, text) => {
+		expect(AccountFormat.cooldownReason(reason)).toBe(text);
+		expect(AccountFormat.switchReason(reason)).toBe(`${text} on the previous account`);
+	});
 });
 
 describe('AccountFormat usage texts', () => {

@@ -38,6 +38,12 @@ interface CodexWindow {
 /** Codex in-stream error codes that may describe an exhausted plan window (anything else never rotates). */
 const CODEX_STREAM_LIMIT_CODES = new Set(['usage_limit_reached', 'rate_limit_exceeded']);
 
+const ANTHROPIC_LIMIT_REASON = 'anthropic_usage_limit';
+const CLAUDE_WINDOW_PREFIXES: Record<string, string> = { five_hour: '5h', seven_day: '7d' };
+const CLAUDE_CLAIM_PREFIXES: Record<string, string> = { '5h': 'five_hour', '7d': 'seven_day' };
+/** Last window of a cooldown reason: `…_5h_7d_opus` → `7d` and `_opus`. */
+const LAST_REASON_WINDOW = /^anthropic_usage_limit_(?:.+_)?(\d+[hd])((?:_(?!\d+[hd](?:_|$))[a-z0-9]+)*)$/;
+
 export class UsageLimitClassifier {
 	static classify(provider: SubscriptionProvider, input: UpstreamErrorInput, now = Date.now()): UsageLimitClassification {
 		if (provider === 'openai') {
@@ -151,6 +157,9 @@ export class UsageLimitClassifier {
 	 * `anthropic-ratelimit-unified-{5h,7d,...}-status|reset` describe the individual windows.
 	 * `retry-after` and `x-should-retry` accompany them. A 429 without the unified rejection marker is
 	 * ordinary request throttling and must not rotate accounts.
+	 *
+	 * The reason lists the rejected windows; the one named by `representative-claim`, which the
+	 * unified reset belongs to, goes last so that `anthropicClaim` can read it back.
 	 */
 	private static classifyAnthropic(input: UpstreamErrorInput, now: number): UsageLimitClassification {
 		if (input.status !== 429) {
@@ -181,9 +190,55 @@ export class UsageLimitClassifier {
 			.map((window) => this.parseResetTimestamp(this.header(input.headers, `${prefix}${window}-reset`)))
 			.filter((value): value is number => value !== undefined);
 		const retryReset = this.parseRetryAfter(input.headers, now);
-		const reason = ['anthropic_usage_limit', ...rejectedWindows].join('_');
+		const claimed = this.claudeWindowId(this.header(input.headers, `${prefix}representative-claim`) ?? '');
+		const reasonWindows = rejectedWindows.filter((window) => window !== claimed);
+
+		if (claimed) {
+			reasonWindows.push(claimed);
+		}
+
+		const reason = [ANTHROPIC_LIMIT_REASON, ...reasonWindows].join('_');
 
 		return this.limited(reason, now, unifiedReset, this.latest(windowResets), retryReset);
+	}
+
+	/** `five_hour` → `5h`, `seven_day_opus` → `7d_opus`; undefined for keys that are not windows. */
+	static claudeWindowId(key: string): string | undefined {
+		const match = /^(five_hour|seven_day)(?:_(.+))?$/.exec(key);
+
+		if (!match) {
+			return undefined;
+		}
+
+		const prefix = CLAUDE_WINDOW_PREFIXES[match[1]];
+
+		if (!match[2]) {
+			return prefix;
+		}
+
+		return `${prefix}_${match[2]}`;
+	}
+
+	/**
+	 * `anthropic-ratelimit-unified-representative-claim` value for a stored cooldown reason:
+	 * `anthropic_usage_limit_7d_opus` → `seven_day_opus`. With several windows the last one is named:
+	 * `classifyAnthropic` puts the claimed window there. Undefined when that window is not one
+	 * Claude Code knows.
+	 */
+	static anthropicClaim(reason: string): string | undefined {
+		const match = LAST_REASON_WINDOW.exec(reason);
+
+		if (!match) {
+			return undefined;
+		}
+
+		const claim = CLAUDE_CLAIM_PREFIXES[match[1]];
+
+		if (!claim) {
+			return undefined;
+		}
+
+		return `${claim}${match[2]}`;
 	}
 
 	private static secondsFromNow(seconds: number | undefined, now: number): number | undefined {

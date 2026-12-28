@@ -23,7 +23,7 @@ const knownSwitchReasons: Record<string, string> = {
 	no_credentials: 'previous account had no usable login'
 };
 
-/** `anthropic_usage_limit_<window>[_<window>…]` names the rejected Claude windows, e.g. `5h`, `7d`. */
+/** `anthropic_usage_limit_<window>[_<window>…]` names the rejected Claude windows, e.g. `5h`, `7d_opus`. */
 const ANTHROPIC_WINDOW_REASON = /^anthropic_usage_limit_(.+)$/;
 
 export class AccountFormat {
@@ -44,7 +44,8 @@ export class AccountFormat {
 			return undefined;
 		}
 
-		const names = windows.split('_').filter(Boolean);
+		// A new window starts at a duration, so the model in `7d_opus` stays with its window.
+		const names = windows.split(/_(?=\d+[hd](?:_|$))/).map((window) => this.humanize(window));
 		let noun = 'window';
 
 		if (names.length > 1) {
